@@ -1,0 +1,103 @@
+pub mod api;
+pub mod backup;
+pub mod config;
+pub mod db;
+pub mod error;
+pub mod git;
+pub mod hook;
+pub mod issues;
+pub mod merge;
+pub mod queue;
+pub mod service;
+pub mod ssh;
+pub mod stacks_approvals;
+
+use crate::config::ServerConfig;
+use crate::db::Db;
+use crate::error::AppResult;
+use crate::git::InstanceLock;
+use crate::service::AppState;
+use std::net::SocketAddr;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+pub struct RunningServer {
+    pub http_addr: SocketAddr,
+    pub ssh_addr: SocketAddr,
+    pub state: AppState,
+    _instance_lock: InstanceLock,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl RunningServer {
+    pub fn shutdown(self) {
+        for t in self.tasks {
+            t.abort();
+        }
+    }
+}
+
+/// Boot the full servegitd server (HTTP + SSH + hook socket + periodic reconciler).
+/// Usable both from `main.rs` and directly from integration tests on ephemeral ports.
+pub async fn start_server(config: ServerConfig) -> AppResult<RunningServer> {
+    let ver = git::verify_git_version().await?;
+    tracing::info!(git_major = ver.0, git_minor = ver.1, "verified Git version");
+
+    std::fs::create_dir_all(&config.data_dir)?;
+    let instance_lock = git::acquire_instance_lock(&config.pid_lock_path())?;
+    git::ensure_pre_receive_symlink(&config.hooks_dir(), config.hook_binary.as_deref())?;
+
+    let db = Db::open(&config.db_path(), &config.default_org)?;
+    let state = AppState::new(config.clone(), db);
+
+    // Crash recovery BEFORE binding public listeners.
+    state.startup_recovery().await?;
+
+    let hook_listener = hook::bind_hook_socket(&config.run_dir(), &config.hook_socket_path())?;
+    let http_listener = TcpListener::bind(&config.http_addr).await?;
+    let http_addr = http_listener.local_addr()?;
+    let ssh_listener = TcpListener::bind(&config.ssh_addr).await?;
+    let ssh_addr = ssh_listener.local_addr()?;
+
+    let hook_state = state.clone();
+    let hook_task = tokio::spawn(async move {
+        hook::serve_hook_socket(hook_listener, hook_state).await;
+    });
+
+    let router = api::router(state.clone());
+    let http_task = tokio::spawn(async move {
+        if let Err(e) = axum::serve(http_listener, router).await {
+            tracing::error!("HTTP server exited with error: {e}");
+        }
+    });
+
+    let ssh_state = state.clone();
+    let ssh_task = tokio::spawn(async move {
+        if let Err(e) = ssh::run_ssh_server(ssh_listener, ssh_state).await {
+            tracing::error!("SSH server exited with error: {e}");
+        }
+    });
+
+    let rec_state = state.clone();
+    let rec_interval = config.reconcile_interval_secs.max(1);
+    let rec_task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(rec_interval));
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            if let Err(e) = rec_state.run_reconcile_pass().await {
+                tracing::warn!("periodic reconcile pass failed: {e}");
+            }
+        }
+    });
+
+    tracing::info!(%http_addr, %ssh_addr, "servegitd listening");
+    Ok(RunningServer {
+        http_addr,
+        ssh_addr,
+        state,
+        _instance_lock: instance_lock,
+        tasks: vec![hook_task, http_task, ssh_task, rec_task],
+    })
+}

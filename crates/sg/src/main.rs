@@ -1,0 +1,1551 @@
+use clap::{Parser, Subcommand};
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use servegit_core::*;
+use std::path::PathBuf;
+use std::process::Command;
+use tokio_stream::StreamExt;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct CliConfig {
+    url: Option<String>,
+    token: Option<String>,
+    default_org: Option<String>,
+}
+
+#[derive(Parser)]
+#[command(name = "sg", about = "CLI client for servegit")]
+struct Cli {
+    /// Server base URL (or SERVEGIT_URL)
+    #[arg(long, env = "SERVEGIT_URL", global = true)]
+    url: Option<String>,
+
+    /// API bearer token (or SERVEGIT_TOKEN)
+    #[arg(long, env = "SERVEGIT_TOKEN", global = true)]
+    token: Option<String>,
+
+    /// Target repository as <org>/<repo> (or auto-detected from git remote origin)
+    #[arg(short = 'R', long, env = "SERVEGIT_REPO", global = true)]
+    repo: Option<String>,
+
+    /// Output structured JSON
+    #[arg(long, global = true)]
+    json: bool,
+
+    /// Idempotency key for mutating requests
+    #[arg(long, global = true)]
+    idempotency_key: Option<String>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    Auth {
+        #[command(subcommand)]
+        cmd: AuthCmd,
+    },
+    Principal {
+        #[command(subcommand)]
+        cmd: PrincipalCmd,
+    },
+    Repo {
+        #[command(subcommand)]
+        cmd: RepoCmd,
+    },
+    Pr {
+        #[command(subcommand)]
+        cmd: PrCmd,
+    },
+    Branch {
+        #[command(subcommand)]
+        cmd: BranchCmd,
+    },
+    Queue {
+        #[command(subcommand)]
+        cmd: QueueCmd,
+    },
+    Flaky {
+        #[command(subcommand)]
+        cmd: FlakyCmd,
+    },
+    Issue {
+        #[command(subcommand)]
+        cmd: IssueCmd,
+    },
+    Trial {
+        #[command(subcommand)]
+        cmd: TrialCmd,
+    },
+    Job {
+        #[command(subcommand)]
+        cmd: JobCmd,
+    },
+    Worker {
+        #[command(subcommand)]
+        cmd: WorkerCmd,
+    },
+    Events {
+        #[arg(long, default_value_t = 0)]
+        since: i64,
+        #[arg(long)]
+        follow: bool,
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+        /// Show events across all accessible repos (ignore git remote auto-detection)
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthCmd {
+    Status,
+    Login {
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        token: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum PrincipalCmd {
+    Create {
+        name: String,
+        #[arg(long, default_value = "agent")]
+        kind: String,
+        #[arg(long)]
+        admin: bool,
+    },
+    AddKey {
+        name: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        file: PathBuf,
+    },
+    MintToken {
+        name: String,
+        #[arg(long)]
+        token_name: String,
+        #[arg(long, value_delimiter = ',')]
+        scopes: Vec<String>,
+        #[arg(long)]
+        expires_in_secs: Option<u64>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RepoCmd {
+    Create {
+        slug: String,
+        #[arg(long)]
+        default_branch: Option<String>,
+    },
+    View,
+    AddMember {
+        principal: String,
+        #[arg(long)]
+        role: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum PrCmd {
+    Create {
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "")]
+        body: String,
+        #[arg(long)]
+        head: Option<String>,
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long, default_value = "squash")]
+        strategy: String,
+        #[arg(long)]
+        depends_on: Option<i64>,
+    },
+    List {
+        #[arg(long)]
+        state: Option<String>,
+    },
+    View {
+        number: i64,
+    },
+    Close {
+        number: i64,
+    },
+    Reopen {
+        number: i64,
+    },
+    Approve {
+        number: i64,
+        #[arg(long)]
+        expected_head: Option<String>,
+    },
+    Approvals {
+        number: i64,
+    },
+    ResolutionDiff {
+        number: i64,
+    },
+    /// Fetch `refs/pull/<number>/restacked` and update current local branch.
+    Sync {
+        number: i64,
+        #[arg(long, default_value = "origin")]
+        remote: String,
+    },
+    Enqueue {
+        number: i64,
+        #[arg(long, default_value_t = 10)]
+        priority: i32,
+    },
+    Dequeue {
+        number: i64,
+    },
+}
+
+#[derive(Subcommand)]
+enum QueueCmd {
+    Status {
+        #[arg(long)]
+        branch: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum FlakyCmd {
+    Add {
+        test_name: String,
+        #[arg(long = "path")]
+        associated_paths: Vec<String>,
+        #[arg(long, default_value_t = 604800)]
+        expires_in_secs: u64,
+    },
+    List,
+}
+
+#[derive(Subcommand)]
+enum IssueCmd {
+    Create {
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "")]
+        body: String,
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        #[arg(long = "blocked-by")]
+        blocked_by: Vec<i64>,
+    },
+    List {
+        #[arg(long)]
+        state: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        unclaimed: bool,
+    },
+    View {
+        number: i64,
+    },
+    Close {
+        number: i64,
+    },
+    Claim {
+        number: i64,
+        #[arg(long, default_value_t = 1800)]
+        ttl_secs: u64,
+    },
+    Release {
+        number: i64,
+    },
+    Comment {
+        number: i64,
+        #[arg(long)]
+        body: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum BranchCmd {
+    Land {
+        branch: String,
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
+        /// Repeatable `<pr_number>:<expected_head_oid>` pairs
+        #[arg(long = "pr")]
+        prs: Vec<String>,
+        #[arg(long)]
+        allow_non_ff: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TrialCmd {
+    Create {
+        #[arg(long)]
+        commit: Option<String>,
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long, default_value = "quick")]
+        profile: String,
+        #[arg(long, default_value_t = 10)]
+        priority: i32,
+        #[arg(long = "expect-fail")]
+        expect_fail: Vec<String>,
+        #[arg(long)]
+        variants_file: Option<PathBuf>,
+        #[arg(long)]
+        supersede_key: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum JobCmd {
+    List {
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        state: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
+    View {
+        id: i64,
+    },
+    Cancel {
+        id: i64,
+    },
+    Wait {
+        id: i64,
+        #[arg(long, default_value_t = 2)]
+        poll_secs: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorkerCmd {
+    Claim {
+        #[arg(long)]
+        worker_id: String,
+        #[arg(long, value_delimiter = ',')]
+        kinds: Option<Vec<String>>,
+        #[arg(long, value_delimiter = ',')]
+        profiles: Option<Vec<String>>,
+    },
+    Heartbeat {
+        job_id: i64,
+        #[arg(long)]
+        worker_id: String,
+        #[arg(long)]
+        lease_token: String,
+    },
+    Report {
+        job_id: i64,
+        #[arg(long)]
+        worker_id: String,
+        #[arg(long)]
+        lease_token: String,
+        #[arg(long)]
+        file: PathBuf,
+    },
+}
+
+struct Client {
+    http: reqwest::Client,
+    base_url: String,
+    token: String,
+    idem_key: Option<String>,
+}
+
+struct CliErr {
+    exit_code: i32,
+    message: String,
+    envelope: Option<ApiErrorEnvelope>,
+}
+
+impl CliErr {
+    fn usage(msg: impl Into<String>) -> Self {
+        Self {
+            exit_code: 2,
+            message: msg.into(),
+            envelope: None,
+        }
+    }
+
+    fn generic(msg: impl Into<String>) -> Self {
+        Self {
+            exit_code: 1,
+            message: msg.into(),
+            envelope: None,
+        }
+    }
+}
+
+impl Client {
+    async fn send<T: serde::de::DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+    ) -> Result<T, CliErr> {
+        let url = format!("{}{}", self.base_url.trim_end_matches('/'), path);
+        let mut req = self
+            .http
+            .request(method, &url)
+            .bearer_auth(&self.token);
+        if let Some(ref k) = self.idem_key {
+            req = req.header("Idempotency-Key", k);
+        }
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| CliErr::generic(format!("request failed: {e}")))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| CliErr::generic(format!("failed reading response: {e}")))?;
+
+        if !status.is_success() {
+            if let Ok(env) = serde_json::from_str::<ApiErrorEnvelope>(&text) {
+                return Err(CliErr {
+                    exit_code: env.error.code.cli_exit_code(),
+                    message: env.error.message.clone(),
+                    envelope: Some(env),
+                });
+            }
+            return Err(CliErr::generic(format!("HTTP {}: {}", status.as_u16(), text)));
+        }
+
+        serde_json::from_str(&text)
+            .map_err(|e| CliErr::generic(format!("failed parsing JSON response: {e}")))
+    }
+
+    async fn send_empty(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+    ) -> Result<(), CliErr> {
+        let url = format!("{}{}", self.base_url.trim_end_matches('/'), path);
+        let mut req = self.http.request(method, &url).bearer_auth(&self.token);
+        if let Some(ref k) = self.idem_key {
+            req = req.header("Idempotency-Key", k);
+        }
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| CliErr::generic(format!("request failed: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            if let Ok(env) = serde_json::from_str::<ApiErrorEnvelope>(&text) {
+                return Err(CliErr {
+                    exit_code: env.error.code.cli_exit_code(),
+                    message: env.error.message.clone(),
+                    envelope: Some(env),
+                });
+            }
+            return Err(CliErr::generic(format!("HTTP {}: {}", status.as_u16(), text)));
+        }
+        Ok(())
+    }
+}
+
+fn config_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join(".config/servegit/config.toml"))
+}
+
+fn load_config() -> CliConfig {
+    let Some(path) = config_path() else {
+        return CliConfig::default();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return CliConfig::default();
+    };
+    toml::from_str(&text).unwrap_or_default()
+}
+
+fn save_config(cfg: &CliConfig) -> Result<(), CliErr> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let path = config_path().ok_or_else(|| CliErr::generic("HOME not set"))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| CliErr::generic(e.to_string()))?;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    let text = toml::to_string_pretty(cfg).map_err(|e| CliErr::generic(e.to_string()))?;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| CliErr::generic(e.to_string()))?;
+    f.write_all(text.as_bytes())
+        .map_err(|e| CliErr::generic(e.to_string()))?;
+    Ok(())
+}
+
+fn short_oid(oid: &str) -> &str {
+    oid.get(..8).unwrap_or(oid)
+}
+
+fn parse_error_response(status: reqwest::StatusCode, text: &str) -> CliErr {
+    if let Ok(env) = serde_json::from_str::<ApiErrorEnvelope>(text) {
+        return CliErr {
+            exit_code: env.error.code.cli_exit_code(),
+            message: env.error.message.clone(),
+            envelope: Some(env),
+        };
+    }
+    CliErr::generic(format!("HTTP {}: {}", status.as_u16(), text))
+}
+
+fn detect_git_repo() -> Option<(String, String)> {
+    let out = Command::new("git")
+        .args(["remote", "get-url", "origin"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    parse_remote_url(&url)
+}
+
+fn parse_remote_url(url: &str) -> Option<(String, String)> {
+    // Handles ssh://git@host:2222/org/repo.git, https://host/org/repo.git, git@host:org/repo.git
+    let tail = if let Some(rest) = url.strip_prefix("ssh://").or_else(|| url.strip_prefix("http://")).or_else(|| url.strip_prefix("https://")) {
+        let (_, path) = rest.split_once('/')?;
+        path
+    } else if let Some((_, path)) = url.split_once(':') {
+        path
+    } else {
+        url
+    };
+    parse_repo_slug(tail.trim_start_matches('/')).ok()
+}
+
+fn detect_git_branch() -> Option<String> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let b = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if b.is_empty() || b == "HEAD" {
+        None
+    } else {
+        Some(b)
+    }
+}
+
+fn resolve_repo(flag: Option<&str>) -> Result<(String, String), CliErr> {
+    if let Some(s) = flag {
+        return parse_repo_slug(s).map_err(CliErr::usage);
+    }
+    detect_git_repo()
+        .ok_or_else(|| CliErr::usage("could not detect <org>/<repo>; pass --repo <org>/<repo>"))
+}
+
+fn print_output<T: Serialize>(json_mode: bool, val: &T, human: impl FnOnce() -> String) {
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(val).unwrap());
+    } else {
+        println!("{}", human());
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let json_mode = cli.json;
+
+    if let Err(err) = run(cli).await {
+        if json_mode {
+            if let Some(env) = err.envelope {
+                eprintln!("{}", serde_json::to_string(&env).unwrap());
+            } else {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({ "error": { "code": "cli_error", "message": err.message } })
+                );
+            }
+        } else {
+            eprintln!("error: {}", err.message);
+        }
+        std::process::exit(err.exit_code);
+    }
+}
+
+async fn run(cli: Cli) -> Result<(), CliErr> {
+    let cfg = load_config();
+
+    if let Commands::Auth {
+        cmd: AuthCmd::Login { url, token },
+    } = cli.command
+    {
+        let mut new_cfg = cfg;
+        new_cfg.url = Some(url.clone());
+        new_cfg.token = Some(token);
+        save_config(&new_cfg)?;
+        print_output(
+            cli.json,
+            &serde_json::json!({ "saved": true, "url": url }),
+            || format!("Logged in to {url}"),
+        );
+        return Ok(());
+    }
+
+    let base_url = cli
+        .url
+        .or(cfg.url)
+        .ok_or_else(|| CliErr::usage("missing server URL (pass --url, SERVEGIT_URL, or `sg auth login`)"))?;
+    let token = cli
+        .token
+        .or(cfg.token)
+        .ok_or_else(|| CliErr::usage("missing token (pass --token, SERVEGIT_TOKEN, or `sg auth login`)"))?;
+
+    let http = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| CliErr::generic(e.to_string()))?;
+    let client = Client {
+        http,
+        base_url,
+        token,
+        idem_key: cli.idempotency_key,
+    };
+
+    match cli.command {
+        Commands::Auth { cmd: AuthCmd::Status } => {
+            let me: WhoAmI = client.send(Method::GET, "/api/v1/principals/me", None::<&()>).await?;
+            print_output(cli.json, &me, || {
+                format!(
+                    "{} ({:?}, admin={}) scopes={:?}",
+                    me.principal.name, me.principal.kind, me.principal.is_admin, me.scopes
+                )
+            });
+        }
+        Commands::Auth { cmd: AuthCmd::Login { .. } } => unreachable!(),
+
+        Commands::Principal { cmd } => match cmd {
+            PrincipalCmd::Create { name, kind, admin } => {
+                let kind = PrincipalKind::parse(&kind)
+                    .ok_or_else(|| CliErr::usage("kind must be user|agent|service"))?;
+                let p: Principal = client
+                    .send(
+                        Method::POST,
+                        "/api/v1/principals",
+                        Some(&CreatePrincipalRequest {
+                            name,
+                            kind,
+                            is_admin: admin,
+                        }),
+                    )
+                    .await?;
+                print_output(cli.json, &p, || {
+                    format!("Created principal '{}' (id={})", p.name, p.id)
+                });
+            }
+            PrincipalCmd::AddKey { name, title, file } => {
+                let public_key = std::fs::read_to_string(&file)
+                    .map_err(|e| CliErr::usage(format!("failed reading key file: {e}")))?;
+                let k: SshKey = client
+                    .send(
+                        Method::POST,
+                        &format!("/api/v1/principals/{name}/ssh-keys"),
+                        Some(&AddSshKeyRequest { title, public_key }),
+                    )
+                    .await?;
+                print_output(cli.json, &k, || {
+                    format!("Added SSH key {} ({})", k.title, k.fingerprint)
+                });
+            }
+            PrincipalCmd::MintToken {
+                name,
+                token_name,
+                scopes,
+                expires_in_secs,
+            } => {
+                let mut parsed = Vec::new();
+                for s in scopes {
+                    let sc = TokenScope::parse(&s).ok_or_else(|| {
+                        CliErr::usage(format!("invalid scope '{s}'"))
+                    })?;
+                    parsed.push(sc);
+                }
+                let t: CreatedToken = client
+                    .send(
+                        Method::POST,
+                        &format!("/api/v1/principals/{name}/tokens"),
+                        Some(&CreateTokenRequest {
+                            name: token_name,
+                            scopes: parsed,
+                            expires_in_secs,
+                        }),
+                    )
+                    .await?;
+                print_output(cli.json, &t, || format!("Token: {}", t.token));
+            }
+        },
+
+        Commands::Repo { cmd } => match cmd {
+            RepoCmd::Create {
+                slug,
+                default_branch,
+            } => {
+                let (org, name) = parse_repo_slug(&slug).map_err(CliErr::usage)?;
+                let r: Repo = client
+                    .send(
+                        Method::POST,
+                        "/api/v1/repos",
+                        Some(&CreateRepoRequest {
+                            org: Some(org),
+                            name,
+                            default_branch,
+                            config: None,
+                        }),
+                    )
+                    .await?;
+                print_output(cli.json, &r, || {
+                    format!("Created repository {}/{} (default={})", r.org, r.name, r.default_branch)
+                });
+            }
+            RepoCmd::View => {
+                let (org, name) = resolve_repo(cli.repo.as_deref())?;
+                let r: Repo = client
+                    .send(Method::GET, &format!("/api/v1/repos/{org}/{name}"), None::<&()>)
+                    .await?;
+                print_output(cli.json, &r, || {
+                    format!(
+                        "{}/{} default={} protected={:?}",
+                        r.org, r.name, r.default_branch, r.config.protected_branches
+                    )
+                });
+            }
+            RepoCmd::AddMember { principal, role } => {
+                let (org, name) = resolve_repo(cli.repo.as_deref())?;
+                let role = RepoRole::parse(&role)
+                    .ok_or_else(|| CliErr::usage("role must be read|ci_worker|write|land|admin"))?;
+                client
+                    .send_empty(
+                        Method::PUT,
+                        &format!("/api/v1/repos/{org}/{name}/members/{principal}"),
+                        Some(&SetMemberRequest { role }),
+                    )
+                    .await?;
+                print_output(
+                    cli.json,
+                    &serde_json::json!({ "repo": format!("{org}/{name}"), "principal": principal, "role": role }),
+                    || format!("Granted {role:?} to {principal} on {org}/{name}"),
+                );
+            }
+        },
+
+        Commands::Pr { cmd } => {
+            let (org, name) = resolve_repo(cli.repo.as_deref())?;
+            match cmd {
+                PrCmd::Create {
+                    title,
+                    body,
+                    head,
+                    base,
+                    strategy,
+                    depends_on,
+                } => {
+                    let head_branch = head
+                        .or_else(detect_git_branch)
+                        .ok_or_else(|| CliErr::usage("pass --head <branch>"))?;
+                    let merge_strategy = MergeStrategy::parse(&strategy)
+                        .ok_or_else(|| CliErr::usage("strategy must be squash|merge|rebase"))?;
+                    let pr: PullRequest = client
+                        .send(
+                            Method::POST,
+                            &format!("/api/v1/repos/{org}/{name}/pulls"),
+                            Some(&CreatePullRequest {
+                                title,
+                                body,
+                                head_branch,
+                                base_branch: base,
+                                merge_strategy,
+                                depends_on_pr: depends_on,
+                                meta: None,
+                            }),
+                        )
+                        .await?;
+                    print_output(cli.json, &pr, || {
+                        format!("Created PR #{}: {} ({} -> {})", pr.number, pr.title, pr.head_branch, pr.base_branch)
+                    });
+                }
+                PrCmd::List { state } => {
+                    let mut path = format!("/api/v1/repos/{org}/{name}/pulls");
+                    if let Some(s) = state {
+                        path.push_str(&format!("?state={s}"));
+                    }
+                    let prs: Vec<PullRequest> = client.send(Method::GET, &path, None::<&()>).await?;
+                    print_output(cli.json, &prs, || {
+                        prs.iter()
+                            .map(|p| format!("#{} [{:?}] {} ({} -> {})", p.number, p.state, p.title, p.head_branch, p.base_branch))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    });
+                }
+                PrCmd::View { number } => {
+                    let pr: PullRequest = client
+                        .send(
+                            Method::GET,
+                            &format!("/api/v1/repos/{org}/{name}/pulls/{number}"),
+                            None::<&()>,
+                        )
+                        .await?;
+                    print_output(cli.json, &pr, || {
+                        let fc = pr.changed_files.as_ref().map(|c| c.files.len()).unwrap_or(0);
+                        format!(
+                            "PR #{} [{:?}] {}\n{} ({}) -> {} | files: {}",
+                            pr.number, pr.state, pr.title, pr.head_branch, short_oid(&pr.head_oid), pr.base_branch, fc
+                        )
+                    });
+                }
+                PrCmd::Close { number } => {
+                    let pr: PullRequest = client
+                        .send(
+                            Method::PATCH,
+                            &format!("/api/v1/repos/{org}/{name}/pulls/{number}"),
+                            Some(&UpdatePullRequest {
+                                title: None,
+                                body: None,
+                                state: Some(PrState::Closed),
+                                merge_strategy: None,
+                                meta: None,
+                            }),
+                        )
+                        .await?;
+                    print_output(cli.json, &pr, || format!("Closed PR #{}", pr.number));
+                }
+                PrCmd::Reopen { number } => {
+                    let pr: PullRequest = client
+                        .send(
+                            Method::PATCH,
+                            &format!("/api/v1/repos/{org}/{name}/pulls/{number}"),
+                            Some(&UpdatePullRequest {
+                                title: None,
+                                body: None,
+                                state: Some(PrState::Open),
+                                merge_strategy: None,
+                                meta: None,
+                            }),
+                        )
+                        .await?;
+                    print_output(cli.json, &pr, || format!("Reopened PR #{}", pr.number));
+                }
+                PrCmd::Approve {
+                    number,
+                    expected_head,
+                } => {
+                    let app: PrApproval = client
+                        .send(
+                            Method::POST,
+                            &format!("/api/v1/repos/{org}/{name}/pulls/{number}/approve"),
+                            Some(&ApprovePrRequest {
+                                expected_head_oid: expected_head,
+                            }),
+                        )
+                        .await?;
+                    print_output(cli.json, &app, || {
+                        format!(
+                            "Approved PR #{} on {} by {}",
+                            app.pr_number,
+                            short_oid(&app.orig_head_oid),
+                            app.approver
+                        )
+                    });
+                }
+                PrCmd::Approvals { number } => {
+                    let status: ApprovalStatus = client
+                        .send(
+                            Method::GET,
+                            &format!("/api/v1/repos/{org}/{name}/pulls/{number}/approvals"),
+                            None::<&()>,
+                        )
+                        .await?;
+                    print_output(cli.json, &status, || {
+                        format!(
+                            "PR #{} satisfied={} approvers={:?} missing_rules={}",
+                            status.pr_number,
+                            status.satisfied,
+                            status.valid_approvers,
+                            status.missing_rules.len()
+                        )
+                    });
+                }
+                PrCmd::ResolutionDiff { number } => {
+                    let res: ResolutionDiffResponse = client
+                        .send(
+                            Method::GET,
+                            &format!("/api/v1/repos/{org}/{name}/pulls/{number}/resolution-diff"),
+                            None::<&()>,
+                        )
+                        .await?;
+                    print_output(cli.json, &res, || {
+                        if res.has_resolution_delta {
+                            res.diff.clone()
+                        } else {
+                            format!("No hand-resolution delta recorded for PR #{number}")
+                        }
+                    });
+                }
+                PrCmd::Sync { number, remote } => {
+                    // Safety checks (H4): verify PR is open, has a fresh restacked_oid, worktree is clean, and branch matches.
+                    let pr: PullRequest = client
+                        .send(
+                            Method::GET,
+                            &format!("/api/v1/repos/{org}/{name}/pulls/{number}"),
+                            None::<&()>,
+                        )
+                        .await?;
+                    if pr.state != PrState::Open {
+                        return Err(CliErr::usage(format!(
+                            "PR #{number} is {:?}, cannot sync",
+                            pr.state
+                        )));
+                    }
+                    if pr.restacked_oid.is_none() {
+                        return Err(CliErr::usage(format!(
+                            "PR #{number} has no server-restacked commit available"
+                        )));
+                    }
+                    if let Some(cur_branch) = detect_git_branch() {
+                        if cur_branch != pr.head_branch {
+                            return Err(CliErr::usage(format!(
+                                "current branch '{cur_branch}' does not match PR #{number} branch '{}'",
+                                pr.head_branch
+                            )));
+                        }
+                    }
+                    let status_out = Command::new("git")
+                        .args(["status", "--porcelain"])
+                        .output()
+                        .map_err(|e| CliErr::generic(format!("git status failed: {e}")))?;
+                    if !status_out.stdout.is_empty() {
+                        return Err(CliErr::usage(
+                            "working tree has uncommitted changes; commit or stash before `sg pr sync`",
+                        ));
+                    }
+
+                    let refspec = format!("refs/pull/{number}/restacked");
+                    let fetch = Command::new("git")
+                        .args(["fetch", &remote, &refspec])
+                        .output()
+                        .map_err(|e| CliErr::generic(format!("git fetch failed: {e}")))?;
+                    if !fetch.status.success() {
+                        return Err(CliErr::generic(format!(
+                            "git fetch {remote} {refspec} failed: {}",
+                            String::from_utf8_lossy(&fetch.stderr).trim()
+                        )));
+                    }
+                    let reset = Command::new("git")
+                        .args(["reset", "--hard", "FETCH_HEAD"])
+                        .output()
+                        .map_err(|e| CliErr::generic(format!("git reset failed: {e}")))?;
+                    if !reset.status.success() {
+                        return Err(CliErr::generic(format!(
+                            "git reset failed: {}",
+                            String::from_utf8_lossy(&reset.stderr).trim()
+                        )));
+                    }
+                    print_output(
+                        cli.json,
+                        &serde_json::json!({ "synced": true, "pr": number, "ref": refspec }),
+                        || format!("Synced local branch '{}' to {refspec}", pr.head_branch),
+                    );
+                }
+                PrCmd::Enqueue { number, priority } => {
+                    let entry: QueueEntry = client
+                        .send(
+                            Method::POST,
+                            &format!("/api/v1/repos/{org}/{name}/pulls/{number}/enqueue"),
+                            Some(&EnqueuePrRequest { priority }),
+                        )
+                        .await?;
+                    print_output(cli.json, &entry, || {
+                        format!(
+                            "PR #{} queue state={:?} waiting_reason={:?}",
+                            entry.pr_number, entry.state, entry.waiting_reason
+                        )
+                    });
+                }
+                PrCmd::Dequeue { number } => {
+                    let entry: QueueEntry = client
+                        .send(
+                            Method::POST,
+                            &format!("/api/v1/repos/{org}/{name}/pulls/{number}/dequeue"),
+                            None::<&()>,
+                        )
+                        .await?;
+                    print_output(cli.json, &entry, || {
+                        format!("Dequeued PR #{} (state={:?})", entry.pr_number, entry.state)
+                    });
+                }
+            }
+        }
+
+        Commands::Queue {
+            cmd: QueueCmd::Status { branch },
+        } => {
+            let (org, name) = resolve_repo(cli.repo.as_deref())?;
+            let mut path = format!("/api/v1/repos/{org}/{name}/queue");
+            if let Some(b) = branch {
+                path.push_str(&format!("?branch={b}"));
+            }
+            let st: QueueStatusResponse = client.send(Method::GET, &path, None::<&()>).await?;
+            print_output(cli.json, &st, || {
+                format!(
+                    "Queue {} paused={} active_batches={} entries={}",
+                    st.branch,
+                    st.paused,
+                    st.active_batches.len(),
+                    st.entries.len()
+                )
+            });
+        }
+
+        Commands::Flaky { cmd } => {
+            let (org, name) = resolve_repo(cli.repo.as_deref())?;
+            match cmd {
+                FlakyCmd::Add {
+                    test_name,
+                    associated_paths,
+                    expires_in_secs,
+                } => {
+                    let entry: FlakyTestEntry = client
+                        .send(
+                            Method::POST,
+                            &format!("/api/v1/repos/{org}/{name}/flaky-tests"),
+                            Some(&CreateFlakyTestRequest {
+                                test_name,
+                                associated_paths,
+                                expires_in_secs,
+                            }),
+                        )
+                        .await?;
+                    print_output(cli.json, &entry, || {
+                        format!("Registered flaky test '{}' (expires_at={})", entry.test_name, entry.expires_at)
+                    });
+                }
+                FlakyCmd::List => {
+                    let items: Vec<FlakyTestEntry> = client
+                        .send(
+                            Method::GET,
+                            &format!("/api/v1/repos/{org}/{name}/flaky-tests"),
+                            None::<&()>,
+                        )
+                        .await?;
+                    print_output(cli.json, &items, || {
+                        items
+                            .iter()
+                            .map(|f| format!("{} hits={} paths={:?}", f.test_name, f.hit_count, f.associated_paths))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    });
+                }
+            }
+        }
+
+        Commands::Issue { cmd } => {
+            let (org, name) = resolve_repo(cli.repo.as_deref())?;
+            match cmd {
+                IssueCmd::Create {
+                    title,
+                    body,
+                    labels,
+                    blocked_by,
+                } => {
+                    let issue: Issue = client
+                        .send(
+                            Method::POST,
+                            &format!("/api/v1/repos/{org}/{name}/issues"),
+                            Some(&CreateIssueRequest {
+                                title,
+                                body,
+                                labels,
+                                blocked_by,
+                                meta: None,
+                            }),
+                        )
+                        .await?;
+                    print_output(cli.json, &issue, || {
+                        format!("Created issue #{}: {}", issue.number, issue.title)
+                    });
+                }
+                IssueCmd::List {
+                    state,
+                    label,
+                    unclaimed,
+                } => {
+                    let mut qs = Vec::new();
+                    if let Some(s) = state {
+                        qs.push(format!("state={s}"));
+                    }
+                    if let Some(l) = label {
+                        qs.push(format!("label={l}"));
+                    }
+                    if unclaimed {
+                        qs.push("unclaimed=true".into());
+                    }
+                    let path = if qs.is_empty() {
+                        format!("/api/v1/repos/{org}/{name}/issues")
+                    } else {
+                        format!("/api/v1/repos/{org}/{name}/issues?{}", qs.join("&"))
+                    };
+                    let items: Vec<Issue> = client.send(Method::GET, &path, None::<&()>).await?;
+                    print_output(cli.json, &items, || {
+                        items
+                            .iter()
+                            .map(|i| {
+                                format!(
+                                    "#{} [{:?}] {} (assignee={:?}, blocked_by={:?})",
+                                    i.number, i.state, i.title, i.assignee, i.blocked_by
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    });
+                }
+                IssueCmd::View { number } => {
+                    let issue: Issue = client
+                        .send(
+                            Method::GET,
+                            &format!("/api/v1/repos/{org}/{name}/issues/{number}"),
+                            None::<&()>,
+                        )
+                        .await?;
+                    print_output(cli.json, &issue, || {
+                        format!(
+                            "Issue #{} [{:?}] {}\nAssignee: {:?} | Labels: {:?} | Blocked by: {:?}",
+                            issue.number, issue.state, issue.title, issue.assignee, issue.labels, issue.blocked_by
+                        )
+                    });
+                }
+                IssueCmd::Close { number } => {
+                    let issue: Issue = client
+                        .send(
+                            Method::PATCH,
+                            &format!("/api/v1/repos/{org}/{name}/issues/{number}"),
+                            Some(&UpdateIssueRequest {
+                                title: None,
+                                body: None,
+                                state: Some(IssueState::Closed),
+                                labels: None,
+                                blocked_by: None,
+                                meta: None,
+                            }),
+                        )
+                        .await?;
+                    print_output(cli.json, &issue, || format!("Closed issue #{}", issue.number));
+                }
+                IssueCmd::Claim { number, ttl_secs } => {
+                    let issue: Issue = client
+                        .send(
+                            Method::POST,
+                            &format!("/api/v1/repos/{org}/{name}/issues/{number}/claim"),
+                            Some(&ClaimIssueRequest { ttl_secs }),
+                        )
+                        .await?;
+                    print_output(cli.json, &issue, || {
+                        format!(
+                            "Claimed issue #{} as {:?} until {:?}",
+                            issue.number, issue.assignee, issue.claim_expires_at
+                        )
+                    });
+                }
+                IssueCmd::Release { number } => {
+                    let issue: Issue = client
+                        .send(
+                            Method::POST,
+                            &format!("/api/v1/repos/{org}/{name}/issues/{number}/release"),
+                            None::<&()>,
+                        )
+                        .await?;
+                    print_output(cli.json, &issue, || format!("Released issue #{}", issue.number));
+                }
+                IssueCmd::Comment { number, body } => {
+                    let c: IssueComment = client
+                        .send(
+                            Method::POST,
+                            &format!("/api/v1/repos/{org}/{name}/issues/{number}/comments"),
+                            Some(&CreateCommentRequest { body }),
+                        )
+                        .await?;
+                    print_output(cli.json, &c, || {
+                        format!("Added comment #{} to issue #{}", c.id, c.issue_number)
+                    });
+                }
+            }
+        }
+
+        Commands::Branch {
+            cmd:
+                BranchCmd::Land {
+                    branch,
+                    from,
+                    to,
+                    prs,
+                    allow_non_ff,
+                },
+        } => {
+            let (org, name) = resolve_repo(cli.repo.as_deref())?;
+            let mut merged_prs = Vec::new();
+            for item in prs {
+                let (num_s, oid) = item.split_once(':').ok_or_else(|| {
+                    CliErr::usage("--pr must be formatted as <number>:<expected_head_oid>")
+                })?;
+                let number: i64 = num_s
+                    .parse()
+                    .map_err(|_| CliErr::usage(format!("invalid PR number '{num_s}'")))?;
+                merged_prs.push(LandPrSpec {
+                    number,
+                    expected_head_oid: oid.to_string(),
+                });
+            }
+            let resp: LandBranchResponse = client
+                .send(
+                    Method::POST,
+                    &format!("/api/v1/repos/{org}/{name}/land"),
+                    Some(&LandBranchRequest {
+                        branch,
+                        expected_old_oid: from,
+                        target_oid: to,
+                        merged_prs,
+                        allow_non_ff,
+                    }),
+                )
+                .await?;
+            print_output(cli.json, &resp, || {
+                format!(
+                    "Landed {} {} -> {} (merged PRs: {:?})",
+                    resp.branch,
+                    short_oid(&resp.old_oid),
+                    short_oid(&resp.new_oid),
+                    resp.merged_prs
+                )
+            });
+        }
+
+        Commands::Trial {
+            cmd:
+                TrialCmd::Create {
+                    commit,
+                    base,
+                    profile,
+                    priority,
+                    expect_fail,
+                    variants_file,
+                    supersede_key,
+                },
+        } => {
+            let (org, name) = resolve_repo(cli.repo.as_deref())?;
+            let variants = if let Some(path) = variants_file {
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| CliErr::usage(format!("failed reading variants file: {e}")))?;
+                let v: Vec<TrialVariantInput> = serde_json::from_str(&text)
+                    .map_err(|e| CliErr::usage(format!("invalid variants JSON: {e}")))?;
+                Some(v)
+            } else {
+                None
+            };
+            let job: Job = client
+                .send(
+                    Method::POST,
+                    &format!("/api/v1/repos/{org}/{name}/trials"),
+                    Some(&CreateTrialRequest {
+                        base_ref: base,
+                        commit_oid: commit,
+                        expect_fail,
+                        variants,
+                        profile,
+                        priority,
+                        supersede_key,
+                        meta: None,
+                    }),
+                )
+                .await?;
+            print_output(cli.json, &job, || {
+                format!(
+                    "Created trial job #{} [{:?}] variants={} profile={}",
+                    job.id,
+                    job.state,
+                    job.variants.len(),
+                    job.profile
+                )
+            });
+        }
+
+        Commands::Job { cmd } => {
+            let (org, name) = resolve_repo(cli.repo.as_deref())?;
+            match cmd {
+                JobCmd::List { kind, state, limit } => {
+                    let mut qs = vec![format!("limit={limit}")];
+                    if let Some(k) = kind {
+                        qs.push(format!("kind={k}"));
+                    }
+                    if let Some(s) = state {
+                        qs.push(format!("state={s}"));
+                    }
+                    let jobs: Vec<Job> = client
+                        .send(
+                            Method::GET,
+                            &format!("/api/v1/repos/{org}/{name}/jobs?{}", qs.join("&")),
+                            None::<&()>,
+                        )
+                        .await?;
+                    print_output(cli.json, &jobs, || {
+                        jobs.iter()
+                            .map(|j| format!("#{} [{:?}] {:?} profile={} prio={}", j.id, j.state, j.kind, j.profile, j.priority))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    });
+                }
+                JobCmd::View { id } => {
+                    let job: Job = client
+                        .send(
+                            Method::GET,
+                            &format!("/api/v1/repos/{org}/{name}/jobs/{id}"),
+                            None::<&()>,
+                        )
+                        .await?;
+                    print_output(cli.json, &job, || {
+                        format!(
+                            "Job #{} [{:?}] {:?} profile={} attempts={}/{}",
+                            job.id, job.state, job.kind, job.profile, job.attempt, job.max_attempts
+                        )
+                    });
+                }
+                JobCmd::Cancel { id } => {
+                    let job: Job = client
+                        .send(
+                            Method::POST,
+                            &format!("/api/v1/repos/{org}/{name}/jobs/{id}/cancel"),
+                            None::<&()>,
+                        )
+                        .await?;
+                    print_output(cli.json, &job, || {
+                        format!("Job #{} state is now {:?}", job.id, job.state)
+                    });
+                }
+                JobCmd::Wait { id, poll_secs } => {
+                    loop {
+                        let job: Job = client
+                            .send(
+                                Method::GET,
+                                &format!("/api/v1/repos/{org}/{name}/jobs/{id}"),
+                                None::<&()>,
+                            )
+                            .await?;
+                        if job.state.is_terminal() {
+                            print_output(cli.json, &job, || {
+                                format!("Job #{} finished: {:?}", job.id, job.state)
+                            });
+                            if job.state != JobState::Passed {
+                                std::process::exit(1);
+                            }
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(poll_secs.max(1))).await;
+                    }
+                }
+            }
+        }
+
+        Commands::Worker { cmd } => match cmd {
+            WorkerCmd::Claim {
+                worker_id,
+                kinds,
+                profiles,
+            } => {
+                let parsed_kinds = match kinds {
+                    Some(ks) => {
+                        let mut out = Vec::new();
+                        for k in ks {
+                            out.push(
+                                JobKind::parse(&k)
+                                    .ok_or_else(|| CliErr::usage(format!("invalid kind '{k}'")))?,
+                            );
+                        }
+                        Some(out)
+                    }
+                    None => None,
+                };
+                let url = format!("{}/api/v1/jobs/claim", client.base_url.trim_end_matches('/'));
+                let resp = client
+                    .http
+                    .post(&url)
+                    .bearer_auth(&client.token)
+                    .json(&ClaimJobRequest {
+                        worker_id,
+                        repo: cli.repo,
+                        kinds: parsed_kinds,
+                        profiles,
+                    })
+                    .send()
+                    .await
+                    .map_err(|e| CliErr::generic(e.to_string()))?;
+                if resp.status() == reqwest::StatusCode::NO_CONTENT {
+                    print_output(cli.json, &Value::Null, || "No claimable jobs".into());
+                } else if resp.status().is_success() {
+                    let claimed: ClaimedJob = resp
+                        .json()
+                        .await
+                        .map_err(|e| CliErr::generic(e.to_string()))?;
+                    print_output(cli.json, &claimed, || {
+                        format!("Claimed job #{} lease_token={}", claimed.job.id, claimed.lease_token)
+                    });
+                } else {
+                    let st = resp.status();
+                    let txt = resp.text().await.unwrap_or_default();
+                    return Err(parse_error_response(st, &txt));
+                }
+            }
+            WorkerCmd::Heartbeat {
+                job_id,
+                worker_id,
+                lease_token,
+            } => {
+                let resp: HeartbeatResponse = client
+                    .send(
+                        Method::POST,
+                        &format!("/api/v1/jobs/{job_id}/heartbeat"),
+                        Some(&HeartbeatRequest {
+                            worker_id,
+                            lease_token,
+                        }),
+                    )
+                    .await?;
+                print_output(cli.json, &resp, || {
+                    format!(
+                        "Heartbeat ok (cancelled={}, lease_expires_at={})",
+                        resp.cancelled, resp.lease_expires_at
+                    )
+                });
+            }
+            WorkerCmd::Report {
+                job_id,
+                worker_id,
+                lease_token,
+                file,
+            } => {
+                let text = std::fs::read_to_string(&file)
+                    .map_err(|e| CliErr::usage(format!("failed reading report file: {e}")))?;
+                let mut val: Value = serde_json::from_str(&text)
+                    .map_err(|e| CliErr::usage(format!("invalid report JSON: {e}")))?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("worker_id".into(), Value::String(worker_id));
+                    obj.insert("lease_token".into(), Value::String(lease_token));
+                }
+                let req: ReportJobRequest = serde_json::from_value(val)
+                    .map_err(|e| CliErr::usage(format!("invalid report schema: {e}")))?;
+                let job: Job = client
+                    .send(
+                        Method::POST,
+                        &format!("/api/v1/jobs/{job_id}/report"),
+                        Some(&req),
+                    )
+                    .await?;
+                print_output(cli.json, &job, || {
+                    format!("Reported job #{} -> {:?}", job.id, job.state)
+                });
+            }
+        },
+
+        Commands::Events {
+            since,
+            follow,
+            limit,
+            all,
+        } => {
+            let repo_param = if all {
+                None
+            } else {
+                cli.repo
+                    .as_deref()
+                    .and_then(|s| parse_repo_slug(s).ok())
+                    .or_else(detect_git_repo)
+                    .map(|(o, r)| format!("{o}/{r}"))
+            };
+            let mut qs = format!("since={since}&follow={follow}&limit={limit}");
+            if let Some(rp) = repo_param {
+                qs.push_str(&format!("&repo={rp}"));
+            }
+            let path = format!("/api/v1/events?{qs}");
+            if !follow {
+                let events: Vec<Event> = client.send(Method::GET, &path, None::<&()>).await?;
+                print_output(cli.json, &events, || {
+                    events
+                        .iter()
+                        .map(|e| {
+                            format!(
+                                "[{}] {} {}:{} {}",
+                                e.seq, e.event_type, e.entity_type, e.entity_id, e.payload
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+            } else {
+                let url = format!("{}{}", client.base_url.trim_end_matches('/'), path);
+                let resp = client
+                    .http
+                    .get(&url)
+                    .bearer_auth(&client.token)
+                    .send()
+                    .await
+                    .map_err(|e| CliErr::generic(e.to_string()))?;
+                if !resp.status().is_success() {
+                    let st = resp.status();
+                    let txt = resp.text().await.unwrap_or_default();
+                    return Err(parse_error_response(st, &txt));
+                }
+                let mut stream = resp.bytes_stream();
+                let mut buf = Vec::<u8>::new();
+                while let Some(chunk) = stream.next().await {
+                    let bytes = chunk.map_err(|e| CliErr::generic(e.to_string()))?;
+                    buf.extend_from_slice(&bytes);
+                    while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                        let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+                        let line = String::from_utf8_lossy(&line_bytes);
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            println!("{trimmed}");
+                        }
+                    }
+                }
+                if !buf.is_empty() {
+                    let line = String::from_utf8_lossy(&buf);
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        println!("{trimmed}");
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}

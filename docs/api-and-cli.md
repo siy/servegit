@@ -1,0 +1,146 @@
+# HTTP API & CLI Reference
+
+## Authentication & Authorization
+
+- **Header**: `Authorization: Bearer <token>`
+- **Idempotency**: Mutating endpoints accept `Idempotency-Key: <key>`. Replaying the same key with the same `(method, path+query, body)` replays the stored response; reusing the same key with a different request returns `409 Conflict` (`idempotency_key_conflict`). Concurrent in-flight duplicates return `409` (`idempotency_in_progress`).
+- **Token scopes**: `repo:read`, `repo:write`, `branch:land`, `ci:worker`, `admin`.
+- **Repo roles**: `read`, `ci_worker`, `write`, `land`, `admin`. Effective permission is the intersection of token scopes and repo role.
+
+## Error Format & Deterministic `sg` Exit Codes
+
+All HTTP errors return:
+
+```json
+{
+  "error": {
+    "code": "conflict",
+    "message": "human/agent-readable explanation",
+    "details": {}
+  }
+}
+```
+
+| `ErrorCode` | HTTP Status | `sg` Exit Code |
+|---|---|---|
+| `invalid_input` | 400 | `2` |
+| `unauthenticated` / `forbidden` | 401 / 403 | `3` |
+| `not_found` | 404 | `4` |
+| `conflict` / `idempotency_key_conflict` / `idempotency_in_progress` | 409 | `5` |
+| `quota_exceeded` | 429 | `6` |
+| `git_error` / `internal` | 500 | `1` |
+
+---
+
+## REST Endpoints (v1)
+
+### Principals, Keys, Tokens & Repositories
+- `GET  /healthz`
+- `GET  /api/v1/principals/me`
+- `POST /api/v1/principals` *(admin)*
+- `POST /api/v1/principals/{name}/ssh-keys` *(admin)*
+- `POST /api/v1/principals/{name}/tokens` *(admin)*
+- `POST /api/v1/repos` *(admin)*
+- `GET  /api/v1/repos/{org}/{repo}` *(read)*
+- `PATCH /api/v1/repos/{org}/{repo}/config` *(admin)*
+- `PUT  /api/v1/repos/{org}/{repo}/members/{principal}` *(admin)*
+
+### Pull Requests, Stacks, Approvals & Branch Land
+- `POST /api/v1/repos/{org}/{repo}/pulls` *(write)* — accepts `title`, `body`, `head_branch`, `base_branch`, `merge_strategy` (`squash|merge|rebase`), optional `depends_on_pr`, `meta`.
+- `GET  /api/v1/repos/{org}/{repo}/pulls?state=&head_branch=&base_branch=` *(read)*
+- `GET  /api/v1/repos/{org}/{repo}/pulls/{number}` *(read)* — includes on-demand `changed_files` (scoped to `V_tree..head` for stacked PRs).
+- `PATCH /api/v1/repos/{org}/{repo}/pulls/{number}` *(author or admin)*
+- `POST /api/v1/repos/{org}/{repo}/pulls/{number}/approve` *(write, non-author)*
+- `GET  /api/v1/repos/{org}/{repo}/pulls/{number}/approvals` *(read)*
+- `GET  /api/v1/repos/{org}/{repo}/pulls/{number}/resolution-diff` *(read)*
+- `POST /api/v1/repos/{org}/{repo}/land` *(land/admin + `branch:land`)* — atomic CAS branch land:
+  ```json
+  {
+    "branch": "main",
+    "expected_old_oid": "<40-hex-or-zero-oid>",
+    "target_oid": "<40-hex-commit>",
+    "merged_prs": [{ "number": 12, "expected_head_oid": "<40-hex>" }],
+    "allow_non_ff": false
+  }
+  ```
+
+### Merge Queue & Flaky Tests
+- `POST /api/v1/repos/{org}/{repo}/pulls/{number}/enqueue` *(write)* — `{ "priority": 10 }`
+- `POST /api/v1/repos/{org}/{repo}/pulls/{number}/dequeue` *(author or admin)*
+- `GET  /api/v1/repos/{org}/{repo}/queue?branch=main` *(read)*
+- `POST /api/v1/repos/{org}/{repo}/flaky-tests` *(land/admin)* — `{ "test_name": "...", "associated_paths": ["net/**"], "expires_in_secs": 86400 }`
+- `GET  /api/v1/repos/{org}/{repo}/flaky-tests` *(read)*
+
+### Trials & CI Worker Protocol
+- `POST /api/v1/repos/{org}/{repo}/trials` *(write)* — single (`commit_oid` + optional `expect_fail`) or multi-variant (`variants: [{ name, commit_oid, expect_fail }]`), `base_ref`, `profile`, `priority`, `supersede_key`, `meta`.
+- `GET  /api/v1/repos/{org}/{repo}/jobs?kind=&state=&limit=` *(read)*
+- `GET  /api/v1/repos/{org}/{repo}/jobs/{id}` *(read)*
+- `POST /api/v1/repos/{org}/{repo}/jobs/{id}/cancel` *(requester or admin)*
+- `POST /api/v1/jobs/claim` *(`ci:worker`)* — returns `200 ClaimedJob` or `204 No Content`.
+- `POST /api/v1/jobs/{id}/heartbeat` *(`ci:worker`)* — returns `{ "cancelled": bool, "lease_expires_at": i64 }`.
+- `POST /api/v1/jobs/{id}/report` *(`ci:worker`)* — `{ "worker_id", "lease_token", "outcome": "completed"|"infra_error"|"cancelled", "summary", "first_error", "variant_results": [...] }`.
+
+### Per-Repo Issues
+- `POST /api/v1/repos/{org}/{repo}/issues` *(write)*
+- `GET  /api/v1/repos/{org}/{repo}/issues?state=&label=&unclaimed=` *(read)*
+- `GET  /api/v1/repos/{org}/{repo}/issues/{number}` *(read)*
+- `PATCH /api/v1/repos/{org}/{repo}/issues/{number}` *(author, active claimant, or admin)*
+- `POST /api/v1/repos/{org}/{repo}/issues/{number}/claim` *(write)* — `{ "ttl_secs": 1800 }`
+- `POST /api/v1/repos/{org}/{repo}/issues/{number}/release` *(claimant or admin)*
+- `POST /api/v1/repos/{org}/{repo}/issues/{number}/comments` *(write, idempotent)*
+- `GET  /api/v1/repos/{org}/{repo}/issues/{number}/comments` *(read)*
+
+### Durable Events
+- `GET /api/v1/events?since=<seq>&repo=<org/repo>&follow=<bool>&limit=<n>` *(read)*
+
+Key event types: `push.received`, `pr.created`, `pr.updated`, `pr.approved`, `approval.carried_over`, `approval.cancelled`, `pr.restacked`, `pr.restack_conflict`, `pr.merged`, `branch.landed`, `job.created`, `job.claimed`, `job.requeued`, `job.cancel_requested`, `job.finished`, `queue.enqueued`, `queue.dequeued`, `queue.batch_created`, `queue.stage_advanced`, `queue.provisional_drop`, `queue.provisional_restored`, `queue.flaky_retry`, `queue.bisecting`, `queue.batch_invalidated`, `queue.evicted`, `issue.created`, `issue.updated`, `issue.claimed`, `issue.released`, `issue.commented`, `issue.closed`, `issue.unblocked`.
+
+---
+
+## `sg` CLI Quick Reference
+
+Global flags: `--url`, `--token`, `-R/--repo <org/repo>` (auto-detected from `git remote origin`), `--json`, `--idempotency-key <key>`.
+
+```bash
+sg auth login --url <url> --token <tok>
+sg auth status
+
+sg principal create <name> --kind <user|agent|service> [--admin]
+sg principal add-key <name> --title <t> --file <pub>
+sg principal mint-token <name> --token-name <n> --scopes repo:write
+
+sg repo create <org/repo> [--default-branch main]
+sg repo view
+sg repo add-member <principal> --role <read|ci_worker|write|land|admin>
+
+sg pr create --title "..." [--head <b] [--base main] [--strategy squash] [--depends-on <n>]
+sg pr list [--state open]
+sg pr view <n>
+sg pr close <n> | reopen <n>
+sg pr approve <n> [--expected-head <oid>]
+sg pr approvals <n>
+sg pr resolution-diff <n>
+sg pr sync <n> [--remote origin]
+sg pr enqueue <n> [--priority 10]
+sg pr dequeue <n>
+
+sg branch land <branch> --from <old_oid> --to <target_oid> [--pr <num>:<oid>]...
+
+sg queue status [--branch main]
+sg flaky add <test_name> --path <glob> [--expires-in-secs 604800]
+sg flaky list
+
+sg trial create --commit <oid> [--expect-fail <test>]... [--profile quick] [--priority 10] [--supersede-key <k>]
+sg trial create --variants-file variants.json [--profile quick]
+sg job list | view <id> | cancel <id> | wait <id>
+
+sg worker claim --worker-id <id> [--kinds queue_stage,trial] [--profiles quick_compile]
+sg worker heartbeat <id> --worker-id <id> --lease-token <tok>
+sg worker report <id> --worker-id <id> --lease-token <tok> --file report.json
+
+sg issue create --title "..." [--body "..."] [--label l] [--blocked-by 1]
+sg issue list [--state open] [--label l] [--unclaimed]
+sg issue view <n> | close <n> | claim <n> --ttl-secs 1800 | release <n> | comment <n> --body "..."
+
+sg events [--since 0] [--follow] [--all]
+```

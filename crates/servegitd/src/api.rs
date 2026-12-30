@@ -1,0 +1,1025 @@
+use crate::db::sha256_hex;
+use crate::error::{AppError, AppResult};
+use crate::service::{AppState, AuthContext, IdempotencyCheck, LandIdempotencyFinalize};
+use axum::{
+    Json, Router,
+    body::{Body, Bytes},
+    extract::{Path, Query, State},
+    http::{HeaderMap, Method, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
+    routing::{get, patch, post, put},
+};
+use serde::{Deserialize, Serialize};
+use servegit_core::*;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use tokio::sync::mpsc;
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        // Principals, SSH keys, Tokens
+        .route("/api/v1/principals", post(create_principal))
+        .route("/api/v1/principals/me", get(whoami))
+        .route("/api/v1/principals/{name}/ssh-keys", post(add_ssh_key))
+        .route("/api/v1/principals/{name}/tokens", post(create_token))
+        // Repos & Members
+        .route("/api/v1/repos", post(create_repo))
+        .route("/api/v1/repos/{org}/{repo}", get(get_repo))
+        .route("/api/v1/repos/{org}/{repo}/config", patch(update_repo_config))
+        .route(
+            "/api/v1/repos/{org}/{repo}/members/{principal}",
+            put(set_repo_member),
+        )
+        // Pull Requests & Atomic Branch Land
+        .route("/api/v1/repos/{org}/{repo}/pulls", post(create_pr).get(list_prs))
+        .route(
+            "/api/v1/repos/{org}/{repo}/pulls/{number}",
+            get(get_pr).patch(update_pr),
+        )
+        .route(
+            "/api/v1/repos/{org}/{repo}/pulls/{number}/approve",
+            post(approve_pr),
+        )
+        .route(
+            "/api/v1/repos/{org}/{repo}/pulls/{number}/approvals",
+            get(get_pr_approvals),
+        )
+        .route(
+            "/api/v1/repos/{org}/{repo}/pulls/{number}/resolution-diff",
+            get(get_pr_resolution_diff),
+        )
+        .route(
+            "/api/v1/repos/{org}/{repo}/pulls/{number}/enqueue",
+            post(enqueue_pr),
+        )
+        .route(
+            "/api/v1/repos/{org}/{repo}/pulls/{number}/dequeue",
+            post(dequeue_pr),
+        )
+        .route("/api/v1/repos/{org}/{repo}/queue", get(get_queue_status))
+        .route(
+            "/api/v1/repos/{org}/{repo}/flaky-tests",
+            post(upsert_flaky_test).get(list_flaky_tests),
+        )
+        .route("/api/v1/repos/{org}/{repo}/land", post(land_branch))
+        // Issues (Milestone 4)
+        .route(
+            "/api/v1/repos/{org}/{repo}/issues",
+            post(create_issue).get(list_issues),
+        )
+        .route(
+            "/api/v1/repos/{org}/{repo}/issues/{number}",
+            get(get_issue).patch(update_issue),
+        )
+        .route(
+            "/api/v1/repos/{org}/{repo}/issues/{number}/claim",
+            post(claim_issue),
+        )
+        .route(
+            "/api/v1/repos/{org}/{repo}/issues/{number}/release",
+            post(release_issue),
+        )
+        .route(
+            "/api/v1/repos/{org}/{repo}/issues/{number}/comments",
+            post(add_issue_comment).get(list_issue_comments),
+        )
+        // Trials & Jobs
+        .route("/api/v1/repos/{org}/{repo}/trials", post(create_trial))
+        .route("/api/v1/repos/{org}/{repo}/jobs", get(list_jobs))
+        .route("/api/v1/repos/{org}/{repo}/jobs/{id}", get(get_job))
+        .route("/api/v1/repos/{org}/{repo}/jobs/{id}/cancel", post(cancel_job))
+        // Worker Protocol
+        .route("/api/v1/jobs/claim", post(claim_job))
+        .route("/api/v1/jobs/{id}/heartbeat", post(heartbeat_job))
+        .route("/api/v1/jobs/{id}/report", post(report_job))
+        // Events
+        .route("/api/v1/events", get(events_handler))
+        .with_state(state)
+}
+
+async fn healthz() -> impl IntoResponse {
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
+}
+
+fn extract_raw_token(headers: &HeaderMap) -> AppResult<String> {
+    let val = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| AppError::unauthenticated("missing Authorization header"))?;
+    let token = val
+        .strip_prefix("Bearer ")
+        .ok_or_else(|| AppError::unauthenticated("Authorization must use Bearer scheme"))?
+        .trim();
+    if token.is_empty() {
+        return Err(AppError::unauthenticated("empty Bearer token"));
+    }
+    Ok(token.to_string())
+}
+
+fn extract_auth(state: &AppState, headers: &HeaderMap) -> AppResult<AuthContext> {
+    let token = extract_raw_token(headers)?;
+    state.authenticate_token(&token)
+}
+
+fn extract_idem_key(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("Idempotency-Key")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn json_response(status: StatusCode, body: String) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+struct IdemDropGuard {
+    state: AppState,
+    principal_id: i64,
+    key: Option<String>,
+}
+
+impl Drop for IdemDropGuard {
+    fn drop(&mut self) {
+        if let Some(k) = self.key.take() {
+            // Release in_progress reservation if HTTP client disconnected before completion.
+            self.state.finish_idempotency(self.principal_id, &k, 500, "");
+        }
+    }
+}
+
+async fn run_idempotent<T, F, Fut>(
+    state: &AppState,
+    auth: &AuthContext,
+    headers: &HeaderMap,
+    method: &Method,
+    uri: &Uri,
+    raw_body: &[u8],
+    success_status: StatusCode,
+    f: F,
+) -> Response
+where
+    T: Serialize,
+    F: FnOnce(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = AppResult<T>>,
+{
+    let idem_key = extract_idem_key(headers);
+    let mut guard = IdemDropGuard {
+        state: state.clone(),
+        principal_id: auth.principal.id,
+        key: None,
+    };
+
+    if let Some(ref key) = idem_key {
+        let path_q = uri.path_and_query().map(|p| p.as_str()).unwrap_or(uri.path());
+        let req_hash = sha256_hex(raw_body);
+        match state.begin_idempotency(auth.principal.id, key, method.as_str(), path_q, &req_hash) {
+            Ok(IdempotencyCheck::Proceed) => {
+                guard.key = Some(key.clone());
+            }
+            Ok(IdempotencyCheck::Replay {
+                status_code,
+                response_body,
+            }) => {
+                let st = StatusCode::from_u16(status_code).unwrap_or(StatusCode::OK);
+                return json_response(st, response_body);
+            }
+            Err(e) => return e.into_response(),
+        }
+    }
+
+    match f(idem_key.clone()).await {
+        Ok(val) => {
+            let body = serde_json::to_string(&val).unwrap_or_else(|_| "{}".into());
+            if let Some(key) = guard.key.take() {
+                state.finish_idempotency(auth.principal.id, &key, success_status.as_u16(), &body);
+            }
+            json_response(success_status, body)
+        }
+        Err(err) => {
+            let status_u16 = err.code.http_status();
+            let body = serde_json::to_string(&err.envelope()).unwrap_or_else(|_| "{}".into());
+            if let Some(key) = guard.key.take() {
+                state.finish_idempotency(auth.principal.id, &key, status_u16, &body);
+            }
+            err.into_response()
+        }
+    }
+}
+
+fn parse_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> AppResult<T> {
+    serde_json::from_slice(bytes).map_err(|e| AppError::invalid(format!("invalid JSON body: {e}")))
+}
+
+// ---------------------------------------------------------------------------
+// Principals, Keys, Tokens
+// ---------------------------------------------------------------------------
+
+async fn whoami(State(state): State<AppState>, headers: HeaderMap) -> AppResult<Json<WhoAmI>> {
+    let auth = extract_auth(&state, &headers)?;
+    Ok(Json(WhoAmI {
+        principal: auth.principal,
+        scopes: auth.scopes,
+    }))
+}
+
+async fn create_principal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    let auth = match extract_auth(&state, &headers) {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    if let Err(e) = auth.require_admin() {
+        return e.into_response();
+    }
+    run_idempotent(&state, &auth, &headers, &method, &uri, &body, StatusCode::CREATED, |_| async {
+        let req: CreatePrincipalRequest = parse_json(&body)?;
+        state.create_principal(Some(auth.principal.id), req)
+    })
+    .await
+}
+
+async fn add_ssh_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    method: Method,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    let auth = match extract_auth(&state, &headers) {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    // Admin scope required for SSH key management (prevents read-only HTTP token -> SSH write escalation).
+    if let Err(e) = auth.require_admin() {
+        return e.into_response();
+    }
+    run_idempotent(&state, &auth, &headers, &method, &uri, &body, StatusCode::CREATED, |_| async {
+        let req: AddSshKeyRequest = parse_json(&body)?;
+        state.add_ssh_key(Some(auth.principal.id), &name, req)
+    })
+    .await
+}
+
+async fn create_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    method: Method,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    let auth = match extract_auth(&state, &headers) {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    // Admin scope required for token minting (prevents expiring-token self-renewal bypass).
+    if let Err(e) = auth.require_admin() {
+        return e.into_response();
+    }
+    run_idempotent(&state, &auth, &headers, &method, &uri, &body, StatusCode::CREATED, |_| async {
+        let req: CreateTokenRequest = parse_json(&body)?;
+        state.create_api_token(Some(auth.principal.id), &name, req)
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Repos & Members
+// ---------------------------------------------------------------------------
+
+async fn create_repo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    let auth = match extract_auth(&state, &headers) {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    if let Err(e) = auth.require_admin() {
+        return e.into_response();
+    }
+    run_idempotent(&state, &auth, &headers, &method, &uri, &body, StatusCode::CREATED, |_| async {
+        let req: CreateRepoRequest = parse_json(&body)?;
+        state.create_repo(auth.principal.id, req).await
+    })
+    .await
+}
+
+async fn get_repo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name)): Path<(String, String)>,
+) -> AppResult<Json<Repo>> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::RepoRead, RepoRole::can_read)?;
+    Ok(Json(repo))
+}
+
+async fn update_repo_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name)): Path<(String, String)>,
+    Json(cfg): Json<RepoConfig>,
+) -> AppResult<Json<Repo>> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::Admin, RepoRole::is_admin)?;
+    let updated = state.update_repo_config(auth.principal.id, &repo, cfg)?;
+    if updated.config.queue.enabled && !updated.config.queue.paused {
+        for b in &updated.config.protected_branches {
+            let _ = state.advance_queue(&updated, b).await;
+        }
+    }
+    Ok(Json(updated))
+}
+
+async fn set_repo_member(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name, principal)): Path<(String, String, String)>,
+    Json(req): Json<SetMemberRequest>,
+) -> AppResult<StatusCode> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::Admin, RepoRole::is_admin)?;
+    state.set_repo_member(auth.principal.id, &repo, &principal, req.role)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// Pull Requests & Atomic Branch Land
+// ---------------------------------------------------------------------------
+
+async fn create_pr(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name)): Path<(String, String)>,
+    method: Method,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    let auth = match extract_auth(&state, &headers) {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    let repo = match state.get_repo(&org, &repo_name) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    if let Err(e) =
+        state.require_repo_access(&auth, repo.id, TokenScope::RepoWrite, RepoRole::can_write)
+    {
+        return e.into_response();
+    }
+    run_idempotent(&state, &auth, &headers, &method, &uri, &body, StatusCode::CREATED, |_| async {
+        let req: CreatePullRequest = parse_json(&body)?;
+        state.create_pr(&auth.principal, &repo, req).await
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct ListPrsQuery {
+    state: Option<String>,
+    head_branch: Option<String>,
+    base_branch: Option<String>,
+}
+
+async fn list_prs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name)): Path<(String, String)>,
+    Query(q): Query<ListPrsQuery>,
+) -> AppResult<Json<Vec<PullRequest>>> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::RepoRead, RepoRole::can_read)?;
+    let st = match q.state.as_deref() {
+        Some(s) => Some(
+            PrState::parse(s)
+                .ok_or_else(|| AppError::invalid(format!("invalid PR state '{s}'")))?,
+        ),
+        None => None,
+    };
+    let prs = state.list_prs(
+        repo.id,
+        st,
+        q.head_branch.as_deref(),
+        q.base_branch.as_deref(),
+    )?;
+    Ok(Json(prs))
+}
+
+async fn get_pr(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name, number)): Path<(String, String, i64)>,
+) -> AppResult<Json<PullRequest>> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::RepoRead, RepoRole::can_read)?;
+    let pr = state.get_pr(&repo, number).await?;
+    Ok(Json(pr))
+}
+
+async fn update_pr(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name, number)): Path<(String, String, i64)>,
+    Json(req): Json<UpdatePullRequest>,
+) -> AppResult<Json<PullRequest>> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    let role =
+        state.require_repo_access(&auth, repo.id, TokenScope::RepoWrite, RepoRole::can_write)?;
+    let pr = state.update_pr(&auth.principal, role, &repo, number, req).await?;
+    Ok(Json(pr))
+}
+
+async fn approve_pr(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name, number)): Path<(String, String, i64)>,
+    Json(req): Json<ApprovePrRequest>,
+) -> AppResult<Json<PrApproval>> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::RepoWrite, RepoRole::can_write)?;
+    let app = state.approve_pr(&auth.principal, &repo, number, req).await?;
+    // Advance queue immediately in case this PR was waiting for approval!
+    if let Ok(pr) = state.get_pr_row(repo.id, number) {
+        let _ = state.advance_queue(&repo, &pr.base_branch).await;
+    }
+    Ok(Json(app))
+}
+
+async fn get_pr_approvals(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name, number)): Path<(String, String, i64)>,
+) -> AppResult<Json<ApprovalStatus>> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::RepoRead, RepoRole::can_read)?;
+    let status = state.get_pr_approval_status(&repo, number).await?;
+    Ok(Json(status))
+}
+
+async fn get_pr_resolution_diff(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name, number)): Path<(String, String, i64)>,
+) -> AppResult<Json<ResolutionDiffResponse>> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::RepoRead, RepoRole::can_read)?;
+    let diff = state.get_pr_resolution_diff(&repo, number)?;
+    Ok(Json(diff))
+}
+
+async fn land_branch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name)): Path<(String, String)>,
+    method: Method,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    let auth = match extract_auth(&state, &headers) {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    let repo = match state.get_repo(&org, &repo_name) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    let role = match state.require_repo_access(
+        &auth,
+        repo.id,
+        TokenScope::BranchLand,
+        RepoRole::can_land,
+    ) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    run_idempotent(&state, &auth, &headers, &method, &uri, &body, StatusCode::OK, |idem_key| async {
+        let req: LandBranchRequest = parse_json(&body)?;
+        let finalize = idem_key.map(|key| LandIdempotencyFinalize {
+            principal_id: auth.principal.id,
+            key,
+        });
+        state
+            .land_branch(&auth.principal, role, &repo, req, finalize)
+            .await
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Trials & Jobs & Worker Protocol
+// ---------------------------------------------------------------------------
+
+async fn create_trial(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name)): Path<(String, String)>,
+    method: Method,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    let auth = match extract_auth(&state, &headers) {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    let repo = match state.get_repo(&org, &repo_name) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    let role = match state.require_repo_access(
+        &auth,
+        repo.id,
+        TokenScope::RepoWrite,
+        RepoRole::can_write,
+    ) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    run_idempotent(&state, &auth, &headers, &method, &uri, &body, StatusCode::CREATED, |_| async {
+        let req: CreateTrialRequest = parse_json(&body)?;
+        state.create_trial(&auth.principal, role, &repo, req).await
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct ListJobsQuery {
+    kind: Option<String>,
+    state: Option<String>,
+    limit: Option<u32>,
+}
+
+async fn list_jobs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name)): Path<(String, String)>,
+    Query(q): Query<ListJobsQuery>,
+) -> AppResult<Json<Vec<Job>>> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::RepoRead, RepoRole::can_read)?;
+    let kind = match q.kind.as_deref() {
+        Some(k) => Some(
+            JobKind::parse(k).ok_or_else(|| AppError::invalid(format!("invalid job kind '{k}'")))?,
+        ),
+        None => None,
+    };
+    let st = match q.state.as_deref() {
+        Some(s) => Some(
+            JobState::parse(s)
+                .ok_or_else(|| AppError::invalid(format!("invalid job state '{s}'")))?,
+        ),
+        None => None,
+    };
+    let jobs = state.list_jobs(repo.id, kind, st, q.limit.unwrap_or(50))?;
+    Ok(Json(jobs))
+}
+
+async fn get_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name, job_id)): Path<(String, String, i64)>,
+) -> AppResult<Json<Job>> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::RepoRead, RepoRole::can_read)?;
+    let job = state.get_job(job_id)?;
+    if job.repo_id != repo.id {
+        return Err(AppError::not_found(format!("job #{job_id} not found")));
+    }
+    Ok(Json(job))
+}
+
+async fn cancel_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name, job_id)): Path<(String, String, i64)>,
+) -> AppResult<Json<Job>> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    let role =
+        state.require_repo_access(&auth, repo.id, TokenScope::RepoWrite, RepoRole::can_write)?;
+    let job = state.get_job(job_id)?;
+    if job.repo_id != repo.id {
+        return Err(AppError::not_found(format!("job #{job_id} not found")));
+    }
+    let updated = state.cancel_job(&auth.principal, role, job_id)?;
+    Ok(Json(updated))
+}
+
+async fn claim_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ClaimJobRequest>,
+) -> AppResult<Response> {
+    let auth = extract_auth(&state, &headers)?;
+    match state.claim_job(&auth, req)? {
+        Some(claimed) => Ok((StatusCode::OK, Json(claimed)).into_response()),
+        None => Ok(StatusCode::NO_CONTENT.into_response()),
+    }
+}
+
+async fn heartbeat_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(job_id): Path<i64>,
+    Json(req): Json<HeartbeatRequest>,
+) -> AppResult<Json<HeartbeatResponse>> {
+    let auth = extract_auth(&state, &headers)?;
+    let resp = state.heartbeat_job(&auth, job_id, req)?;
+    Ok(Json(resp))
+}
+
+async fn report_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(job_id): Path<i64>,
+    Json(req): Json<ReportJobRequest>,
+) -> AppResult<Json<Job>> {
+    let auth = extract_auth(&state, &headers)?;
+    let job = state.report_job(&auth, job_id, req)?;
+    if job.kind == JobKind::QueueStage {
+        if let Err(e) = state.advance_queue_for_job(job.id).await {
+            tracing::warn!(job_id = job.id, "advance_queue_for_job failed: {e}");
+        }
+    }
+    Ok(Json(job))
+}
+
+// ---------------------------------------------------------------------------
+// Merge Queue & Flaky Tests (Milestone 3)
+// ---------------------------------------------------------------------------
+
+async fn enqueue_pr(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name, number)): Path<(String, String, i64)>,
+    method: Method,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    let auth = match extract_auth(&state, &headers) {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    let repo = match state.get_repo(&org, &repo_name) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    let role = match state.require_repo_access(
+        &auth,
+        repo.id,
+        TokenScope::RepoWrite,
+        RepoRole::can_write,
+    ) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    run_idempotent(&state, &auth, &headers, &method, &uri, &body, StatusCode::CREATED, |_| async {
+        let req: EnqueuePrRequest = if body.is_empty() {
+            EnqueuePrRequest { priority: 10 }
+        } else {
+            parse_json(&body)?
+        };
+        state.enqueue_pr(&auth.principal, role, &repo, number, req).await
+    })
+    .await
+}
+
+async fn dequeue_pr(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name, number)): Path<(String, String, i64)>,
+) -> AppResult<Json<QueueEntry>> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    let role =
+        state.require_repo_access(&auth, repo.id, TokenScope::RepoWrite, RepoRole::can_write)?;
+    let entry = state.dequeue_pr(&auth.principal, role, &repo, number).await?;
+    Ok(Json(entry))
+}
+
+#[derive(Deserialize)]
+struct QueueQuery {
+    branch: Option<String>,
+}
+
+async fn get_queue_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name)): Path<(String, String)>,
+    Query(q): Query<QueueQuery>,
+) -> AppResult<Json<QueueStatusResponse>> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::RepoRead, RepoRole::can_read)?;
+    let branch = q.branch.unwrap_or_else(|| repo.default_branch.clone());
+    let status = state.get_queue_status(&repo, &branch)?;
+    Ok(Json(status))
+}
+
+async fn upsert_flaky_test(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name)): Path<(String, String)>,
+    Json(req): Json<CreateFlakyTestRequest>,
+) -> AppResult<(StatusCode, Json<FlakyTestEntry>)> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    // Require Land or Admin role so ordinary agents cannot waive flaky tests arbitrarily (H8).
+    state.require_repo_access(&auth, repo.id, TokenScope::RepoWrite, RepoRole::can_land)?;
+    let entry = state.upsert_flaky_test(&auth.principal, &repo, req)?;
+    Ok((StatusCode::CREATED, Json(entry)))
+}
+
+async fn list_flaky_tests(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name)): Path<(String, String)>,
+) -> AppResult<Json<Vec<FlakyTestEntry>>> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::RepoRead, RepoRole::can_read)?;
+    let items = state.list_flaky_tests(repo.id)?;
+    Ok(Json(items))
+}
+
+// ---------------------------------------------------------------------------
+// Per-Repo Issues (Milestone 4)
+// ---------------------------------------------------------------------------
+
+async fn create_issue(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name)): Path<(String, String)>,
+    method: Method,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    let auth = match extract_auth(&state, &headers) {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    let repo = match state.get_repo(&org, &repo_name) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    if let Err(e) =
+        state.require_repo_access(&auth, repo.id, TokenScope::RepoWrite, RepoRole::can_write)
+    {
+        return e.into_response();
+    }
+    run_idempotent(&state, &auth, &headers, &method, &uri, &body, StatusCode::CREATED, |_| async {
+        let req: CreateIssueRequest = parse_json(&body)?;
+        state.create_issue(&auth.principal, &repo, req)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct ListIssuesQuery {
+    state: Option<String>,
+    label: Option<String>,
+    #[serde(default)]
+    unclaimed: bool,
+}
+
+async fn list_issues(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name)): Path<(String, String)>,
+    Query(q): Query<ListIssuesQuery>,
+) -> AppResult<Json<Vec<Issue>>> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::RepoRead, RepoRole::can_read)?;
+    let st = match q.state.as_deref() {
+        Some(s) => Some(
+            IssueState::parse(s)
+                .ok_or_else(|| AppError::invalid(format!("invalid issue state '{s}'")))?,
+        ),
+        None => None,
+    };
+    let issues = state.list_issues(repo.id, st, q.label.as_deref(), q.unclaimed)?;
+    Ok(Json(issues))
+}
+
+async fn get_issue(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name, number)): Path<(String, String, i64)>,
+) -> AppResult<Json<Issue>> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::RepoRead, RepoRole::can_read)?;
+    let issue = state.get_issue(repo.id, number)?;
+    Ok(Json(issue))
+}
+
+async fn update_issue(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name, number)): Path<(String, String, i64)>,
+    Json(req): Json<UpdateIssueRequest>,
+) -> AppResult<Json<Issue>> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    let role =
+        state.require_repo_access(&auth, repo.id, TokenScope::RepoWrite, RepoRole::can_write)?;
+    let issue = state.update_issue(&auth.principal, role, &repo, number, req)?;
+    Ok(Json(issue))
+}
+
+async fn claim_issue(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name, number)): Path<(String, String, i64)>,
+    Json(req): Json<ClaimIssueRequest>,
+) -> AppResult<Json<Issue>> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::RepoWrite, RepoRole::can_write)?;
+    let issue = state.claim_issue(&auth.principal, &repo, number, req)?;
+    Ok(Json(issue))
+}
+
+async fn release_issue(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name, number)): Path<(String, String, i64)>,
+) -> AppResult<Json<Issue>> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    let role =
+        state.require_repo_access(&auth, repo.id, TokenScope::RepoWrite, RepoRole::can_write)?;
+    let issue = state.release_issue(&auth.principal, role, &repo, number)?;
+    Ok(Json(issue))
+}
+
+async fn add_issue_comment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name, number)): Path<(String, String, i64)>,
+    method: Method,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    let auth = match extract_auth(&state, &headers) {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    let repo = match state.get_repo(&org, &repo_name) {
+        Ok(r) => r,
+        Err(e) => return e.into_response(),
+    };
+    if let Err(e) =
+        state.require_repo_access(&auth, repo.id, TokenScope::RepoWrite, RepoRole::can_write)
+    {
+        return e.into_response();
+    }
+    run_idempotent(&state, &auth, &headers, &method, &uri, &body, StatusCode::CREATED, |_| async {
+        let req: CreateCommentRequest = parse_json(&body)?;
+        state.add_issue_comment(&auth.principal, &repo, number, req)
+    })
+    .await
+}
+
+async fn list_issue_comments(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name, number)): Path<(String, String, i64)>,
+) -> AppResult<Json<Vec<IssueComment>>> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::RepoRead, RepoRole::can_read)?;
+    let comments = state.list_issue_comments(repo.id, number)?;
+    Ok(Json(comments))
+}
+
+// ---------------------------------------------------------------------------
+// Events (pure SQLite tailing + Notify)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    #[serde(default)]
+    since: i64,
+    repo: Option<String>,
+    #[serde(default)]
+    follow: bool,
+    limit: Option<u32>,
+}
+
+struct ReceiverStream {
+    rx: mpsc::Receiver<Result<Bytes, std::io::Error>>,
+}
+
+impl futures_core::Stream for ReceiverStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+async fn events_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<EventsQuery>,
+) -> AppResult<Response> {
+    let raw_token = extract_raw_token(&headers)?;
+    let auth = state.authenticate_token(&raw_token)?;
+    auth.require_scope(TokenScope::RepoRead)?;
+
+    let repo_id_filter = if let Some(ref slug) = q.repo {
+        let (org, name) = parse_repo_slug(slug).map_err(AppError::invalid)?;
+        let repo = state.get_repo(&org, &name)?;
+        state.require_repo_access(&auth, repo.id, TokenScope::RepoRead, RepoRole::can_read)?;
+        Some(repo.id)
+    } else {
+        None
+    };
+
+    if !q.follow {
+        let events = state.list_events(&auth, q.since, repo_id_filter, q.limit.unwrap_or(100))?;
+        return Ok((StatusCode::OK, Json(events)).into_response());
+    }
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+    let mut cursor = q.since;
+    tokio::spawn(async move {
+        loop {
+            // Re-validate token on every wake so revoked/expired tokens stop receiving events.
+            let Ok(cur_auth) = state.authenticate_token(&raw_token) else {
+                return;
+            };
+            if cur_auth.require_scope(TokenScope::RepoRead).is_err() {
+                return;
+            }
+
+            // Pin and enable Notify waiter BEFORE querying SQLite so zero commits are missed.
+            let notified = state.events_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let batch = match state.list_events(&cur_auth, cursor, repo_id_filter, 100) {
+                Ok(b) => b,
+                Err(_) => break,
+            };
+
+            if !batch.is_empty() {
+                for ev in batch {
+                    cursor = ev.seq;
+                    let Ok(mut line) = serde_json::to_string(&ev) else {
+                        continue;
+                    };
+                    line.push('\n');
+                    if tx.send(Ok(Bytes::from(line))).await.is_err() {
+                        return;
+                    }
+                }
+                continue;
+            }
+
+            tokio::select! {
+                _ = notified => {},
+                _ = tx.closed() => return,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {},
+            }
+        }
+    });
+
+    let body = Body::from_stream(ReceiverStream { rx });
+    let resp = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(body)
+        .map_err(|e| AppError::internal(format!("failed building event stream: {e}")))?;
+    Ok(resp)
+}
