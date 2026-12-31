@@ -24,6 +24,8 @@ const PAUSE: Duration = Duration::from_secs(2);
 const AWAY: Duration = Duration::from_secs(30 * 60);
 /// The exit code then.
 const LOST: i32 = 7;
+/// The exit code when for as long no builder might take the job.
+const NO_BUILDER: i32 = 8;
 
 /// The events of a repository, across restarts of the server.
 struct Tail {
@@ -267,12 +269,30 @@ pub async fn job_wait(client: &Client, (org, name): (String, String), id: i64, p
     // A fault of the first request ends the command: the address may be wrong.
     let mut job: Job = tail.client.send(Method::GET, &format!("/api/v1/repos/{}/{path}", tail.repo), None::<&()>).await?;
     let mut made = Some(job.created_at);
+    let mut since = None;
     while !job.state.is_terminal() {
+        alone(&mut since, &job)?;
         tokio::time::sleep(poll).await;
         job = tail.ask_only(&path).await?;
         same("job", id, &mut made, job.created_at)?;
     }
     Ok(job)
+}
+
+/// Says once that no builder may take the job, and gives up when it has been so for too long.
+fn alone(since: &mut Option<Instant>, job: &Job) -> Result<(), CliErr> {
+    let Some(why) = crate::nobody(job) else {
+        *since = None;
+        return Ok(());
+    };
+    if since.is_none() {
+        eprintln!("{why}");
+    }
+    if since.get_or_insert_with(Instant::now).elapsed() < AWAY {
+        return Ok(());
+    }
+    let message = format!("gave up after {} minutes: {why}", AWAY.as_secs() / 60);
+    Err(CliErr { exit_code: NO_BUILDER, ..CliErr::generic(message) })
 }
 
 /// Who the caller is, and what is known to be theirs or not. Each PR and job is asked for once.
@@ -456,6 +476,24 @@ mod tests {
         tail.heard = long_ago();
         assert_eq!(tail.ask_only::<Value>("jobs/7").await.ok(), Some(json!(1)));
         assert_eq!(tail.ask_only::<Value>("jobs/7").await.expect_err("no fault").message, "HTTP 404: ");
+    }
+
+    #[test]
+    fn a_job_that_no_builder_may_take_is_given_up_only_when_it_was_so_all_the_time() {
+        let job = |no_builder| -> Job {
+            serde_json::from_value(json!({
+                "id": 3, "repo_id": 1, "repo": "o/r", "kind": "trial", "requested_by": "a", "priority": 1, "profile": "p",
+                "base_oid": "", "head_oid": "", "variants": [], "state": "queued", "attempt": 0, "max_attempts": 3,
+                "meta": {}, "created_at": 1, "no_builder": no_builder
+            }))
+            .unwrap()
+        };
+        let mut since = Some(long_ago());
+        assert!(alone(&mut since, &job(false)).is_ok() && since.is_none());
+        assert!(alone(&mut since, &job(true)).is_ok() && since.is_some());
+        since = Some(long_ago());
+        let end = alone(&mut since, &job(true)).expect_err("it waits on");
+        assert!(end.exit_code == NO_BUILDER && end.message.contains("no builder has a valid key for trials"), "{}", end.message);
     }
 
     fn long_ago() -> Instant {

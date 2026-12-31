@@ -1728,7 +1728,9 @@ impl AppState {
                     row_to_job,
                 )
                 .optional()?;
-            job.ok_or_else(|| AppError::not_found(format!("job #{job_id} not found")))
+            let mut job = job.ok_or_else(|| AppError::not_found(format!("job #{job_id} not found")))?;
+            job.no_builder = job.state == JobState::Queued && !crate::tokens::a_builder_may(conn, job.repo_id, job.kind)?;
+            Ok(job)
         })
     }
 
@@ -2843,6 +2845,7 @@ fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         created_at: r.get(19)?,
         started_at: r.get(20)?,
         finished_at: r.get(21)?,
+        no_builder: false,
     })
 }
 

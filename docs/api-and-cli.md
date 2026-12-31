@@ -31,6 +31,9 @@ All HTTP errors return:
 | `quota_exceeded` | 429 | `6` |
 | `git_error` / `internal` | 500 | `1` |
 
+Two codes stand for no answer of the server: `7`, a command that waits has not reached it for 30 minutes; `8`, `sg job
+wait` has waited for 30 minutes in which no builder might take the job.
+
 ---
 
 ## REST Endpoints (v1)
@@ -77,7 +80,7 @@ No call and no push moves a protected branch: only the merge queue does. The fir
 ### Trials & CI Worker Protocol
 - `POST /api/v1/repos/{org}/{repo}/trials` *(write)* — single (`commit_oid` + optional `expect_fail`) or multi-variant (`variants: [{ name, commit_oid, expect_fail }]`), `base_ref`, `profile`, `priority`, `supersede_key`, `meta`.
 - `GET  /api/v1/repos/{org}/{repo}/jobs?kind=&state=&limit=` *(read)*
-- `GET  /api/v1/repos/{org}/{repo}/jobs/{id}` *(read)*
+- `GET  /api/v1/repos/{org}/{repo}/jobs/{id}` *(read)* — `"no_builder": true` while it is queued and no builder has a valid key for jobs of its kind in this repository: it waits until an admin adds one. The answer to a new trial has it too, the list has not. Left out otherwise, which does not say that a builder runs. The key of an admin, which may claim everything, is not one of a builder.
 - `GET  /api/v1/repos/{org}/{repo}/jobs/{id}/log` *(read)* — what the runner sent, as text; `404` if there is none.
 - `POST /api/v1/repos/{org}/{repo}/jobs/{id}/cancel` *(requester or admin)*
 - `POST /api/v1/jobs/claim` *(`ci:worker`)* — returns `200 ClaimedJob` or `204 No Content`.

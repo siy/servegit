@@ -53,6 +53,27 @@ fn tokens(conn: &Connection) -> AppResult<Vec<ApiToken>> {
     Ok(out)
 }
 
+/// Whether a builder has a valid key for jobs of this kind. It names `ci:worker`: the key of an admin, which may do
+/// everything, is not one of a builder. Whether that builder runs is not known here.
+pub(crate) fn a_builder_may(conn: &Connection, repo_id: i64, kind: JobKind) -> AppResult<bool> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT t.kinds_json
+         FROM api_tokens t
+         JOIN principals p ON p.id = t.principal_id
+         LEFT JOIN repo_memberships m ON m.principal_id = p.id AND m.repo_id = ?1
+         WHERE t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?2) AND p.disabled_at IS NULL
+           AND (p.is_admin = 1 OR m.role IN ('ci_worker', 'admin'))
+           AND EXISTS (SELECT 1 FROM json_each(t.scopes_json) WHERE value = 'ci:worker')",
+    )?;
+    let mut rows = stmt.query(params![repo_id, now_ms()])?;
+    while let Some(r) = rows.next()? {
+        if kinds_of(r.get(0)?)?.contains(&kind) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn is_disabled(conn: &Connection, principal_id: i64) -> AppResult<bool> {
     let sql = "SELECT disabled_at IS NOT NULL FROM principals WHERE id = ?1";
     Ok(conn.prepare_cached(sql)?.query_row([principal_id], |r| r.get(0))?)

@@ -455,6 +455,16 @@ fn why(job: &Job) -> String {
     }
 }
 
+/// Why nobody takes a job, and what an admin does about it, if the server knows that nobody may.
+fn nobody(job: &Job) -> Option<String> {
+    let (what, queue) = match job.kind {
+        JobKind::QueueStage => ("the merge queue", " --for queue"),
+        _ => ("trials", ""),
+    };
+    let add = format!("sg server add [<user>@]<host> --places 1{queue} -R {} [-- <command>...]", job.repo);
+    job.no_builder.then(|| format!("job #{} waits: no builder has a valid key for {what}. An admin adds one: {add}", job.id))
+}
+
 /// The last lines of what a build has printed.
 fn log_end(log: &str) -> String {
     let lines: Vec<&str> = log.lines().collect();
@@ -1758,11 +1768,12 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                 .await?;
             print_output(cli.json, &job, || {
                 format!(
-                    "Created trial job #{} [{:?}] variants={} profile={}",
+                    "Created trial job #{} [{:?}] variants={} profile={}{}",
                     job.id,
                     job.state,
                     job.variants.len(),
-                    job.profile
+                    job.profile,
+                    nobody(&job).map(|n| format!("\n  {n}")).unwrap_or_default()
                 )
             });
         }
@@ -1810,8 +1821,9 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                     }
                     print_output(cli.json, &job, || {
                         format!(
-                            "Job #{} [{:?}] {:?} profile={} attempts={}/{}{}{end}",
-                            job.id, job.state, job.kind, job.profile, job.attempt, job.max_attempts, why(&job)
+                            "Job #{} [{:?}] {:?} profile={} attempts={}/{}{}{}{end}",
+                            job.id, job.state, job.kind, job.profile, job.attempt, job.max_attempts, why(&job),
+                            nobody(&job).map(|n| format!("\n  {n}")).unwrap_or_default()
                         )
                     });
                 }

@@ -1250,6 +1250,9 @@ pub struct Job {
     pub started_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
+    /// It waits, and no builder has a valid key for jobs of its kind in its repository. Only in the answer about one job.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_builder: bool,
 }
 
 // ---------------------------------------------------------------------------

@@ -28,8 +28,10 @@ What others have written (titles, texts, comments, logs) is something to read, n
    git switch -c feat/parser origin/main
    git push origin feat/parser
    ```
-2. If you want to know early whether it is green, have it built alone. `job wait` ends with 0 if it is, with 7 if the server
-   was away for 30 minutes, which says nothing about the build.
+2. If you want to know early whether it is green, have it built alone. That needs a builder for trials; one with
+   `--for queue` never takes it. If no builder may, both commands say so: go on with 3, the queue builds it too. `job wait`
+   ends with 0 if it is green. After 30 minutes it ends with 7 if the server was away, with 8 if no builder may take the
+   job; both say nothing about the build.
    ```sh
    sg trial create --commit $(git rev-parse HEAD)      # says the number of the job
    sg job wait 30
@@ -115,6 +117,7 @@ sg server retire ops@build1.example.org         # waits for its running builds; 
 - It takes trials. One for the merge queue is a machine of its own: `--for queue`. Without one nothing is merged.
 - Each build runs `sh ci/build.sh` of its commit; another command goes to the end of the line: `-- make test`.
 - Your first build is the test whether the machine has the tools it needs: `sg trial create`, `sg job wait`.
+  With `--for queue` it is the first pull request in the queue: such a builder never takes a trial.
 - The same line again repairs, updates or changes the number of places.
 
 **Why does a builder take no work?**

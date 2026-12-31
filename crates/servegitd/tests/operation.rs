@@ -2833,3 +2833,41 @@ async fn a_restored_server_that_is_past_the_last_event_seen_is_noticed_by_all_wh
         assert_eq!(said.matches("any more").count(), 1, "{said}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_no_builder_may_take_says_so_until_one_may() {
+    let site = Site::start(QUICK).await;
+    let sg = |args: &[&str]| ok(site.sg(&site.token, &[&["-R", "default/app"], args].concat()));
+    // What is left counts for no trial: a key of the queue, and the admin's own, which may do everything.
+    site.call(Method::POST, "/principals/runner/disable", json!({})).await;
+    site.worker_token("queue", json!({"kinds": ["queue_stage"]})).await;
+    ok(site.push("HEAD:refs/heads/topic"));
+    let head = ok(site.git(&["rev-parse", "HEAD"]));
+    let none = "no builder has a valid key for trials";
+    let made = sg(&["trial", "create", "--commit", &head]);
+    assert!(made.contains(none) && made.contains("sg server add"), "{made}");
+    let id = made.split(['#', ' ']).find(|w| w.parse::<i64>().is_ok()).unwrap();
+    assert!(sg(&["job", "view", id]).contains(none));
+    let mut waiting = site.waiting(&site.token, &["job", "wait", id, "--poll-secs", "1"]).await;
+    waiting.until(none).await;
+
+    let nobody = async || site.call(Method::GET, &format!("/repos/default/app/jobs/{id}"), json!({})).await["no_builder"] == json!(true);
+    assert!(nobody().await);
+    let brief = site.worker_token("brief", json!({"expires_in_secs": 1})).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(nobody().await, "the key {} has ended", &brief[..4]);
+    site.worker_token("trials", json!({})).await;
+    assert!(!nobody().await);
+    for (path, body) in [("disable", json!({})), ("enable", json!({}))] {
+        site.call(Method::POST, &format!("/principals/trials/{path}"), body).await;
+        assert_eq!(nobody().await, path == "disable");
+    }
+    site.call(Method::DELETE, "/repos/default/app/members/trials", json!({})).await;
+    assert!(nobody().await, "no member");
+    site.call(Method::PUT, "/repos/default/app/members/trials", json!({"role": "ci_worker"})).await;
+
+    sg(&["job", "cancel", id]);
+    let (code, said) = waiting.end().await;
+    assert!(code == 1 && said.matches(none).count() >= 1 && said.contains("Cancelled"), "{said}");
+    assert!(!nobody().await, "it has ended");
+}
