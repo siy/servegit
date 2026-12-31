@@ -50,8 +50,11 @@ impl AppState {
             if pr.restacked_oid.as_deref().unwrap_or(&pr.head_oid) != spec.expected_head_oid {
                 return Ok(Some(format!("PR #{} has another head now", spec.number)));
             }
-            if !self.get_pr_approval_status(repo, spec.number).await?.satisfied {
-                return Ok(Some(format!("PR #{} is not approved", spec.number)));
+            match self.get_pr_approval_status(repo, spec.number).await {
+                Ok(status) if status.satisfied => {}
+                Ok(_) => return Ok(Some(format!("PR #{} is not approved", spec.number))),
+                // The group ends, and the next pass sets this PR aside.
+                Err(e) => return Ok(Some(format!("the approval of PR #{} cannot be read: {}", spec.number, self.without_paths(&e)))),
             }
         }
         Ok(None)

@@ -63,7 +63,8 @@ fn close_group_tx(
     Ok(())
 }
 
-/// Every entry whose group is not under test goes back in the row; what waited for a conflict to go away is tried again.
+/// Every entry whose group is not under test goes back in the row; what waited for a conflict or a fault to go away is
+/// tried again.
 fn free_entries_tx(tx: &Transaction<'_>, repo_id: i64) -> AppResult<usize> {
     let freed = tx.execute(
         "UPDATE queue_entries SET state = 'queued', batch_id = NULL, waiting_reason = NULL, action_required_by = 'none', updated_at = ?1
@@ -78,7 +79,7 @@ fn free_entries_tx(tx: &Transaction<'_>, repo_id: i64) -> AppResult<usize> {
 pub(crate) fn wake_conflicts_tx(tx: &Transaction<'_>, repo_id: i64) -> AppResult<()> {
     tx.execute(
         "UPDATE queue_entries SET state = 'queued', waiting_reason = NULL, action_required_by = 'none', updated_at = ?1
-         WHERE repo_id = ?2 AND state = 'waiting' AND waiting_reason = 'conflict_with_upstream'",
+         WHERE repo_id = ?2 AND state = 'waiting' AND (waiting_reason = 'conflict_with_upstream' OR waiting_reason LIKE 'error: %')",
         params![now_ms(), repo_id],
     )?;
     Ok(())
@@ -305,13 +306,20 @@ impl AppState {
         let all = self.entries(repo.id, branch, "'waiting', 'queued', 'in_batch'")?;
         let there: HashSet<i64> = all.iter().map(|e| e.pr_number).collect();
         for e in all.iter().filter(|e| e.state != QueueEntryState::InBatch) {
-            if e.waiting_reason.as_deref() == Some("conflict_with_upstream") {
-                continue; // tried again when a group ends or lands
+            if e.waiting_reason.as_deref().is_some_and(|why| why == "conflict_with_upstream" || why.starts_with("error: ")) {
+                continue; // tried again by the next pass, and when a group ends or lands
             }
             let pr = self.get_pr_row(repo.id, e.pr_number)?;
+            let approved = match self.get_pr_approval_status(repo, pr.number).await {
+                Ok(status) => status.satisfied,
+                Err(fault) => {
+                    self.set_aside(e, &fault)?;
+                    continue;
+                }
+            };
             let (state, why, by) = if pr.state != PrState::Open || pr.base_branch != branch {
                 ("dequeued", None, "none")
-            } else if !self.get_pr_approval_status(repo, pr.number).await?.satisfied {
+            } else if !approved {
                 ("waiting", Some("approval_required"), "reviewer")
             } else if pr.depends_on_pr.is_some_and(|p| !there.contains(&p)) {
                 ("waiting", Some("dependency_not_merged"), "author")
@@ -329,6 +337,25 @@ impl AppState {
             }
         }
         Ok(())
+    }
+
+    /// What git or the database cannot do for one PR is that PR's matter: it waits and says why, the others go on.
+    fn set_aside(&self, e: &QueueEntry, fault: &AppError) -> AppResult<()> {
+        tracing::warn!(pr = e.pr_number, "set aside in the queue: {fault}");
+        self.db.with_immediate_tx(|tx| {
+            tx.execute(
+                "UPDATE queue_entries SET state = 'waiting', waiting_reason = ?1, action_required_by = 'admin', updated_at = ?2 WHERE id = ?3",
+                params![format!("error: {}", self.without_paths(fault)), now_ms(), e.id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The message of an error for everybody: where the server keeps its files is not in it.
+    pub(crate) fn without_paths(&self, e: &AppError) -> String {
+        let dir = &self.config.data_dir;
+        let real = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        e.message.replace(&*real.to_string_lossy(), "").replace(&*dir.to_string_lossy(), "").chars().take(500).collect()
     }
 
     /// Moves the branch to the group's commit, if the gate says yes: intent, compare-and-swap, completion.
@@ -390,6 +417,23 @@ impl AppState {
         }
     }
 
+    /// The PR as one commit on top of `head`; or the files and the message of its conflict there.
+    async fn commit_onto(&self, repo: &Repo, pr: &PullRequest, head: &str) -> AppResult<Result<BatchPrSpec, (Vec<String>, String)>> {
+        let tree_oid = match self.merge_onto(repo, pr, head).await? {
+            MergeOutcome::Clean { tree_oid } => tree_oid,
+            MergeOutcome::Conflict { files, message } => return Ok(Err((files, message))),
+        };
+        let pr_head = pr.restacked_oid.as_deref().unwrap_or(&pr.head_oid);
+        let parents = match pr.merge_strategy {
+            MergeStrategy::Merge => vec![head, pr_head],
+            _ => vec![head],
+        };
+        let commit_oid = merge::commit_tree(&self.repo_path(&repo.org, &repo.name), &tree_oid, &parents, &format!("{} (#{})", pr.title, pr.number),
+            &pr.author, &format!("{}@servegit.local", pr.author), self.config.git_timeout_secs).await?;
+        let changed_files = self.pr_facts(repo, pr).await?.changed.clone();
+        Ok(Ok(BatchPrSpec { number: pr.number, expected_head_oid: pr_head.to_string(), commit_oid, changed_files }))
+    }
+
     /// Puts the next group together and starts its build. False: nothing in the row fits now.
     async fn start_group_locked(&self, repo: &Repo, branch: &str, parent: Option<i64>, base: &str) -> AppResult<bool> {
         let queued = self.entries(repo.id, branch, "'queued'")?;
@@ -406,25 +450,21 @@ impl AppState {
                 left_out.insert(pr.number);
                 continue;
             }
-            match self.merge_onto(repo, &pr, &head).await? {
-                MergeOutcome::Clean { tree_oid } => {
-                    let pr_head = pr.restacked_oid.clone().unwrap_or_else(|| pr.head_oid.clone());
-                    let parents: Vec<&str> = match pr.merge_strategy {
-                        MergeStrategy::Merge => vec![&head, &pr_head],
-                        _ => vec![&head],
-                    };
-                    let commit = merge::commit_tree(&path, &tree_oid, &parents, &format!("{} (#{})", pr.title, pr.number), &pr.author,
-                        &format!("{}@servegit.local", pr.author), secs).await?;
-                    head = commit.clone();
-                    let changed_files = self.pr_facts(repo, &pr).await?.changed.clone();
-                    specs.push(BatchPrSpec { number: pr.number, expected_head_oid: pr_head, commit_oid: commit, changed_files });
+            match self.commit_onto(repo, &pr, &head).await {
+                Err(fault) => {
+                    left_out.insert(pr.number);
+                    self.set_aside(&e, &fault)?;
+                }
+                Ok(Ok(spec)) => {
+                    head = spec.commit_oid.clone();
+                    specs.push(spec);
                     entry_ids.push(e.id);
                 }
-                MergeOutcome::Conflict { files, message } => {
+                Ok(Err((files, message))) => {
                     left_out.insert(pr.number);
                     // A conflict with the branch itself is the author's; one with the groups in flight may go away.
                     let live = git::resolve_ref(&path, &format!("refs/heads/{branch}"), secs).await?.unwrap_or_default();
-                    let own = head == live || (pr.depends_on_pr.is_none() && matches!(self.merge_onto(repo, &pr, &live).await?, MergeOutcome::Conflict { .. }));
+                    let own = head == live || (pr.depends_on_pr.is_none() && matches!(self.merge_onto(repo, &pr, &live).await, Ok(MergeOutcome::Conflict { .. })));
                     self.db.with_immediate_tx(|tx| {
                         if own {
                             return evict_tx(tx, repo.id, pr.number, "merge_conflict", &json!({ "files": files, "message": message }));

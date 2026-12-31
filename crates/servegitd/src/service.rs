@@ -631,9 +631,7 @@ impl AppState {
         repo: &Repo,
         req: CreatePullRequest,
     ) -> AppResult<PullRequest> {
-        if req.title.trim().is_empty() || req.title.len() > 256 {
-            return Err(AppError::invalid("PR title must be 1..=256 characters"));
-        }
+        validate_title(&req.title)?;
         let base_branch = req
             .base_branch
             .unwrap_or_else(|| repo.default_branch.clone());
@@ -921,10 +919,10 @@ impl AppState {
             }
         }
 
-        let new_title = req.title.unwrap_or(existing.title);
-        if new_title.trim().is_empty() || new_title.len() > 256 {
-            return Err(AppError::invalid("PR title must be 1..=256 characters"));
+        if let Some(title) = &req.title {
+            validate_title(title)?;
         }
+        let new_title = req.title.unwrap_or(existing.title);
         let new_body = req.body.unwrap_or(existing.body);
         let new_state = req.state.unwrap_or(existing.state);
         let new_strategy = req.merge_strategy.unwrap_or(existing.merge_strategy);
@@ -2638,6 +2636,14 @@ impl AppState {
 pub enum IdempotencyCheck {
     Proceed,
     Replay { status_code: u16, response_body: String },
+}
+
+/// A title becomes the first line of a commit.
+fn validate_title(title: &str) -> AppResult<()> {
+    if title.trim().is_empty() || title.len() > 256 || title.chars().any(char::is_control) {
+        return Err(AppError::invalid("PR title must be 1..=256 characters on one line, without control characters"));
+    }
+    Ok(())
 }
 
 fn validate_repo_config(cfg: &RepoConfig) -> AppResult<()> {

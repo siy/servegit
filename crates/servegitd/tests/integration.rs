@@ -5,6 +5,7 @@ use servegitd::config::ServerConfig;
 use servegitd::{RunningServer, start_server};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 use tempfile::TempDir;
 
 struct TestHarness {
@@ -1973,4 +1974,69 @@ async fn a_broken_machine_does_not_hold_the_queue_for_ever() {
     }
     let status = h.queue_pass("demo").await;
     assert!(status.active_batches.is_empty() && status.entries.iter().all(|e| e.pr_number != pr), "{status:?}");
+}
+
+impl TestHarness {
+    async fn configure(&self, change: impl FnOnce(&mut RepoConfig)) {
+        let mut config = self.server.state.get_repo("default", "demo").unwrap().config;
+        change(&mut config);
+        self.ok("PATCH", "repos/default/demo/config", &self.admin_token, serde_json::to_value(&config).unwrap()).await;
+    }
+
+    fn pr(&self, number: i64) -> PullRequest {
+        let repo = self.server.state.get_repo("default", "demo").unwrap();
+        self.server.state.get_pr_row(repo.id, number).unwrap()
+    }
+
+    /// `parent` by `a` and `child` by `b` on top of it, each approved by the other.
+    async fn stack(&self, a: &Writer, b: &Writer) -> (i64, i64) {
+        a.branch("parent", "parent.txt", "parent\n");
+        let parent = self.open_pr(a, "parent").await;
+        assert!(b.git(&["fetch", "-q", "origin"]) && b.git(&["checkout", "-q", "-b", "child", "origin/parent"]));
+        b.commit("child.txt", "child\n");
+        assert!(b.git(&["push", "-q", "origin", "child"]));
+        let child = json!({ "title": "child", "head_branch": "child", "base_branch": "main", "depends_on_pr": parent });
+        let child = self.ok("POST", "repos/default/demo/pulls", &b.token, child).await["number"].as_i64().unwrap();
+        assert_eq!(self.approve(b, parent).await, StatusCode::OK);
+        assert_eq!(self.approve(a, child).await, StatusCode::OK);
+        (parent, child)
+    }
+
+    /// Builds what the queue asks for until it asks for nothing: `verdict` gets the PRs of a group and says compiler errors
+    /// and failed tests. Returns the groups in the order of their builds.
+    async fn build_all(&self, runner: &str, verdict: impl Fn(&[i64]) -> (Vec<&'static str>, Vec<&'static str>)) -> Vec<Vec<i64>> {
+        let mut built = Vec::new();
+        while !self.queue_pass("demo").await.active_batches.is_empty() {
+            assert!(built.len() < 30, "no end: {built:?}");
+            let claimed = self.claim("demo", runner).await;
+            let prs: Vec<i64> = serde_json::from_value(claimed.job.meta["prs"].clone()).unwrap();
+            let (errors, tests) = verdict(&prs);
+            self.report("demo", runner, claimed, &errors, &tests).await;
+            built.push(prs);
+        }
+        built
+    }
+}
+
+/// What cannot be put together because of one PR is that PR's matter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_pr_that_git_cannot_take_does_not_stop_the_others() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    h.configure(|c| c.queue.paused = true).await;
+    let bad = h.ready_pr(&a, &b, "bad").await;
+    let good = h.ready_pr(&a, &b, "good").await;
+    let title = json!({ "title": "a\u{0}b" });
+    assert_eq!(h.call("PATCH", &format!("repos/default/demo/pulls/{bad}"), &a.token, title).await.0, StatusCode::BAD_REQUEST);
+    h.sql(&format!("UPDATE pull_requests SET title = 'a' || char(0) || 'b' WHERE number = {bad}"));
+    h.configure(|c| c.queue.paused = false).await;
+    assert_eq!(h.build_all(&runner, |_| (vec![], vec![])).await, [[good]]);
+    assert_eq!(h.pr(good).state, PrState::Merged);
+    let waiting = h.queue_pass("demo").await.entries.remove(0);
+    let why = waiting.waiting_reason.unwrap_or_default();
+    assert!(waiting.pr_number == bad && why.starts_with("error: ") && why.len() > 12, "{why}");
+
+    h.sql(&format!("UPDATE pull_requests SET title = 'fine' WHERE number = {bad}"));
+    assert_eq!(h.build_all(&runner, |_| (vec![], vec![])).await, [[bad]]);
 }
