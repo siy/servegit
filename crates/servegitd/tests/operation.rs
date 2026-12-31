@@ -499,7 +499,8 @@ async fn end_while_building(site: &Site, mut runner: Runner, build: &str, signal
         unsafe { libc::kill(runner.0.id() as i32, signal) };
         // A service manager, or the machine as it goes down, tells the build the same.
         if signal == libc::SIGTERM {
-            ok(Command::new("pkill").args(["-TERM", "-f", build]).output().unwrap());
+            let told = Command::new("pkill").args(["-TERM", "-f", build]).status().unwrap();
+            assert!(matches!(told.code(), Some(0 | 1)), "{told}"); // 1: the runner was faster, the build is gone
         }
     }
     let start = Instant::now();
