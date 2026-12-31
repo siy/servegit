@@ -1,8 +1,9 @@
 //! `sg pr wait` and `sg watch --mine`: an agent starts them in the background, and what they print wakes it. With them the
 //! other commands that wait for the server.
 //!
-//! What those two print goes straight into the agent's context, and strangers write titles, branch names, comments and logs. So a line holds
-//! only numbers, words of servegit and commit ids; every other text of an answer passes through `word` or `commit`.
+//! What those two print goes straight into the agent's context, and strangers write titles, branch names, comments and
+//! logs. So a line holds only numbers, words of servegit and commit ids; every other text of an answer passes through
+//! `word` or `commit`.
 
 use crate::{CliErr, Client, say};
 use reqwest::{Method, Response};
@@ -182,7 +183,9 @@ fn same(what: &str, number: i64, made: &mut Option<i64>, now: i64) -> Result<(),
     if *made.get_or_insert(now) == now {
         return Ok(());
     }
-    Err(CliErr::generic(format!("{what} {number} is another one now: the server was restored from a backup, and yours is not there any more")))
+    let message = format!("{what} {number} is another one now: the server was restored from a backup, and yours is not there any more");
+    // Not 1: that is the end of a job which has failed.
+    Err(CliErr { exit_code: ErrorCode::NotFound.cli_exit_code(), ..CliErr::generic(message) })
 }
 
 /// A word of servegit, as `check_failed` or `pr.merged`.
