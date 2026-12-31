@@ -1,4 +1,5 @@
-//! Once a night: the loose refs into one file, the loose objects and small packs into bigger ones.
+//! Once a night: the loose refs into one file, the loose objects and small packs into bigger ones,
+//! and the graph of the commits anew.
 //!
 //! No object is dropped, also none that only a row of the database names. The gate is not taken:
 //! git keeps readers and pushes right during a repack, and so they go on.
@@ -39,7 +40,12 @@ async fn night(state: &AppState) -> AppResult<()> {
         let name = format!("{}/{}", repo.org, repo.name);
         // What a repack that was cut off left behind.
         remove_old(&path.join("objects/pack"), DAY, |f| f.starts_with("tmp_") || f.starts_with(".tmp-"));
-        for args in [&["pack-refs", "--all"][..], &["repack", "-q", "-d", "--geometric=2"]] {
+        // The graph, as the import writes it: it keeps the record of a push quick in a repository of many refs.
+        for args in [
+            &["pack-refs", "--all"][..],
+            &["repack", "-q", "-d", "--geometric=2"],
+            &["commit-graph", "write", "--reachable"],
+        ] {
             if let Err(e) = git_as_group(&path, args).await {
                 tracing::warn!(repo = name, "git {} failed: {e}", args[0]);
             }

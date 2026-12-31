@@ -793,5 +793,12 @@ async fn the_nightly_repack_drops_no_object_and_pushes_go_on() {
     let count = ok(git(&["count-objects", "-v"]));
     assert!(count.starts_with("count: 0\n"), "{count}");
     assert!(site.refs().contains("refs/heads/during"));
+    // The graph names every commit a ref leads to, also what was pushed since the last one.
+    ok(git(&["commit-graph", "verify"]));
+    let graph = std::fs::read(site.repo().join("objects/info/commit-graph")).unwrap();
+    for commit in ok(git(&["rev-list", "--all"])).lines() {
+        let oid: Vec<u8> = (0..20).map(|n| u8::from_str_radix(&commit[2 * n..2 * n + 2], 16).unwrap()).collect();
+        assert!(graph.windows(20).any(|w| w == oid), "{commit} is not in the graph");
+    }
     assert!(!logs.join("8.log").exists() && logs.join("9.log").exists());
 }
