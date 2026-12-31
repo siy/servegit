@@ -2035,22 +2035,38 @@ async fn the_prs_of_a_dead_group_go_on() {
     }
 }
 
-/// What a runner says of itself tells nothing about the commit: the job waits, however often it happens.
+/// What a runner says of itself tells nothing about the commit: nine faults cost the job nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fault_of_the_runner_uses_up_no_try() {
     let h = TestHarness::start().await;
     let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
     let runner = h.runner().await;
     let pr = h.ready_pr(&a, &b, "one").await;
-    for _ in 1..=5 {
-        let claimed = h.claim("demo", &runner).await;
-        assert_eq!(claimed.job.attempt, 1);
-        let fault = json!({ "worker_id": "w1", "lease_token": claimed.lease_token, "outcome": "infra_error", "first_error": "disk full" });
-        let job = h.ok("POST", &format!("jobs/{}/report", claimed.job.id), &runner, fault).await;
+    for _ in 1..=9 {
+        let job = h.fault(&runner).await;
         assert_eq!((&job["state"], &job["attempt"], &job["result"]["first_error"]), (&json!("queued"), &json!(0), &json!("disk full")));
     }
     h.build("demo", &runner, &[], &[]).await;
     assert_eq!(h.pr(pr).state, PrState::Merged);
+}
+
+/// No runner may have the room for a commit: the tenth fault ends the job, whichever runners met them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_that_meets_only_faults_of_runners_does_not_hold_the_queue_for_ever() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let other = h.create_principal_with_token("runner2", PrincipalKind::Service, vec![TokenScope::CiWorker]).await;
+    h.add_member("demo", "runner2", RepoRole::CiWorker).await;
+    let runners = [h.runner().await, other];
+    let pr = h.ready_pr(&a, &b, "one").await;
+    let mut job = json!({});
+    for i in 1..=10 {
+        job = h.fault(&runners[i % 2]).await;
+    }
+    let why = json!("no verdict after 10 faults of runners: disk full");
+    assert_eq!((&job["state"], &job["attempt"], &job["result"]["first_error"]), (&json!("failed"), &json!(0), &why));
+    let status = h.queue_pass("demo").await;
+    assert!(status.active_batches.is_empty() && status.entries.iter().all(|e| e.pr_number != pr), "{status:?}");
 }
 
 /// A build that never gives a verdict costs the PR its place after three tries; it does not hold the queue.
@@ -2073,6 +2089,14 @@ async fn a_build_without_a_verdict_does_not_hold_the_queue_for_ever() {
 }
 
 impl TestHarness {
+    /// The runner takes a job and gives it back with a fault of its own.
+    async fn fault(&self, runner: &str) -> serde_json::Value {
+        let claimed = self.claim("demo", runner).await;
+        assert_eq!(claimed.job.attempt, 1);
+        let fault = json!({ "worker_id": "w1", "lease_token": claimed.lease_token, "outcome": "infra_error", "first_error": "disk full" });
+        self.ok("POST", &format!("jobs/{}/report", claimed.job.id), runner, fault).await
+    }
+
     async fn configure(&self, change: impl FnOnce(&mut RepoConfig)) {
         let mut config = self.server.state.get_repo("default", "demo").unwrap().config;
         change(&mut config);

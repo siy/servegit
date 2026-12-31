@@ -330,6 +330,8 @@ pub struct RepoConfig {
     pub lease_timeout_secs: u64,
     #[serde(default = "default_max_attempts")]
     pub default_max_attempts: u32,
+    #[serde(default = "default_max_runner_faults")]
+    pub max_runner_faults: u32,
     #[serde(default = "default_trial_ref_retention_secs")]
     pub trial_ref_retention_secs: u64,
     #[serde(default)]
@@ -364,6 +366,9 @@ fn default_lease_timeout_secs() -> u64 {
 fn default_max_attempts() -> u32 {
     3
 }
+fn default_max_runner_faults() -> u32 {
+    10
+}
 fn default_trial_ref_retention_secs() -> u64 {
     86_400
 }
@@ -379,6 +384,7 @@ impl Default for RepoConfig {
             changed_files_limit: default_changed_files_limit(),
             lease_timeout_secs: default_lease_timeout_secs(),
             default_max_attempts: default_max_attempts(),
+            max_runner_faults: default_max_runner_faults(),
             trial_ref_retention_secs: default_trial_ref_retention_secs(),
             approval_rules: Vec::new(),
             merge_drivers: Vec::new(),

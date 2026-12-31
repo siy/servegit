@@ -200,6 +200,7 @@ them and what it leaves out goes back to the default ([example](queue.md#approva
 | `changed_files_limit` | 500 | up to 10000; a PR with more files needs an approval rule for `**` |
 | `lease_timeout_secs` | 120 | a runner silent for so long has lost its job; 5 to 86400 |
 | `default_max_attempts` | 3 | how often a job is tried when its runner dies or the build ends with 75; 1 to 10. A fault the runner reports as its own does not count |
+| `max_runner_faults` | 10 | how many faults that runners report as their own a job meets before it is red; all runners together, 1 to 1000 |
 | `max_concurrent_trials` | 4 | trials that are built at once |
 | `max_active_trials_per_agent` | 4 | trials of one person that wait or run |
 | `max_variants_per_trial` | 16 | up to 128 |

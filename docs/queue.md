@@ -118,8 +118,9 @@ closed or taken out, when the branch or the stages changed, or when the build ga
 
 **A build without a verdict:** when a runner dies, or a build says that the machine is at fault (exit code 75), another
 runner takes the job, up to `default_max_attempts` times (default 3). After that the job is red with `no verdict after
-<n> attempts`. A fault that the runner reports as its own, like a full disk, does not count: the PRs wait, and
-`sg queue status` says why. More: [runner.md](runner.md#when-there-is-no-verdict).
+<n> attempts`. A fault that the runner reports as its own, like a full disk, is not such a try: the PRs
+wait, and `sg queue status` says why. After `max_runner_faults` of them (default 10), whichever runners they were, the
+job is red too: it may be the commit that finds no room anywhere. More: [runner.md](runner.md#when-there-is-no-verdict).
 
 To follow all of it: `sg events --since 0 --follow`. The queue writes `queue.enqueued`,
 `queue.batch_created`, `queue.stage_advanced`, `queue.flaky_retry`, `queue.bisecting`, `queue.batch_invalidated`,

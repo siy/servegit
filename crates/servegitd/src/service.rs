@@ -2047,6 +2047,7 @@ impl AppState {
         let job = self.get_job(job_id)?;
         self.require_repo_access(auth, job.repo_id, TokenScope::CiWorker, RepoRole::can_work_ci)?;
         self.check_built(&job, &req).await?;
+        let max_faults = self.get_repo_by_id(job.repo_id)?.config.max_runner_faults;
         let now = now_ms();
 
         self.db.with_immediate_tx(|tx| {
@@ -2137,7 +2138,7 @@ impl AppState {
                     tx,
                     (job.repo_id, job_id, Some(auth.principal.id)),
                     (attempt, max_attempts),
-                    req.outcome == WorkerOutcome::InfraError,
+                    (req.outcome == WorkerOutcome::InfraError).then_some(max_faults),
                     "infra_error",
                     result_obj,
                 );
@@ -2443,7 +2444,7 @@ impl AppState {
                         tx,
                         (repo_id, job_id, None),
                         (attempt, max_attempts),
-                        false, // the build may have taken its machine down
+                        None, // the build may have taken its machine down
                         "lease_expired",
                         result,
                     )?;
@@ -2733,6 +2734,9 @@ fn validate_repo_config(cfg: &RepoConfig) -> AppResult<()> {
     if cfg.default_max_attempts == 0 || cfg.default_max_attempts > 10 {
         return Err(AppError::invalid("default_max_attempts must be 1..=10"));
     }
+    if cfg.max_runner_faults == 0 || cfg.max_runner_faults > 1000 {
+        return Err(AppError::invalid("max_runner_faults must be 1..=1000"));
+    }
     if cfg.max_non_admin_trial_priority < -100 || cfg.max_non_admin_trial_priority > 1000 {
         return Err(AppError::invalid(
             "max_non_admin_trial_priority must be -100..=1000",
@@ -2829,20 +2833,27 @@ fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
 }
 
 /// An attempt that says nothing about the commit. The job waits for another runner; after its last attempt it is red, so
-/// that no group waits for ever. If the runner says that the fault was its own, the attempt does not count.
+/// that no group waits for ever. If the runner says that the fault was its own, the attempt does not count, but the job
+/// has met a fault, and `max_faults` of those end it too: it may be the commit that no runner has room for.
 fn no_verdict_tx(
     tx: &rusqlite::Transaction<'_>,
     (repo_id, job_id, actor): (i64, i64, Option<i64>),
     (attempt, max_attempts): (u32, u32),
-    runners_own: bool,
+    max_faults: Option<u32>,
     reason: &str,
     mut result: JobResult,
 ) -> AppResult<()> {
-    let last = attempt >= max_attempts && !runners_own;
-    let attempt = if runners_own { attempt.saturating_sub(1) } else { attempt };
+    let (last, attempt, tried) = match max_faults {
+        None => (attempt >= max_attempts, attempt, format!("{attempt} attempts")),
+        Some(max) => {
+            let count = "UPDATE jobs SET runner_faults = runner_faults + 1 WHERE id = ?1 RETURNING runner_faults";
+            let faults: u32 = tx.query_row(count, [job_id], |r| r.get(0))?;
+            (faults >= max, attempt.saturating_sub(1), format!("{faults} faults of runners"))
+        }
+    };
     if last {
         let error = result.first_error.as_deref().unwrap_or(reason);
-        result.first_error = Some(format!("no verdict after {attempt} attempts: {error}"));
+        result.first_error = Some(format!("no verdict after {tried}: {error}"));
     }
     let state = if last { "failed" } else { "queued" };
     tx.execute(

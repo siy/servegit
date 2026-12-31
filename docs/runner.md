@@ -118,8 +118,9 @@ What stays open:
   see.
 - **The network is open to a build,** and with it all that answers there without a password, like the metadata service
   of a cloud machine.
-- Memory, disk and the number of processes are not limited by the runner. The unit above limits memory and processes;
-  for the disk use a quota.
+- Memory, disk and the number of processes are not limited by the runner. The unit above limits memory and processes.
+  A build that fills the disk of the work folder holds up the queue: give the builds a quota, or a container each with a
+  limit.
 
 `--command-isolates` is your word that the command itself keeps the build away, and nothing is checked. The command has
 the home folder of the runner. If the word is
@@ -173,8 +174,9 @@ even of the very same commit, does not stand in for it.
 ## When there is no verdict
 
 **The runner's own fault:** it does not reach git, its disk is full, its folder cannot be used, or it is stopped, all
-before the command has started. The job goes back into the row, and none of its tries is used up, however often it
-happens. In the merge queue the pull requests wait; `sg queue status` has a line for each group with the last error. So
+before the command has started. The job goes back into the row, and none of its tries is used up. Whether the
+disk is full the runner measures itself, whatever git or the build may say. After `max_runner_faults` of these (10),
+all runners together, the job is red with the last one as its reason. In the merge queue the pull requests wait; `sg queue status` has a line for each group with the last error. So
 that a machine at fault does not take each job away from the others, the runner takes none for 10 seconds, for twice as
 long after each more fault in a row, up to 5 minutes, and none before git can read the repository again. It says so in
 its output.
