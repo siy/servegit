@@ -172,6 +172,9 @@ and no line is printed. If the server was restored from a backup and is behind t
 on from now. If it has already come past that number again, nothing tells it, and the events up to there are missing. The
 lines hold only numbers, words of servegit and commit ids, never a title, a branch name, a comment or a log.
 
+`sg events --follow` connects again and ends in the same way; its lines are the events as the server gives them, with all
+that people wrote.
+
 ```
 $ sg pr enqueue 7 && sg pr wait 7
 PR 7 evicted check_failed
