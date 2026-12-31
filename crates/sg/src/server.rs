@@ -4,6 +4,7 @@
 use crate::runner::{self, ACCESS, PROGRAM};
 use crate::*;
 use std::process::Stdio;
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
 /// Of the script that installs: the access has not reached its place.
 const NOT_THERE: i32 = 99;
@@ -21,12 +22,15 @@ pub struct Setup {
 
 pub async fn add(client: &Client, repo: Result<(String, String), CliErr>, host: &str, setup: Setup) -> Result<(), CliErr> {
     let repo = repo?;
+    name_of(host)?;
+    // From here on ^C ends the ssh that runs, and not this program: whatever was made has to go again.
+    let mut stop = signal(SignalKind::interrupt()).map_err(|e| CliErr::generic(e.to_string()))?;
     let program = setup.program.map_or_else(std::env::current_exe, Ok).map_err(|e| CliErr::generic(e.to_string()))?;
     let (folder, has_access) = send_program(host, &program)?;
     let sent = match has_access {
         true => Ok(None),
         false => match reaches(client, host, &folder, setup.git.clone()) {
-            Ok(()) => send_access(client, repo, host, &folder, &setup.purpose, setup.git).await.map(Some),
+            Ok(()) => send_access(client, repo, host, &folder, &setup.purpose, setup.git, &mut stop).await.map(Some),
             Err(e) => Err(e),
         },
     };
@@ -36,14 +40,17 @@ pub async fn add(client: &Client, repo: Result<(String, String), CliErr>, host: 
 
     let words: Vec<String> = setup.command.iter().map(|text| word(text)).collect();
     let end = there(host, &format!(
-        "cd {folder} || exit {NOT_THERE}; $S ./sg runner install {access} --places {} --memory {} -- {}; end=$?
-        cd /; rm -rf {folder}; [ -e {ACCESS} ] || exit {NOT_THERE}; exit $end",
+        "trap 'end=$?; cd /; rm -rf \"$d\"; [ -e {ACCESS} ] || end={NOT_THERE}; exit $end' EXIT; trap 'exit 1' HUP INT TERM
+        d={folder}; cd \"$d\" && $S ./sg runner install {access} --places {} --memory {} -- {}",
         setup.places,
         setup.memory,
         words.join(" "),
         folder = word(&folder),
         access = if made.is_some() { "access" } else { "" },
     ))?;
+    // Has it still begun there? If not, the access lies there for nobody.
+    let look = || ssh(host).arg(format!("rm -rf {}; [ -e {ACCESS} ]", word(&folder))).status().ok()?.code();
+    let end = if end == NO_SSH && made.is_some() && look() == Some(1) { NOT_THERE } else { end };
     match (end, made) {
         (0, _) => {
             println!("Out again: sg server retire {host}");
@@ -53,7 +60,9 @@ pub async fn add(client: &Client, repo: Result<(String, String), CliErr>, host: 
             disable(client, &name).await?;
             Err(CliErr::generic(format!("{host} is no builder, and its login {name} is void. Then type the same line again")))
         }
-        (NO_SSH, _) => Err(CliErr::generic(format!("the connection to {host} has ended. Type the same line again"))),
+        (NO_SSH, _) => Err(CliErr::generic(format!(
+            "the connection to {host} has ended. Type the same line again; or sg server retire --now {host} makes its login void"
+        ))),
         _ => Err(CliErr::generic(format!("{host} is not ready, see above. Then type the same line again"))),
     }
 }
@@ -104,16 +113,18 @@ async fn send_access(
     folder: &str,
     purpose: &str,
     git: Option<String>,
+    stop: &mut Signal,
 ) -> Result<String, CliErr> {
     let here = std::env::temp_dir().join(format!("servegit-access-{}", std::process::id()));
-    let name = make_access(client, repo, &name_of(host), &here, purpose, git).await?;
+    let name = make_access(client, repo, &name_of(host)?, &here, purpose, git).await?;
     let copied = Command::new("scp").arg("-qrp").arg(&here).arg(format!("{host}:{folder}/access")).status();
     let _ = std::fs::remove_dir_all(&here);
-    if copied.is_ok_and(|end| end.success()) {
+    let stopped = tokio::time::timeout(std::time::Duration::ZERO, stop.recv()).await.is_ok();
+    if copied.is_ok_and(|end| end.success()) && !stopped {
         return Ok(name);
     }
     disable(client, &name).await?;
-    Err(CliErr::generic(format!("scp to {host} failed, so its login {name} is void")))
+    Err(CliErr::generic(format!("{} so its login {name} is void", if stopped { "stopped," } else { "scp to the machine failed," })))
 }
 
 /// A login is never taken up again: a machine that was out before gets a new one, with the next number.
@@ -136,8 +147,10 @@ async fn make_access(
 }
 
 pub async fn retire(client: &Client, host: &str, now: bool) -> Result<(), CliErr> {
+    let machine = name_of(host)?;
     let end = there(host, &format!(
-        "[ -x {PROGRAM} ] || {{ echo 'There is no {PROGRAM}, so no runner to take away'; exit 0; }}
+        "[ -x {PROGRAM} ] || {{ [ ! -e {ACCESS} ] || {{ echo 'There is no {PROGRAM} to take the runner away; sg server add brings one'; exit 1; }}
+        echo 'There is no {PROGRAM}, so no runner to take away'; exit 0; }}
         $S {PROGRAM} runner remove{}",
         if now { " --now" } else { "" }
     ))?;
@@ -152,7 +165,7 @@ pub async fn retire(client: &Client, host: &str, now: bool) -> Result<(), CliErr
         _ => return Err(CliErr::generic(format!("{host} still is a builder, see above. Then type the same line again"))),
     }
     let mut void = Vec::new();
-    for server in builders(client).await?.into_iter().filter(|name| is_of(name, &name_of(host))) {
+    for server in builders(client).await?.into_iter().filter(|name| is_of(name, &machine)) {
         disable(client, &server).await?;
         void.push(server);
     }
@@ -220,11 +233,15 @@ async fn disable(client: &Client, name: &str) -> Result<(), CliErr> {
     client.step(&format!("disable {name}")).send::<Value>(Method::POST, &path, None::<&()>).await.map(|_| ())
 }
 
-fn name_of(host: &str) -> String {
-    host.rsplit('@').next().unwrap_or_default().to_lowercase()
+fn name_of(host: &str) -> Result<String, CliErr> {
+    let name = host.rsplit('@').next().unwrap_or_default().to_lowercase();
+    match name.contains('_') {
+        false => Ok(name),
+        true => Err(CliErr::usage(format!("{name}: _ stands before the number of a further login, HOST_2. Give the machine a name without it, say in ~/.ssh/config"))),
+    }
 }
 
-/// `HOST`, or `HOST_2` and so on: no name of a machine has a `_`.
+/// `HOST`, or `HOST_2` and so on: no name of a machine has a `_`, see above.
 fn is_of(name: &str, host: &str) -> bool {
     let rest = name.strip_prefix(host);
     rest.is_some_and(|rest| rest.is_empty() || rest.strip_prefix('_').is_some_and(|number| number.parse::<u16>().is_ok()))
@@ -263,7 +280,8 @@ mod tests {
 
     #[test]
     fn a_login_belongs_to_the_machine_it_is_named_after() {
-        let host = name_of("ops@Build.example.org");
+        assert!(name_of("ops@web_2").is_err());
+        let host = name_of("ops@Build.example.org").ok().unwrap();
         assert_eq!(host, "build.example.org");
         assert!(is_of("build.example.org", &host) && is_of("build.example.org_2", &host));
         assert!(!is_of("build.example.org-2", &host) && !is_of("build.example.org_x", &host) && !is_of("build", &host));
