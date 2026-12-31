@@ -9,8 +9,8 @@ use crate::*;
 use nix::sys::signal::Signal;
 use nix::sys::stat::{Mode, umask};
 use nix::sys::statvfs::statvfs;
-use nix::unistd::{Gid, User, geteuid, getgrouplist, gethostname};
-use std::ffi::{CString, OsStr, OsString};
+use nix::unistd::{Gid, User, geteuid, gethostname};
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::linux::net::SocketAddrExt;
@@ -684,7 +684,12 @@ fn check_build_user(name: &str, secrets: &[&Path], work: &Path) -> Result<(User,
         let mut test = Command::new("test");
         test.arg(how).arg(path);
         become_user(&mut test, &user, groups.into());
-        test.status().map(|s| s.success()).map_err(failed)
+        let end = test.status().map_err(failed)?;
+        match end.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(failed(std::io::Error::other(format!("test {how} {}: {end}", path.display())))),
+        }
     };
     for secret in secrets {
         if may("-r", secret, &[])? || secret.metadata().map_err(failed)?.uid() == user.uid.as_raw() {
@@ -697,8 +702,14 @@ fn check_build_user(name: &str, secrets: &[&Path], work: &Path) -> Result<(User,
         return no(format!("{name} can change its home folder {home}, and so one build the next: chown root:root {home}; chmod 755 {home}"));
     }
     // With all groups of the account. A build has only the first of them, but who is in such a group is root.
-    let account = CString::new(name).map_err(|e| failed(e.into()))?;
-    let groups = getgrouplist(&account, user.gid).map_err(|e| failed(e.into()))?;
+    // `id` asks the directory service too, which a static program cannot.
+    let no_answer = |why: String| failed(std::io::Error::other(format!("id -G {name}: {why}")));
+    let ids = Command::new("id").args(["-G", name]).output().map_err(|e| no_answer(e.to_string()))?;
+    let groups: Result<Vec<_>, _> = String::from_utf8_lossy(&ids.stdout).trim().split(' ').map(|id| id.parse().map(Gid::from_raw)).collect();
+    let groups = match groups {
+        Ok(groups) if ids.status.success() => groups,
+        _ => return Err(no_answer(ids.status.to_string())),
+    };
     for path in engine_sockets().map_err(failed)? {
         if may("-w", path.as_ref(), &groups)? {
             return no(format!("{name} can use the container engine at {path}, and with it be root on this machine"));

@@ -113,10 +113,11 @@ A build runs code that nobody may have read. With `--build-user` it runs as that
 - leave a process behind. Every process of the build user is killed before and after each build.
 
 The runner looks at its start and does not run if the build user can read the token or the key, can change the `--work`
-folder or the home folder of its account (it needs none), has processes already, or may use a container engine. Whoever may use an engine that runs as root is root on
-the machine. The runner finds the engines by the names of their sockets, at its start only: start it after the engine.
-It does not find an engine that listens on a TCP port. The released programs for Linux know only the users and groups in
-`/etc/passwd` and `/etc/group`, not those of a directory service.
+folder or the home folder of its account (it needs none), has processes already, or may use a container engine. Whoever
+may use an engine that runs as root is root on the machine. It does not run either if one of these checks gets no
+answer. The runner finds the engines by the names of their sockets, at its start only: start it after the engine. It
+does not find an engine that listens on a TCP port. The build user has to be in `/etc/passwd`: the released programs for
+Linux do not know the users of a directory service.
 
 What stays open:
 

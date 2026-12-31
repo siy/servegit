@@ -1033,6 +1033,23 @@ async fn a_runner_whose_builds_could_reach_its_token_does_not_start() {
     refused("r1", &["--build-user", "news"], "can use the container engine").await;
     member("-d");
 
+    // A check without an answer is no permission. And a directory service knows groups that are not in `/etc/group`.
+    let bin = site.path("runner-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let of_the_engine = "echo 9 60";
+    for (program, does, why) in [
+        ("test", "exit 2", "checking news: test -r"),
+        ("test", "kill -9 $$", "checking news: test -r"),
+        ("id", "exit 1", "checking news: id -G"),
+        ("id", "exit 0", "checking news: id -G"),
+        ("id", of_the_engine, "can use the container engine"),
+    ] {
+        std::fs::write(bin.join(program), format!("#!/bin/sh\n{does}\n")).unwrap();
+        std::fs::set_permissions(bin.join(program), std::fs::Permissions::from_mode(0o755)).unwrap();
+        refused("r1", &["--build-user", "news"], why).await;
+        std::fs::remove_file(bin.join(program)).unwrap();
+    }
+
     let mut stray = Command::new("sleep").arg("98769").uid(9).gid(9).spawn().unwrap();
     refused("r1", &["--build-user", "news"], "has running processes").await;
     assert!(stray.try_wait().unwrap().is_none(), "a mistaken name costs nobody a process");
