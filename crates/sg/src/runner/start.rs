@@ -602,7 +602,8 @@ fn words(words: &[&dyn AsRef<OsStr>]) -> Vec<OsString> {
 fn output(command: &mut Command) -> Result<String, Stop> {
     let out = command.stderr(std::process::Stdio::inherit()).output()?;
     if !out.status.success() {
-        return fault(format!("{command:?}: {}", out.status));
+        let argv: Vec<_> = std::iter::once(command.get_program()).chain(command.get_args()).map(OsStr::to_string_lossy).collect();
+        return fault(format!("{}: {}", argv.join(" "), out.status));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().into())
 }
@@ -720,4 +721,18 @@ fn check_build_user(name: &str, secrets: &[&Path], work: &Path) -> Result<(User,
         return no(format!("{name} has running processes; a build user is for builds only, each of its processes gets killed"));
     }
     Ok((user, lock))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_program_is_named_without_the_settings_it_got() {
+        let end = output(Command::new("sh").args(["-c", "exit 3"]).env("GIT_CONFIG_GLOBAL", "/dev/null"));
+        assert!(matches!(&end, Err(Stop::Fault(why)) if why == "sh -c exit 3: exit status: 3"), "{:?}", end.map_err(|e| match e {
+            Stop::Fault(why) => why,
+            _ => "another end".into(),
+        }));
+    }
 }
