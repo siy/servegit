@@ -1729,7 +1729,7 @@ impl AppState {
                 )
                 .optional()?;
             let mut job = job.ok_or_else(|| AppError::not_found(format!("job #{job_id} not found")))?;
-            job.no_builder = job.state == JobState::Queued && !crate::tokens::a_builder_may(conn, job.repo_id, job.kind)?;
+            job.no_builder = job.state == JobState::Queued && !crate::tokens::a_builder_is_there(conn, job.repo_id, job.kind)?;
             Ok(job)
         })
     }

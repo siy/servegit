@@ -2835,7 +2835,7 @@ async fn a_restored_server_that_is_past_the_last_event_seen_is_noticed_by_all_wh
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_job_that_no_builder_may_take_says_so_until_one_may() {
+async fn a_job_without_a_builder_says_so_until_one_is_there() {
     let site = Site::start(QUICK).await;
     let sg = |args: &[&str]| ok(site.sg(&site.token, &[&["-R", "default/app"], args].concat()));
     // What is left counts for no trial: a key of the queue, and the admin's own, which may do everything.
@@ -2843,7 +2843,7 @@ async fn a_job_that_no_builder_may_take_says_so_until_one_may() {
     site.worker_token("queue", json!({"kinds": ["queue_stage"]})).await;
     ok(site.push("HEAD:refs/heads/topic"));
     let head = ok(site.git(&["rev-parse", "HEAD"]));
-    let none = "no builder has a valid key for trials";
+    let none = "no builder for trials has asked for work";
     let made = sg(&["trial", "create", "--commit", &head]);
     assert!(made.contains(none) && made.contains("sg server add"), "{made}");
     let id = made.split(['#', ' ']).find(|w| w.parse::<i64>().is_ok()).unwrap();
@@ -2853,11 +2853,21 @@ async fn a_job_that_no_builder_may_take_says_so_until_one_may() {
 
     let nobody = async || site.call(Method::GET, &format!("/repos/default/app/jobs/{id}"), json!({})).await["no_builder"] == json!(true);
     assert!(nobody().await);
-    let brief = site.worker_token("brief", json!({"expires_in_secs": 1})).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert!(nobody().await, "the key {} has ended", &brief[..4]);
-    site.worker_token("trials", json!({})).await;
+    let uses = async |key: &str| site.status_as(key, Method::GET, "/principals/me", json!({})).await;
+    let brief = site.worker_token("brief", json!({"expires_in_secs": 2})).await;
+    uses(&brief).await;
     assert!(!nobody().await);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(nobody().await, "the key has ended");
+    let trials = site.worker_token("trials", json!({})).await;
+    assert!(nobody().await, "it has a key, and does not run");
+    uses(&trials).await;
+    assert!(!nobody().await);
+    let db = rusqlite::Connection::open(site.path("data/servegit.db")).unwrap();
+    for (minutes, gone) in [(11, true), (9, false)] {
+        db.execute("UPDATE api_tokens SET last_used_at = CAST(1000 * unixepoch('subsec') AS INTEGER) - ?1", [minutes * 60_000]).unwrap();
+        assert_eq!(nobody().await, gone, "silent for {minutes} minutes");
+    }
     for (path, body) in [("disable", json!({})), ("enable", json!({}))] {
         site.call(Method::POST, &format!("/principals/trials/{path}"), body).await;
         assert_eq!(nobody().await, path == "disable");
@@ -2870,6 +2880,23 @@ async fn a_job_that_no_builder_may_take_says_so_until_one_may() {
     let (code, said) = waiting.end().await;
     assert!(code == 1 && said.matches(none).count() >= 1 && said.contains("Cancelled"), "{said}");
     assert!(!nobody().await, "it has ended");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_request_in_a_queue_without_a_builder_says_so_once_and_lands_when_one_comes() {
+    let site = Site::start(QUICK).await;
+    let reviewer = site.open_the_row().await;
+    let number = site.send_into_row(&reviewer, "alone").await;
+    let mut waiting = site.waiting(&site.token, &["pr", "wait", &number.to_string()]).await;
+    let none = "no builder for the merge queue has asked for work";
+    waiting.until(none).await;
+    tokio::time::sleep(Duration::from_secs(32)).await; // it looks again
+    let entry = format!("/repos/default/app/pulls/{number}/queue-entry");
+    assert_eq!(site.call(Method::GET, &entry, json!({})).await["no_builder"], json!(true));
+    let _runner = site.runner("r1");
+    let (code, said) = waiting.end().await;
+    assert!(code == 0 && said.matches(none).count() == 1 && said.contains(&format!("PR {number} merged")), "{said}");
+    assert!(site.call(Method::GET, &entry, json!({})).await["no_builder"].is_null());
 }
 
 #[tokio::test]

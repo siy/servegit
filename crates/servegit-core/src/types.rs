@@ -796,6 +796,9 @@ pub struct QueueEntry {
     pub group_max: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// It is in the queue, and no builder for the queue is there. Only in the answer about one entry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_builder: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1250,7 +1253,8 @@ pub struct Job {
     pub started_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
-    /// It waits, and no builder has a valid key for jobs of its kind in its repository. Only in the answer about one job.
+    /// It waits, and no builder with a valid key for jobs of its kind in its repository has used it for ten minutes. Only in
+    /// the answer about one job.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_builder: bool,
 }

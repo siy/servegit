@@ -736,9 +736,12 @@ impl AppState {
                     row_to_queue_entry,
                 )
                 .optional()?;
-            row.ok_or_else(|| {
+            let mut entry = row.ok_or_else(|| {
                 AppError::not_found(format!("no queue entry found for PR #{pr_number}"))
-            })
+            })?;
+            entry.no_builder = matches!(entry.state, QueueEntryState::Queued | QueueEntryState::InBatch)
+                && !crate::tokens::a_builder_is_there(conn, repo_id, JobKind::QueueStage)?;
+            Ok(entry)
         })
     }
 }
@@ -763,6 +766,7 @@ fn row_to_queue_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueEntry> {
         created_at: r.get(12)?,
         updated_at: r.get(13)?,
         group_max: r.get(14)?,
+        no_builder: false,
     })
 }
 

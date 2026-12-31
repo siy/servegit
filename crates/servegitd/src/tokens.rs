@@ -13,6 +13,10 @@ use servegit_core::{ApiToken, JobKind, RevokeTokenRequest};
 /// The last use is written at most this often: every write is forced to the disk.
 const USE_STEP_MS: i64 = 60_000;
 
+/// A builder that has not used its key for so long is not there. One that runs asks every few seconds, and pauses for five
+/// minutes at most after faults of its own.
+const BUILDER_GONE_MS: i64 = 10 * 60_000;
+
 pub(crate) fn note_use(conn: &Connection, token_id: i64, now: i64) -> AppResult<()> {
     conn.prepare_cached(
         "UPDATE api_tokens SET last_used_at = ?1
@@ -53,19 +57,20 @@ fn tokens(conn: &Connection) -> AppResult<Vec<ApiToken>> {
     Ok(out)
 }
 
-/// Whether a builder has a valid key for jobs of this kind. It names `ci:worker`: the key of an admin, which may do
-/// everything, is not one of a builder. Whether that builder runs is not known here.
-pub(crate) fn a_builder_may(conn: &Connection, repo_id: i64, kind: JobKind) -> AppResult<bool> {
+/// Whether a builder that is there has a valid key for jobs of this kind. It names `ci:worker`: the key of an admin, which
+/// may do everything, is not one of a builder.
+pub(crate) fn a_builder_is_there(conn: &Connection, repo_id: i64, kind: JobKind) -> AppResult<bool> {
     let mut stmt = conn.prepare_cached(
         "SELECT t.kinds_json
          FROM api_tokens t
          JOIN principals p ON p.id = t.principal_id
          LEFT JOIN repo_memberships m ON m.principal_id = p.id AND m.repo_id = ?1
          WHERE t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?2) AND p.disabled_at IS NULL
+           AND t.last_used_at > ?2 - ?3
            AND (p.is_admin = 1 OR m.role IN ('ci_worker', 'admin'))
            AND EXISTS (SELECT 1 FROM json_each(t.scopes_json) WHERE value = 'ci:worker')",
     )?;
-    let mut rows = stmt.query(params![repo_id, now_ms()])?;
+    let mut rows = stmt.query(params![repo_id, now_ms(), BUILDER_GONE_MS])?;
     while let Some(r) = rows.next()? {
         if kinds_of(r.get(0)?)?.contains(&kind) {
             return Ok(true);

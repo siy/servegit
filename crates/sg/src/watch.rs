@@ -25,7 +25,7 @@ const PAUSE: Duration = Duration::from_secs(2);
 const AWAY: Duration = Duration::from_secs(30 * 60);
 /// The exit code then.
 const LOST: i32 = 7;
-/// The exit code when for as long no builder might take the job.
+/// The exit code when for as long no builder was there for it.
 const NO_BUILDER: i32 = 8;
 
 /// The events of a repository, across restarts of the server.
@@ -200,8 +200,8 @@ fn commit(text: &str) -> &str {
 }
 
 /// Why nothing more happens to the PR by itself, as a word and what belongs to it; None while there is hope. `made` is when
-/// the PR was made, once that is known.
-async fn look(tail: &mut Tail, number: i64, made: &mut Option<i64>, restored: bool) -> Result<Option<(&'static str, String)>, CliErr> {
+/// the PR was made, once that is known, `since` how long no builder has been there.
+async fn look(tail: &mut Tail, number: i64, made: &mut Option<i64>, restored: bool, since: &mut Option<Instant>) -> Result<Option<(&'static str, String)>, CliErr> {
     // The entry first: a PR that is closed leaves the queue after that, and has to be seen as closed.
     let entry = match tail.ask::<QueueEntry>(&format!("pulls/{number}/queue-entry")).await {
         Err(e) if e.envelope.as_ref().is_some_and(|e| e.error.code == ErrorCode::NotFound) => None,
@@ -216,6 +216,7 @@ async fn look(tail: &mut Tail, number: i64, made: &mut Option<i64>, restored: bo
     }
     // The restore has taken it out of the queue, perhaps, and nobody would put it in again.
     let Some(entry) = entry else { return Ok(restored.then(|| ("needs_action", "author".into()))) };
+    alone(since, entry.no_builder.then(|| crate::no_builder(&format!("PR #{number}"), JobKind::QueueStage, &tail.repo)))?;
     let reason = entry.eviction_reason.unwrap_or_default();
     Ok(match (entry.state, entry.action_required_by.as_str()) {
         (QueueEntryState::Evicted, _) if reason == "merge_conflict" => Some(("conflict", String::new())),
@@ -229,10 +230,10 @@ async fn look(tail: &mut Tail, number: i64, made: &mut Option<i64>, restored: bo
 
 pub async fn pr_wait(client: &Client, (org, name): (String, String), number: i64, json: bool) -> Result<(), CliErr> {
     let mut tail = Tail::start(client, format!("{org}/{name}"), None).await?;
-    let (mut made, mut restored) = (None, false);
+    let (mut made, mut restored, mut since) = (None, false, None);
     let (end, more) = 'end: loop {
         let looked = Instant::now();
-        if let Some(end) = look(&mut tail, number, &mut made, restored).await? {
+        if let Some(end) = look(&mut tail, number, &mut made, restored, &mut since).await? {
             break end;
         }
         // An event is only the sign to look again. One thing it alone tells: the PR did not fit on what its parent became.
@@ -274,7 +275,7 @@ pub async fn job_wait(client: &Client, (org, name): (String, String), id: i64, p
     let mut made = Some(job.created_at);
     let mut since = None;
     while !job.state.is_terminal() {
-        alone(&mut since, &job)?;
+        alone(&mut since, crate::nobody(&job))?;
         tokio::time::sleep(poll).await;
         job = tail.ask_only(&path).await?;
         same("job", id, &mut made, job.created_at)?;
@@ -282,9 +283,9 @@ pub async fn job_wait(client: &Client, (org, name): (String, String), id: i64, p
     Ok(job)
 }
 
-/// Says once that no builder may take the job, and gives up when it has been so for too long.
-fn alone(since: &mut Option<Instant>, job: &Job) -> Result<(), CliErr> {
-    let Some(why) = crate::nobody(job) else {
+/// Says once why nobody builds, and gives up when it has been so for too long.
+fn alone(since: &mut Option<Instant>, nobody: Option<String>) -> Result<(), CliErr> {
+    let Some(why) = nobody else {
         *since = None;
         return Ok(());
     };
@@ -482,7 +483,7 @@ mod tests {
     }
 
     #[test]
-    fn a_job_that_no_builder_may_take_is_given_up_only_when_it_was_so_all_the_time() {
+    fn a_job_without_a_builder_is_given_up_only_when_it_was_so_all_the_time() {
         let job = |no_builder| -> Job {
             serde_json::from_value(json!({
                 "id": 3, "repo_id": 1, "repo": "o/r", "kind": "trial", "requested_by": "a", "priority": 1, "profile": "p",
@@ -492,11 +493,34 @@ mod tests {
             .unwrap()
         };
         let mut since = Some(long_ago());
-        assert!(alone(&mut since, &job(false)).is_ok() && since.is_none());
-        assert!(alone(&mut since, &job(true)).is_ok() && since.is_some());
+        assert!(alone(&mut since, crate::nobody(&job(false))).is_ok() && since.is_none());
+        assert!(alone(&mut since, crate::nobody(&job(true))).is_ok() && since.is_some());
         since = Some(long_ago());
-        let end = alone(&mut since, &job(true)).expect_err("it waits on");
-        assert!(end.exit_code == NO_BUILDER && end.message.contains("no builder has a valid key for trials"), "{}", end.message);
+        let end = alone(&mut since, crate::nobody(&job(true))).expect_err("it waits on");
+        assert!(end.exit_code == NO_BUILDER && end.message.contains("no builder for trials has asked"), "{}", end.message);
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_in_a_queue_without_a_builder_is_given_up_only_when_it_was_so_all_the_time() {
+        let entry = |no_builder: bool| {
+            json!({
+                "id": 1, "repo_id": 1, "branch": "main", "pr_number": 7, "priority": 1, "original_enqueued_at": 1, "state": "queued",
+                "action_required_by": "none", "created_at": 1, "updated_at": 1, "no_builder": no_builder
+            })
+            .to_string()
+        };
+        let pull = json!({
+            "id": 1, "repo_id": 1, "number": 7, "author": "a", "title": "", "body": "", "state": "open", "base_branch": "main",
+            "head_branch": "h", "base_oid": "", "head_oid": "", "merge_strategy": "squash", "meta": {}, "created_at": 1, "updated_at": 1
+        })
+        .to_string();
+        for (nobody, before, after) in [(false, Some(long_ago()), Ok(false)), (true, None, Ok(true)), (true, Some(long_ago()), Err(NO_BUILDER))] {
+            let client = server(&[("200 OK", &entry(nobody)), ("200 OK", &pull)]).await;
+            let mut tail = Tail::start(&client, "o/r".into(), None).await.ok().unwrap();
+            let mut since = before;
+            let end = look(&mut tail, 7, &mut None, false, &mut since).await;
+            assert_eq!(end.map(|_| since.is_some()).map_err(|e| e.exit_code), after);
+        }
     }
 
     fn long_ago() -> Instant {

@@ -464,14 +464,18 @@ fn why(job: &Job) -> String {
     }
 }
 
-/// Why nobody takes a job, and what an admin does about it, if the server knows that nobody may.
+/// Why nobody takes a job, and what an admin does about it, if the server knows that nobody is there.
 fn nobody(job: &Job) -> Option<String> {
-    let (what, queue) = match job.kind {
+    job.no_builder.then(|| no_builder(&format!("job #{}", job.id), job.kind, &job.repo))
+}
+
+fn no_builder(who: &str, kind: JobKind, repo: &str) -> String {
+    let (what, queue) = match kind {
         JobKind::QueueStage => ("the merge queue", " --for queue"),
         _ => ("trials", ""),
     };
-    let add = format!("sg server add [<user>@]<host> --places 1{queue} -R {} [-- <command>...]", job.repo);
-    job.no_builder.then(|| format!("job #{} waits: no builder has a valid key for {what}. An admin adds one: {add}", job.id))
+    let add = format!("sg server add [<user>@]<host> --places 1{queue} -R {repo} [-- <command>...]");
+    format!("{who} waits: no builder for {what} has asked for work for 10 minutes. An admin sees them with sg server list, or adds one: {add}")
 }
 
 /// The last lines of what a build has printed.
