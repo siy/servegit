@@ -146,19 +146,20 @@ impl Site {
         serde_json::from_str(&text).unwrap_or(Value::String(text))
     }
 
+    fn ssh_command(&self) -> String {
+        format!(
+            "ssh -i {} -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null",
+            self.path("key").display()
+        )
+    }
+
     fn git(&self, args: &[&str]) -> Output {
         Command::new("git")
             .arg("-C")
             .arg(self.path("work"))
             .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
             .args(args)
-            .env(
-                "GIT_SSH_COMMAND",
-                format!(
-                    "ssh -i {} -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null",
-                    self.path("key").display()
-                ),
-            )
+            .env("GIT_SSH_COMMAND", self.ssh_command())
             .output()
             .unwrap()
     }
@@ -268,4 +269,164 @@ async fn sigterm_ends_within_twenty_seconds_when_work_hangs() {
     let pull = site.call(Method::GET, "/repos/default/app/pulls/1", json!({})).await;
     assert_eq!(pull["state"], "open", "{pull}");
     assert!(site.refs().contains("refs/pull/1/head"), "{}", site.refs());
+}
+
+// ---- the runner -------------------------------------------------------------------------------
+
+struct Runner(Child);
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+        let _ = self.0.wait();
+    }
+}
+
+impl Site {
+    /// A runner whose command is the file `build.sh` of the commit.
+    fn runner(&self, name: &str) -> Runner {
+        std::fs::write(self.path("token"), &self.token).unwrap();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runner/servegit-runner.py");
+        let log = std::fs::File::create(self.path(&format!("{name}.log"))).unwrap();
+        let child = Command::new("python3")
+            .arg(script)
+            .args(["--server", self.http.trim_end_matches("/api/v1")])
+            .args(["--git", &format!("ssh://git@127.0.0.1:{}", self.ssh_port)])
+            .arg("--token-file")
+            .arg(self.path("token"))
+            .arg("--work")
+            .arg(self.path(name))
+            .args(["--name", name, "--time-limit", "5", "--", "sh", "build.sh"])
+            .env("GIT_SSH_COMMAND", self.ssh_command())
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log))
+            .spawn()
+            .unwrap();
+        Runner(child)
+    }
+
+    /// A trial of a commit whose `build.sh` is `script`; returns the job's address.
+    async fn trial(&self, name: &str, script: &str, expect_fail: &[&str]) -> String {
+        std::fs::write(self.path("work/build.sh"), script).unwrap();
+        let commit = self.commit(name);
+        ok(self.push(&format!("HEAD:refs/heads/{name}")));
+        let job = self
+            .call(
+                Method::POST,
+                "/repos/default/app/trials",
+                json!({"commit_oid": commit, "expect_fail": expect_fail}),
+            )
+            .await;
+        format!("/repos/default/app/jobs/{}", job["id"])
+    }
+
+    async fn wait_for_state(&self, job: &str, states: &[&str]) -> Value {
+        let start = Instant::now();
+        loop {
+            let j = self.call(Method::GET, job, json!({})).await;
+            if states.contains(&j["state"].as_str().unwrap()) {
+                return j;
+            }
+            assert!(start.elapsed() < Duration::from_secs(60), "{j}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    async fn verdict(&self, job: &str) -> Value {
+        self.wait_for_state(job, &["passed", "failed", "infra_error", "cancelled"]).await
+    }
+}
+
+/// How many processes have `mark` in their command line.
+fn processes(mark: &str) -> usize {
+    let out = Command::new("ps").args(["-eo", "stat,args"]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.starts_with('Z') && l.contains(mark))
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runner_reports_what_the_command_said() {
+    let site = Site::start("").await;
+    let _runner = site.runner("r1");
+
+    let green = site.trial("green", "echo built $SERVEGIT_COMMIT; git status --porcelain", &[]).await;
+    let green_job = site.verdict(&green).await;
+    assert_eq!(green_job["state"], "passed", "{green_job}");
+    let log = site.call(Method::GET, &format!("{green}/log"), json!({})).await;
+    assert!(log.as_str().unwrap().contains(&format!("built {}", green_job["head_oid"].as_str().unwrap())), "{log}");
+
+    let red = site.trial("red", "echo boom; exit 3", &[]).await;
+    let red_job = site.verdict(&red).await;
+    assert_eq!(red_job["state"], "failed", "{red_job}");
+    assert_eq!(red_job["result"]["first_error"], "exit code 3");
+
+    let planted = "echo Suite#bug > $SERVEGIT_FAILED_TESTS; exit 1";
+    assert_eq!(site.verdict(&site.trial("planted", planted, &["Suite#bug"]).await).await["state"], "passed");
+    assert_eq!(site.verdict(&site.trial("planted2", planted, &["Suite#other"]).await).await["state"], "failed");
+
+    let fault = site.verdict(&site.trial("fault", "exit 75", &[]).await).await;
+    assert_eq!((&fault["state"], &fault["attempt"]), (&json!("infra_error"), &json!(2)));
+
+    let slow = "setsid sleep 98764 & sleep 98764";
+    let slow = site.verdict(&site.trial("slow", slow, &[]).await).await;
+    assert_eq!(slow["result"]["first_error"], "time limit of 5 s passed", "{slow}");
+    assert_eq!(processes("sleep 98764"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn killed_runner_leaves_no_process_and_its_job_goes_to_another() {
+    let site = Site::start("reconcile_interval_secs = 1\n").await;
+    site.call(
+        Method::PATCH,
+        "/repos/default/app",
+        json!({"lease_timeout_secs": 12}),
+    )
+    .await;
+    // Hangs for the first runner only, and what it starts leaves its process group.
+    let script = format!(
+        "test -e {0} && exit 0; touch {0}; setsid sleep 98765 & trap '' TERM; sleep 98765",
+        site.path("tried").display()
+    );
+    let job = site.trial("hangs", &script, &[]).await;
+    let mut first = site.runner("r1");
+    site.wait_for_state(&job, &["running"]).await;
+    while processes("sleep 98765") < 2 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    first.0.kill().unwrap();
+    let _second = site.runner("r2");
+    let done = site.verdict(&job).await;
+    assert_eq!((&done["state"], &done["attempt"]), (&json!("passed"), &json!(2)), "{done}");
+    assert_eq!(processes("sleep 98765"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verdict_about_another_tree_is_refused_and_a_second_one_changes_nothing() {
+    let site = Site::start("").await;
+    let job = site.trial("topic", "true", &[]).await;
+    let claimed = site.call(Method::POST, "/jobs/claim", json!({"worker_id": "w"})).await;
+    let commit = claimed["job"]["head_oid"].as_str().unwrap();
+    let tree = ok(site.git(&["rev-parse", "HEAD^{tree}"]));
+    let report = async |tree: &str, passed: bool, log: &str| {
+        reqwest::Client::new()
+            .post(format!("{}/jobs/{}/report", site.http, claimed["job"]["id"]))
+            .bearer_auth(&site.token)
+            .json(&json!({
+                "worker_id": "w", "lease_token": claimed["lease_token"], "outcome": "completed", "log": log,
+                "variant_results": [{"index": 0, "commit_oid": commit, "tree_oid": tree, "test_runner_completed": passed}],
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    assert_eq!(report(commit, true, "wrong").await, 400);
+    assert_eq!(site.call(Method::GET, &job, json!({})).await["state"], "running");
+    assert_eq!(report(&tree, true, "first").await, 200);
+    assert_eq!(report(&tree, false, "second").await, 409);
+    assert_eq!(site.call(Method::GET, &job, json!({})).await["state"], "passed");
+    assert_eq!(site.call(Method::GET, &format!("{job}/log"), json!({})).await, "first");
 }

@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""servegit-runner: claim a build job, run one command on its commit, report the verdict.
+
+servegit-runner.py --server http://127.0.0.1:8080 --git ssh://git@127.0.0.1:2222 \\
+    --token-file FILE --work DIR [--repo ORG/NAME] [--name NAME] [--time-limit SECS] -- COMMAND...
+
+COMMAND runs in a clean working copy of the commit. Its end is the verdict:
+  0      green
+  75     the machine is at fault, not the commit: the job goes to another runner
+  other  red, and so is a build that passes the time limit
+It finds SERVEGIT_JOB, SERVEGIT_KIND, SERVEGIT_PROFILE, SERVEGIT_BASE and SERVEGIT_COMMIT in its environment.
+For jobs with an expected failure it writes the failed tests, one name per line, into the file $SERVEGIT_FAILED_TESTS.
+
+One process builds one job at a time; start as many as the machine can bear, each with a --work of its own.
+Linux only. No process of a build outlives it, even when this program is killed: a build that starts
+something elsewhere (a container, say) has to end it on SIGTERM, for which it gets 10 seconds.
+"""
+
+import argparse
+import ctypes
+import fcntl
+import json
+import os
+import pathlib
+import select
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+POLL_SECS = 2
+BEAT_SECS = 10
+GRACE_SECS = 10
+GIT_LIMIT_SECS = 1800
+REPORT_FOR_SECS = 600
+LOG_BYTES = 8 * 1024 * 1024
+MACHINE_FAULT = 75
+
+
+class Stop(Exception):
+    """The build ends without a verdict; the text says why."""
+
+
+class MachineFault(Stop):
+    """Another runner should try."""
+
+
+class Cancelled(Stop):
+    pass
+
+
+class Lost(Stop):
+    """The job is no longer ours."""
+
+
+def say(text):
+    print(text, flush=True)
+
+
+# ---- processes: nothing of a build is left behind -------------------------------------------
+
+
+def adopt_orphans():
+    """Make this process the parent of every descendant whose own parent has ended."""
+    pr_set_child_subreaper = 36
+    if ctypes.CDLL(None, use_errno=True).prctl(pr_set_child_subreaper, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "prctl")
+
+
+def descendants():
+    children = {}
+    for stat in pathlib.Path("/proc").glob("[0-9]*/stat"):
+        try:
+            parent = int(stat.read_text(errors="replace").rpartition(")")[2].split()[1])
+        except (OSError, IndexError):
+            continue
+        children.setdefault(parent, []).append(int(stat.parent.name))
+    found, todo = [], [os.getpid()]
+    while todo:
+        new = children.get(todo.pop(), [])
+        found += new
+        todo += new
+    return found
+
+
+def kill_descendants():
+    while found := descendants():
+        for pid in found:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        try:
+            while os.waitpid(-1, os.WNOHANG)[0]:
+                pass
+        except ChildProcessError:
+            pass
+        time.sleep(0.02)
+
+
+def keep(link, argv, cwd, env, log, limit):
+    """The keeper: runs argv until it ends, the limit passes, or the runner hangs up or dies."""
+    os.setsid()
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, lambda *_: None)  # the runner decides; argv gets the default back
+    adopt_orphans()
+    try:
+        child = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    except OSError as e:
+        link.send(f"cannot start {argv[0]}: {e}".encode())
+        return
+    end = time.monotonic() + limit
+    word = None
+    while word is None:
+        if select.select([link], [], [], 0.1)[0]:
+            word = "stopped"
+        elif child.poll() is not None:
+            word = str(child.returncode)
+        elif time.monotonic() > end:
+            word = "limit"
+    if child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(GRACE_SECS)
+        except subprocess.TimeoutExpired:
+            pass
+    kill_descendants()
+    try:
+        link.send(word.encode())
+    except OSError:
+        pass  # the runner is dead
+
+
+def run(argv, cwd, env, log, limit, while_waiting):
+    """Run argv under a keeper. Returns its exit code, or None when the limit passed."""
+    ours, theirs = socket.socketpair()
+    if os.fork() == 0:
+        try:
+            ours.close()
+            keep(theirs, argv, cwd, env, log, limit)
+        finally:
+            os._exit(0)
+    theirs.close()
+    try:
+        while not select.select([ours], [], [], 0.5)[0]:
+            while_waiting()
+        word = ours.recv(4096).decode()
+    except BaseException:
+        ours.shutdown(socket.SHUT_WR)
+        ours.recv(4096)  # until the keeper has cleared up
+        raise
+    finally:
+        ours.close()
+        kill_descendants()  # the keeper itself, and its children if it was killed
+    if word == "limit":
+        return None
+    if word.lstrip("-").isdigit():
+        return int(word)
+    raise MachineFault(word or "the keeper of the build was killed")
+
+
+# ---- the server -----------------------------------------------------------------------------
+
+
+class Server:
+    def __init__(self, url, token):
+        self.url, self.token = url.rstrip("/"), token
+
+    def post(self, path, body):
+        """Returns (status, answer). Raises OSError when the server cannot be reached."""
+        req = urllib.request.Request(
+            f"{self.url}/api/v1/jobs/{path}",
+            data=json.dumps(body).encode(),
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                text = resp.read()
+                return resp.status, json.loads(text) if text else None
+        except urllib.error.HTTPError as e:
+            if e.code >= 500:
+                raise
+            return e.code, e.read().decode(errors="replace")
+
+
+class Runner:
+    def __init__(self, args):
+        self.args = args
+        self.server = Server(args.server, args.token_file.read_text().strip())
+        self.copy = args.work / "copy"
+        self.log_file = args.work / "log"
+        self.failed_file = args.work / "failed-tests"
+        self.stopping = False
+
+    def stop(self, *_):
+        self.stopping = True
+
+    def serve(self):
+        while not self.stopping:
+            try:
+                status, claimed = self.server.post("claim", {"worker_id": self.args.name, "repo": self.args.repo})
+            except OSError as e:
+                say(f"server not reached: {e}")
+                status = None
+            if status == 200:
+                self.do_job(claimed)
+            else:
+                if status not in (204, None):
+                    say(f"claim refused: {status} {claimed}")
+                time.sleep(POLL_SECS)
+
+    def do_job(self, claimed):
+        job = claimed["job"]
+        who = {"worker_id": self.args.name, "lease_token": claimed["lease_token"]}
+        say(f"job {job['id']}: {job['repo']} {job['head_oid']}")
+        report = {"outcome": "completed", "variant_results": []}
+        with open(self.log_file, "wb") as log:
+            try:
+                for variant in job["variants"]:
+                    report["variant_results"].append(self.build(job, who, variant, log))
+            except Lost as e:
+                say(f"job {job['id']}: given up, {e}")
+                return
+            except Cancelled:
+                report = {"outcome": "cancelled"}
+            except (MachineFault, OSError, subprocess.SubprocessError) as e:
+                report = {"outcome": "infra_error", "first_error": str(e)}
+        self.report(job["id"], {**who, **report, "log": self.log_tail()})
+
+    def build(self, job, who, variant, log):
+        def write(text):
+            log.write(f"==> {text}\n".encode())
+            log.flush()
+
+        next_beat = 0
+
+        def alive():
+            nonlocal next_beat
+            if self.stopping:
+                raise MachineFault("the runner was stopped")
+            if time.monotonic() < next_beat:
+                return
+            next_beat = time.monotonic() + BEAT_SECS
+            try:
+                status, answer = self.server.post(f"{job['id']}/heartbeat", who)
+            except OSError as e:
+                say(f"job {job['id']}: no answer to a heartbeat: {e}")
+                return
+            if status != 200:
+                raise Lost(answer)
+            if answer["cancelled"]:
+                raise Cancelled("cancelled")
+
+        def git(*argv):
+            code = run(["git", "-C", self.copy, *argv], None, None, log, GIT_LIMIT_SECS, alive)
+            if code != 0:
+                raise MachineFault(f"git {argv[0]} failed")
+
+        def rev(name):
+            argv = ["git", "-C", self.copy, "rev-parse", "--verify", name]
+            return subprocess.run(argv, check=True, capture_output=True, text=True).stdout.strip()
+
+        commit = variant["commit_oid"]
+        write(f"{variant['name']}: {commit}")
+        if not (self.copy / ".git").exists():
+            subprocess.run(["git", "init", "-q", self.copy], check=True)
+        for lock in (self.copy / ".git").rglob("*.lock"):
+            lock.unlink()  # of a run that was killed; this copy is ours alone
+        git("fetch", "-q", "--no-tags", f"{self.args.git}/{job['repo']}.git", f"+{variant['target_ref']}:refs/job")
+        git("checkout", "-q", "--force", "--detach", commit)
+        git("clean", "-ffdxq")
+        result = {"index": variant["index"], "commit_oid": rev("HEAD"), "tree_oid": rev("HEAD^{tree}")}
+
+        self.failed_file.unlink(missing_ok=True)
+        env = {
+            **os.environ,
+            "SERVEGIT_JOB": str(job["id"]),
+            "SERVEGIT_KIND": job["kind"],
+            "SERVEGIT_PROFILE": job["profile"],
+            "SERVEGIT_BASE": job["base_oid"],
+            "SERVEGIT_COMMIT": commit,
+            "SERVEGIT_FAILED_TESTS": str(self.failed_file),
+        }
+        start = time.monotonic()
+        code = run(self.args.command, self.copy, env, log, self.args.time_limit, alive)
+        end = f"time limit of {self.args.time_limit} s passed" if code is None else f"exit code {code}"
+        write(f"{end}, after {time.monotonic() - start:.0f} s")
+        if code == MACHINE_FAULT:
+            raise MachineFault("the build says that the machine is at fault")
+        failed = self.failed_file.read_text().split("\n") if self.failed_file.exists() else []
+        failed = [name.strip() for name in failed if name.strip()]
+        # Red without a list of failed tests means: they did not all run.
+        completed = code == 0 or (code is not None and bool(failed))
+        return {
+            **result,
+            "test_runner_completed": completed,
+            "failed_tests": failed,
+            "first_error": None if code == 0 else end,
+        }
+
+    def log_tail(self):
+        with open(self.log_file, "rb") as f:
+            cut = max(0, f.seek(0, os.SEEK_END) - LOG_BYTES)
+            f.seek(cut)
+            text = f.read().decode(errors="replace")
+        return f"[the first {cut} bytes are left out]\n{text}" if cut else text
+
+    def report(self, job_id, body):
+        end = time.monotonic() + REPORT_FOR_SECS
+        while True:
+            try:
+                status, answer = self.server.post(f"{job_id}/report", body)
+                say(f"job {job_id}: {answer['state'] if status == 200 else f'verdict refused: {answer}'}")
+                return
+            except OSError as e:
+                say(f"job {job_id}: verdict not delivered: {e}")
+                if self.stopping or time.monotonic() > end:
+                    return
+                time.sleep(POLL_SECS)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--server", required=True)
+    p.add_argument("--git", required=True)
+    p.add_argument("--token-file", required=True, type=pathlib.Path)
+    p.add_argument("--work", required=True, type=pathlib.Path)
+    p.add_argument("--repo")
+    p.add_argument("--name", default=f"{socket.gethostname()}-{os.getpid()}")
+    p.add_argument("--time-limit", type=int, default=3600)
+    p.add_argument("command", nargs="+")
+    args = p.parse_args()
+    args.work = args.work.resolve()
+    args.work.mkdir(parents=True, exist_ok=True)
+    lock = open(args.work / "lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(f"{args.work} belongs to a runner that is alive")
+    adopt_orphans()
+    runner = Runner(args)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, runner.stop)
+    runner.serve()
+
+
+if __name__ == "__main__":
+    main()
