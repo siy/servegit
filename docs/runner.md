@@ -196,10 +196,11 @@ even of the very same commit, does not stand in for it.
 **The runner's own fault:** it does not reach git, its disk is full, its folder cannot be used, or it is stopped, all
 before the command has started. The job goes back into the row, and none of its tries is used up. Whether the
 disk is full the runner measures itself, whatever git or the build may say. After `max_runner_faults` of these (10),
-all runners together, the job is red with the last one as its reason. In the merge queue the pull requests wait; `sg queue status` has a line for each group with the last error. So
-that a machine at fault does not take each job away from the others, the runner takes none for 10 seconds, for twice as
-long after each more fault in a row, up to 5 minutes, and none before git can read the repository again. It says so in
-its output.
+all runners together, the job is red with the last one as its reason. In the merge queue the pull requests wait;
+`sg queue status` has a line for each group with the last error. So that a machine at fault does not take each job away
+from the others, the runner takes none for 10 seconds, for twice as long after each more fault in a row, up to 5
+minutes, and none before git can read the repository again. It says so in its output. A commit too large for the disk
+therefore holds up the other jobs of a single runner for about half an hour; a lower `max_runner_faults` shortens that.
 
 **A try is used up** when the build ends with exit code 75, its word for "not the commit, the machine"; when the runner
 is stopped, dies or has any other fault while the command runs, because it may be the build that brings that about; and
