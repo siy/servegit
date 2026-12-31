@@ -447,6 +447,55 @@ async fn killed_runner_leaves_no_process_and_its_job_goes_to_another() {
     assert_eq!(processes("sleep 98765"), 0);
 }
 
+/// Ends the runner while it builds, a second job waiting. Returns the states of both and whether it said 0.
+async fn end_while_building(site: &Site, mut runner: Runner, build: &str, signal: Option<i32>) -> (String, String, bool) {
+    let present = site.trial("present", build, &[]).await;
+    site.wait_for_state(&present, &["running"]).await;
+    let next = site.trial("next", "true", &[]).await;
+    if let Some(signal) = signal {
+        unsafe { libc::kill(runner.0.id() as i32, signal) };
+    }
+    let start = Instant::now();
+    let end = loop {
+        if let Some(end) = runner.0.try_wait().unwrap() {
+            break end;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "the runner goes on");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let state = async |job: &str| site.call(Method::GET, job, json!({})).await["state"].as_str().unwrap().to_string();
+    (state(&present).await, state(&next).await, end.success())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runner_told_to_end_finishes_its_job_and_takes_no_other() {
+    let site = Site::start("").await;
+    let done = ("passed".to_string(), "queued".to_string(), true);
+    let runner = site.runner("r1");
+    assert_eq!(end_while_building(&site, runner, "sleep 4", Some(libc::SIGUSR1)).await, done);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runner_with_an_end_finishes_its_job_and_takes_no_other() {
+    let site = Site::start("").await;
+    let until = |how: &str| ok(Command::new("date").args(["-d", how, "+%Y-%m-%dT%H:%M:%S"]).output().unwrap());
+    let done = ("passed".to_string(), "queued".to_string(), true);
+    let runner = site.runner_with("r1", &["--command-isolates", "--time-limit", "60", "--until", &until("10 seconds")]);
+    assert_eq!(end_while_building(&site, runner, "sleep 12", None).await, done);
+
+    let mut late = site.runner_with("r2", &["--command-isolates", "--until", &until("1 minute ago")]);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(late.0.try_wait().unwrap().is_some_and(|end| end.success()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_ends_the_build_of_a_runner_and_gives_its_job_back() {
+    let site = Site::start("").await;
+    let runner = site.runner("r1");
+    let back = ("queued".to_string(), "queued".to_string(), true);
+    assert_eq!(end_while_building(&site, runner, "sleep 4", Some(libc::SIGTERM)).await, back);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn verdict_about_another_tree_is_refused_and_a_second_one_changes_nothing() {
     let site = Site::start("").await;

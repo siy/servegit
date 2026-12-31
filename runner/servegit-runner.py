@@ -3,7 +3,7 @@
 
 servegit-runner.py --server http://127.0.0.1:8080 --git ssh://git@127.0.0.1:2222 \\
     --token-file FILE --ssh-key FILE --work DIR (--build-user USER | --command-isolates) \\
-    [--repo ORG/NAME] [--name NAME] [--time-limit SECS] -- COMMAND...
+    [--repo ORG/NAME] [--name NAME] [--time-limit SECS] [--until TIME] -- COMMAND...
 
 COMMAND runs in a new working copy of the commit. Its end is the verdict:
   0      green
@@ -25,6 +25,10 @@ has to be said:
                        of this runner must then never carry the kind queue_stage.
 git goes over ssh with the key --ssh-key and no other; $GIT_SSH_COMMAND may say more about how.
 
+SIGTERM ends the present build without a verdict, and its job goes to another runner. SIGUSR1, and the moment --until
+(2030-01-31T18:00, local time unless it says another), let the present job end with its verdict and take no new one.
+All three end this program with exit code 0.
+
 One process builds one job at a time; start as many as the machine can bear, each with a --work of its own.
 Linux only. No process of a build outlives it, even when this program is killed: a build that starts
 something elsewhere (a container, say) has to end it on SIGTERM, for which it gets 10 seconds.
@@ -32,6 +36,7 @@ something elsewhere (a container, say) has to end it on SIGTERM, for which it ge
 
 import argparse
 import ctypes
+import datetime
 import fcntl
 import json
 import os
@@ -159,7 +164,7 @@ def become(user):
 def keep(link, argv, cwd, env, log, limit, user):
     """The keeper: runs argv until it ends, the limit passes, or the runner hangs up or dies."""
     os.setsid()
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGUSR1):
         signal.signal(sig, lambda *_: None)  # the runner decides; argv gets the default back
     adopt_orphans()
     try:
@@ -252,12 +257,16 @@ class Runner:
         self.log_file = args.work / "log"
         self.failed_file = args.work / "failed-tests"
         self.stopping = False
+        self.last_job = False
 
     def stop(self, *_):
         self.stopping = True
 
+    def drain(self, *_):
+        self.last_job = True
+
     def serve(self):
-        while not self.stopping:
+        while not (self.stopping or self.last_job or time.time() >= self.args.until):
             try:
                 status, claimed = self.server.post("claim", {"worker_id": self.args.name, "repo": self.args.repo})
             except OSError as e:
@@ -445,6 +454,10 @@ def check_build_user(name, secrets, work):
     return user
 
 
+def moment(text):
+    return datetime.datetime.fromisoformat(text).timestamp()
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--server", required=True)
@@ -458,6 +471,7 @@ def main():
     p.add_argument("--repo")
     p.add_argument("--name", default=f"{socket.gethostname()}-{os.getpid()}")
     p.add_argument("--time-limit", type=int, default=3600)
+    p.add_argument("--until", type=moment, default=float("inf"))
     p.add_argument("command", nargs="+")
     args = p.parse_args()
     os.umask(0o022)  # the build user reads our copy of the repository
@@ -474,6 +488,7 @@ def main():
     runner = Runner(args)
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, runner.stop)
+    signal.signal(signal.SIGUSR1, runner.drain)
     runner.serve()
 
 
