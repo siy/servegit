@@ -18,9 +18,8 @@ sg runner start /etc/servegit-runner --work /var/lib/servegit-runner/1 --build-u
 
 `sg runner add` makes a login with the role `ci_worker` in that one repository, a key and a token, and writes them into
 a new folder that only you can read. The token is shown nowhere. Beside them lie `known_hosts` with the server's SSH
-key, as the server itself has told it, and `runner.toml` with the name, the
-repository, the address of the server and the one of git: `ssh://git@HOST:2222` with the host of the server, or what
-`--git` says. The runner reads it at its start; an option of `sg runner start` wins over it, and so does `SERVEGIT_REPO`
+key, as the server itself has told it, and `runner.toml` with the name, the repository, the address of the server and
+the one of git: `ssh://git@HOST:2222` with the host of the server, or what `--git` says. The runner reads it at its start; an option of `sg runner start` wins over it, and so does `SERVEGIT_REPO`
 in the environment. `--for trials` lets it claim `trial` and `pr_check`, `--for queue` only `queue_stage`; no runner
 gets both this way, because whoever runs unlanded code must not hold a token whose word lets a change land.
 
@@ -197,6 +196,9 @@ is stopped, dies or has any other fault while the command runs, because it may b
 when git answers but the commit cannot be fetched or checked out. Then the runner goes on at once. After
 `default_max_attempts` such tries (3) the job is red, and in the merge queue it costs the pull request its place.
 
+A git that hangs is ended after 30 minutes, and a fetch is tried twice while git answers otherwise: a job at which git
+always hangs may take 3 hours until it is red.
+
 The end of the log is kept, 8 MB of it, and the first 1 MiB of the names of failed tests. If a proxy before the server
 takes less, the verdict is sent without both.
 
@@ -219,6 +221,8 @@ systemctl kill --kill-whom=main --signal=USR1 servegit-runner@1
 ```
 
 systemd does not start it again after that, because of `Restart=on-failure`. A runner that is killed (`SIGKILL`, power)
-leaves no process behind, and its job goes to another one when its lease ends; that uses up a try.
+leaves no process behind, and its job goes to another one when its lease ends; that uses up a try. Only if its helper
+process is killed at the same moment, and there is no systemd to end the rest, the build runs on. Then the next runner
+does not start and says that the build user has running processes: end them by hand, `pkill -KILL -u build1`.
 
 To take a machine away for good: `sg principal disable builder1`. Its tokens and its key are void at once.
