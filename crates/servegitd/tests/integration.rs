@@ -191,11 +191,19 @@ impl TestHarness {
 
     /// A runner takes the next build of the queue and reports `compiler_errors` and `failed_tests`; none of both is green.
     async fn build(&self, repo: &str, worker: &str, compiler_errors: &[&str], failed_tests: &[&str]) -> Job {
+        let claimed = self.claim(repo, worker).await;
+        self.report(repo, worker, claimed, compiler_errors, failed_tests).await
+    }
+
+    async fn claim(&self, repo: &str, worker: &str) -> ClaimedJob {
         self.queue_pass(repo).await;
         let claimed = self
             .ok("POST", "jobs/claim", worker, json!({ "worker_id": "w1", "repo": format!("default/{repo}"), "kinds": ["queue_stage"] }))
             .await;
-        let claimed: ClaimedJob = serde_json::from_value(claimed).expect("a build to claim");
+        serde_json::from_value(claimed).expect("a build to claim")
+    }
+
+    async fn report(&self, repo: &str, worker: &str, claimed: ClaimedJob, compiler_errors: &[&str], failed_tests: &[&str]) -> Job {
         self.ok(
             "POST",
             &format!("jobs/{}/report", claimed.job.id),
@@ -1729,6 +1737,29 @@ impl TestHarness {
         self.call("POST", &format!("repos/default/demo/pulls/{pr}/approve"), &by.token, json!({})).await.0
     }
 
+    async fn runner(&self) -> String {
+        let token = self.create_principal_with_token("runner", PrincipalKind::Service, vec![TokenScope::CiWorker]).await;
+        self.add_member("demo", "runner", RepoRole::CiWorker).await;
+        token
+    }
+
+    /// Opened by `a`, approved by `b`, in the queue.
+    async fn ready_pr(&self, a: &Writer, b: &Writer, branch: &str) -> i64 {
+        a.branch(branch, &format!("{branch}.txt"), "new\n");
+        let pr = self.open_pr(a, branch).await;
+        assert_eq!(self.approve(b, pr).await, StatusCode::OK);
+        self.enqueue(a, pr).await;
+        pr
+    }
+
+    async fn enqueue(&self, by: &Writer, pr: i64) {
+        self.ok("POST", &format!("repos/default/demo/pulls/{pr}/enqueue"), &by.token, json!({ "priority": 0 })).await;
+    }
+
+    fn sql(&self, statement: &str) -> usize {
+        self.server.state.db.with_immediate_tx(|tx| Ok(tx.execute(statement, [])?)).unwrap()
+    }
+
     async fn approved(&self, by: &Writer, pr: i64) -> bool {
         self.ok("GET", &format!("repos/default/demo/pulls/{pr}/approvals"), &by.token, json!(null)).await["satisfied"] == true
     }
@@ -1821,4 +1852,91 @@ async fn nobody_rewrites_or_deletes_what_another_pushed() {
     assert!(!a.git(&["push", "-q", "origin", ":work"]));
     assert!(b.git(&["push", "-q", "--force", "origin", "other:work"]));
     assert_eq!(rev(&bare, "refs/heads/work"), other);
+}
+
+/// The branch takes what is approved and what was built, at the head it has now. Each case is a group whose build went
+/// green and that lost one of these before it landed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_unapproved_unbuilt_or_changed_becomes_main() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    let bare = h.server.state.repo_path("default", "demo");
+    let before = rev(&bare, "refs/heads/main");
+    let main = || rev(&bare, "refs/heads/main");
+
+    // No call moves it, not even an admin's.
+    let head = a.branch("bare", "bare.txt", "nobody has read or built this\n");
+    let bare_pr = h.open_pr(&a, "bare").await;
+    let land = json!({ "branch": "main", "expected_old_oid": before, "target_oid": head,
+                       "merged_prs": [{ "number": bare_pr, "expected_head_oid": head, "commit_oid": head }] });
+    h.call("POST", "repos/default/demo/land", &h.admin_token, land).await;
+    assert_eq!(main(), before, "moved without approval and build");
+
+    // Unapproved: it waits, whoever asks for the queue.
+    h.enqueue(&a, bare_pr).await;
+    let status = h.queue_pass("demo").await;
+    assert!(status.active_batches.is_empty());
+    assert_eq!(status.entries[0].waiting_reason.as_deref(), Some("approval_required"));
+
+    // Approved when the build began, not when it ended: the repository asks for two by then.
+    let pr = h.ready_pr(&a, &b, "work").await;
+    let build = h.claim("demo", &runner).await;
+    let mut config = h.server.state.get_repo("default", "demo").unwrap().config;
+    config.approval_rules[0].required_count = 2;
+    h.ok("PATCH", "repos/default/demo/config", &h.admin_token, serde_json::to_value(&config).unwrap()).await;
+    h.report("demo", &runner, build, &[], &[]).await;
+    assert_eq!(main(), before, "not approved any more");
+    config.approval_rules[0].required_count = 1;
+    h.ok("PATCH", "repos/default/demo/config", &h.admin_token, serde_json::to_value(&config).unwrap()).await;
+
+    // Unbuilt: the build that passed is one of another commit.
+    let build = h.claim("demo", &runner).await;
+    assert_eq!(h.sql(&format!("UPDATE jobs SET state = 'passed', head_oid = '{before}' WHERE id = {}", build.job.id)), 1);
+    h.queue_pass("demo").await;
+    assert_eq!(main(), before, "this commit was not built");
+
+    // Changed after approval and start of the build; the server has not heard of it when the green report comes.
+    let build = h.claim("demo", &runner).await;
+    assert!(a.git(&["checkout", "-q", "work"]));
+    let changed = a.commit("work.txt", "something else\n");
+    assert!(a.git(&["push", "-q", bare.to_str().unwrap(), "work"]));
+    h.report("demo", &runner, build, &[], &[]).await;
+    assert_eq!(main(), before, "another head was built");
+    assert!(!h.approved(&b, pr).await);
+
+    // Approved, built, unchanged.
+    assert_eq!(h.approve(&b, pr).await, StatusCode::OK);
+    let built = h.build("demo", &runner, &[], &[]).await;
+    assert_eq!(main(), built.head_oid);
+    assert_eq!(rev(&bare, "main:work.txt"), rev(&bare, &format!("{changed}:work.txt")));
+    assert_eq!(h.server.state.get_pr_row(built.repo_id, bare_pr).unwrap().state, PrState::Open);
+}
+
+/// Killed after a red group was closed and before its PRs were free. The code writes both at once; a database may still hold it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_prs_of_a_dead_group_go_on() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    let mut config = h.server.state.get_repo("default", "demo").unwrap().config;
+    config.queue.paused = true; // until both are in the row, so that they form one group
+    h.ok("PATCH", "repos/default/demo/config", &h.admin_token, serde_json::to_value(&config).unwrap()).await;
+    let one = h.ready_pr(&a, &b, "one").await;
+    let two = h.ready_pr(&a, &b, "two").await;
+    config.queue.paused = false;
+    h.ok("PATCH", "repos/default/demo/config", &h.admin_token, serde_json::to_value(&config).unwrap()).await;
+    let build = h.claim("demo", &runner).await;
+    assert_eq!(h.sql("UPDATE queue_entries SET state = 'in_batch' WHERE state = 'in_batch'"), 2, "both in one group");
+
+    h.sql(&format!("UPDATE jobs SET state = 'failed' WHERE id = {}", build.job.id));
+    h.sql("UPDATE queue_batches SET state = 'failed'");
+    let status = h.queue_pass("demo").await;
+    assert_eq!(status.active_batches.len(), 1, "the next pass builds them again");
+
+    let built = h.build("demo", &runner, &[], &[]).await;
+    assert_eq!(rev(&h.server.state.repo_path("default", "demo"), "refs/heads/main"), built.head_oid);
+    for pr in [one, two] {
+        assert_eq!(h.server.state.get_pr_row(built.repo_id, pr).unwrap().state, PrState::Merged);
+    }
 }
