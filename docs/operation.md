@@ -242,7 +242,7 @@ runuser -u servegit -- servegitd backup restore --archive /var/lib/servegit/serv
 ```
 
 Then start the server with `data_dir = "/var/lib/servegit/restored"`. What was pushed, approved and merged after the backup is not there; clients see
-the same host key.
+the same host key. The numbers of pull requests made since the backup are given out again, to other ones.
 
 The folder has a file `restored`. **While it is there, nothing is pushed to a mirror**, because the mirror may be newer.
 Fetch from the mirror what is missing, then delete the file; within 30 seconds the server makes the mirror as it is
@@ -276,9 +276,12 @@ half-received pushes that git left behind, and completes or drops the landing th
 
 - **It refuses to start while a git process still works on its repositories.** Those end by themselves in moments. Let
   the service manager start it again (`Restart=always` above).
-- **A call without an answer.** After a kill it may have been done: look before you repeat it. An `Idempotency-Key`
-  (`sg --idempotency-key`) keeps a call from being done twice while the server runs, not across a kill: the work and
-  its answer are written one after the other. Repeating a push or an enqueue does no harm in any case.
+- **A call without an answer.** After a kill it may have been done: look before you repeat it. Repeated with the same
+  `Idempotency-Key` (`sg --idempotency-key`) it is not done again: you get the kept answer, or `409` if the server ended
+  before it had one. Then look, and if nothing was done, repeat it with a new key. This holds for `idempotency_ttl_secs`.
+  Repeating a push or an enqueue does no harm in any case.
+- **A push may be there without its event `push.received`.** Whoever follows the events looks at the state itself once
+  after each new connection.
 - A runner goes on with its build and reports when the server is back. A lease that ended meanwhile gives the job to
   another runner.
 

@@ -23,7 +23,7 @@
   4. **DB Tx 1**: Insert `ref_ops(state = 'pending')`.
   5. **Git CAS**: Execute NUL-delimited `git update-ref --stdin -z` (`start` / `update` / `prepare` / `commit`) with brief retry on transient `packed-refs.lock` contention.
   6. **DB Tx 2**: Guarded by `WHERE id = ? AND state = 'pending'`, mark `ref_ops` `committed`, close the group and its queue entries, mark its PRs `merged`, close `Closes #N` issues and append `events`, in one SQLite transaction.
-  7. **Startup & periodic recovery**: Runs `reconcile_pending_ref_ops` *before* clearing leftover `in_progress` idempotency keys, comparing live Git refs to either complete Tx 2 idempotently or abort cleanly.
+  7. **Startup & periodic recovery**: Runs `reconcile_pending_ref_ops` *before* answering leftover `in_progress` idempotency keys with `409`, comparing live Git refs to either complete Tx 2 idempotently or abort cleanly.
 
 ---
 

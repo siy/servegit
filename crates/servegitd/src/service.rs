@@ -2255,13 +2255,22 @@ impl AppState {
             }
         }
 
-        // CRITICAL: Reconcile pending `ref_ops` BEFORE deleting leftover `in_progress` idempotency keys
+        // CRITICAL: Reconcile pending `ref_ops` BEFORE closing leftover `in_progress` idempotency keys
         // so crash-recovered `branch land` ops preserve their cached idempotency replay!
         self.reconcile_pending_ref_ops().await?;
 
-        // Clear any remaining interrupted in_progress idempotency reservations.
+        // A call is done in one transaction and answered in another. Whether one that has no answer was done,
+        // nobody knows, so its key does not do it again.
+        let unknown = AppError::conflict(
+            "the server ended before it answered this call, so it may have been done. Look whether what it makes or \
+             changes is there; if not, repeat it with a new Idempotency-Key",
+        );
+        let body = serde_json::to_string(&unknown.envelope())?;
         self.db.with_immediate_tx(|tx| {
-            tx.execute("DELETE FROM idempotency_keys WHERE state = 'in_progress'", [])?;
+            tx.execute(
+                "UPDATE idempotency_keys SET state = 'completed', status_code = ?1, response_body = ?2 WHERE state = 'in_progress'",
+                params![unknown.code.http_status(), body],
+            )?;
             Ok(())
         })?;
 
