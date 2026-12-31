@@ -4,7 +4,7 @@
 //! any verdict: what is done against that stands in docs/runner.md.
 
 use super::Settings;
-use super::keeper::{Keepers, Program, adopt_orphans, become_user, kill_left_behind, left_behind, signals};
+use super::keeper::{Keepers, Program, WhileWaiting, adopt_orphans, become_user, kill_left_behind, left_behind, signals};
 use crate::*;
 use nix::sys::signal::Signal;
 use nix::sys::stat::{Mode, umask};
@@ -252,28 +252,29 @@ impl Runner {
         let url = self.url(repo);
         println!("no new job for {} s, and until git can read {url}", pause.as_secs());
         self.wait(pause);
+        let mut on = || if STOPPING.load(Relaxed) { fault("the runner was stopped") } else { Ok(()) };
         while self.goes_on() {
-            if self.git_answers(&url) {
+            if matches!(self.ask_git(&url, &mut on), Ok(Some(0))) {
                 return println!("git can read {url}, asking for jobs again");
             }
             sleep(POLL);
         }
     }
 
-    fn git_answers(&self, url: &str) -> bool {
-        let answer = || {
-            let argv = words(&[&"git", &"ls-remote", &"-q", &url, &"HEAD"]);
-            let env = self.with_key(self.git_alone()?);
-            let program = Program { argv, cwd: &self.work, env, limit: ANSWER, as_build_user: false };
-            self.keepers.run(program, &mut || if STOPPING.load(Relaxed) { fault("the runner was stopped") } else { Ok(()) })
-        };
-        matches!(answer(), Ok(Some(0)))
+    fn ask_git(&self, url: &str, while_waiting: WhileWaiting) -> Result<Option<i32>, Stop> {
+        let argv = words(&[&"git", &"ls-remote", &"-q", &url, &"HEAD"]);
+        let env = self.with_key(self.git_alone()?);
+        self.keepers.run(Program { argv, cwd: &self.work, env, limit: ANSWER, as_build_user: false }, while_waiting)
     }
 
     /// What git could not do is the fault of the commit if git can be reached and the disk is not full.
-    fn whose(&self, stop: Stop, url: &str) -> Stop {
+    fn whose(&self, stop: Stop, url: &str, while_waiting: WhileWaiting) -> Stop {
         match stop {
-            Stop::Fault(why) if !STOPPING.load(Relaxed) && !self.disk_full() && self.git_answers(url) => Stop::NoVerdict(why),
+            Stop::Fault(why) if !STOPPING.load(Relaxed) && !self.disk_full() => match self.ask_git(url, while_waiting) {
+                Ok(Some(0)) => Stop::NoVerdict(why),
+                Err(end @ (Stop::Cancelled | Stop::Lost(_))) => end,
+                _ => Stop::Fault(why),
+            },
             other => other,
         }
     }
@@ -387,12 +388,10 @@ impl Runner {
             }
             Ok(())
         };
-        let mut step = |what: &str, argv: Vec<OsString>, cwd: &Path, env: Vec<(OsString, OsString)>, as_build_user: bool| {
-            let program = Program { argv, cwd, env, limit: GIT_LIMIT, as_build_user };
-            match self.keepers.run(program, &mut alive)? {
-                Some(0) => Ok(()),
-                _ => fault(format!("{what} failed")),
-            }
+        let url = self.url(&job.repo);
+        let step = |alive: WhileWaiting, what: &str, program: Program| match self.keepers.run(program, alive)? {
+            Some(0) => Ok(()),
+            _ => fault(format!("{what} failed")),
         };
         let user = self.keepers.user.as_ref();
         let commit = &variant.commit_oid;
@@ -407,17 +406,20 @@ impl Runner {
         let bare = repos.join(format!("{}.git", job.repo));
         let alone = self.git_alone()?;
         output(Command::new("git").args(["init", "-q", "--bare"]).arg(&bare).envs(alone.clone()))?;
-        let url = self.url(&job.repo);
         let fetch = words(&[&"git", &"-C", &bare, &"fetch", &"-q", &"--no-tags", &url, &format!("+{}:refs/job", variant.target_ref)]);
         let ours: Vec<_> = std::env::vars_os().collect();
-        let mut fetch = || step("git fetch", fetch.clone(), &self.work, self.with_key(alone.clone()), false).map_err(|e| self.whose(e, &url));
+        let mut fetch = || {
+            let env = self.with_key(alone.clone());
+            let program = Program { argv: fetch.clone(), cwd: &self.work, env, limit: GIT_LIMIT, as_build_user: false };
+            step(&mut alive, "git fetch", program).map_err(|e| self.whose(e, &url, &mut alive))
+        };
         match fetch() {
             Err(Stop::NoVerdict(_)) => fetch()?, // git answers again
             end => end?,
         }
         let tree = format!("{commit}^{{tree}}");
         let tree = output(Command::new("git").arg("-C").arg(&bare).args(["rev-parse", "--verify", &tree]).envs(alone.clone()));
-        let tree = tree.map_err(|e| self.whose(e, &url))?;
+        let tree = tree.map_err(|e| self.whose(e, &url, &mut alive))?;
 
         // Working copy and home folder are new for each build, so no hook or setting of an earlier one is in them.
         let (copy, home, failed_file) = (self.work.join("copy"), self.work.join("home"), self.work.join("failed-tests"));
@@ -439,7 +441,9 @@ impl Runner {
             env.push(("TMPDIR".into(), home.clone().into()));
         }
         env.extend(self.cache.iter().map(|path| ("SERVEGIT_CACHE".into(), path.into())));
-        step("removing the last working copy", words(&[&"rm", &"-rf", &copy, &home, &failed_file]), &self.work, ours, false)?;
+        let argv = words(&[&"rm", &"-rf", &copy, &home, &failed_file]);
+        let program = Program { argv, cwd: &self.work, env: ours, limit: GIT_LIMIT, as_build_user: false };
+        step(&mut alive, "removing the last working copy", program)?;
         std::fs::create_dir(&copy)?;
         std::fs::create_dir(&home)?;
         // It lies in a folder of ours: the build can write into it, but not put a link to another file there.
@@ -451,7 +455,8 @@ impl Runner {
         }
         let script = r#"git init -q . && echo "$1" > .git/objects/info/alternates && git checkout -q --detach "$2""#;
         let argv = words(&[&"sh", &"-c", &script, &"sh", &bare.join("objects"), commit]);
-        step("git checkout", argv, &copy, [env.clone(), alone].concat(), true).map_err(|e| self.whose(e, &url))?;
+        let program = Program { argv, cwd: &copy, env: [env.clone(), alone].concat(), limit: GIT_LIMIT, as_build_user: true };
+        step(&mut alive, "git checkout", program).map_err(|e| self.whose(e, &url, &mut alive))?;
 
         let (code, end, failed) = self.run_command(&copy, env, &failed_file, &mut alive).map_err(|stop| match stop {
             Stop::Fault(why) => Stop::NoVerdict(why), // a build can bring about each of them, by taking all the memory say

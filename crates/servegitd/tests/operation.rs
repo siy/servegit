@@ -555,6 +555,26 @@ async fn a_full_disk_uses_up_no_try_and_is_named_and_the_job_passes_when_there_i
     }
 }
 
+/// The question whether git answers may take longer than the job is lent for.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
+async fn a_runner_keeps_its_job_while_it_waits_for_an_answer_of_git() {
+    let site = Site::start("").await;
+    site.call(Method::PATCH, "/repos/default/app/config", json!({"lease_timeout_secs": 12})).await;
+    let job = site.trial("job", "true", &[]).await;
+    ok(Command::new("git").arg("--git-dir").arg(site.repo()).args(["update-ref", "-d", "refs/trials/1/v0"]).output().unwrap());
+    site.other_git("runner-bin", "ls-remote", "sleep 20");
+    let _runner = site.runner("r1");
+    let start = Instant::now();
+    while site.said("r1").matches("job 1: ").count() < 2 {
+        assert!(start.elapsed() < Duration::from_secs(90), "{}", site.said("r1"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(site.said("r1").contains("job 1: queued"), "{}", site.said("r1"));
+    let next = site.call(Method::GET, &job, json!({})).await;
+    assert!(next["result"]["first_error"].as_str().unwrap().contains("git fetch failed"), "{next}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
 async fn a_disabled_runner_says_so_once_and_works_again_when_it_is_enabled() {

@@ -209,6 +209,9 @@ pub struct Keepers {
     pub build_user: Option<UnixListener>,
 }
 
+/// Asked twice a second while a program runs; an error ends the program.
+pub type WhileWaiting<'a> = &'a mut dyn FnMut() -> Result<(), Stop>;
+
 pub struct Program<'a> {
     pub argv: Vec<OsString>,
     pub cwd: &'a Path,
@@ -219,7 +222,7 @@ pub struct Program<'a> {
 
 impl Keepers {
     /// Run a program under a keeper. Returns its exit code, or None when the limit passed.
-    pub fn run(&self, program: Program, while_waiting: &mut dyn FnMut() -> Result<(), Stop>) -> Result<Option<i32>, Stop> {
+    pub fn run(&self, program: Program, while_waiting: WhileWaiting) -> Result<Option<i32>, Stop> {
         let user = self.user.as_ref().filter(|_| program.as_build_user);
         let (mut link, theirs) = UnixStream::pair()?;
         link.set_read_timeout(Some(Duration::from_millis(500)))?;
