@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use servegit_core::*;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Notify, RwLock};
 
@@ -53,6 +53,11 @@ pub struct AppState {
     /// Whatever changes refs or rows holds this for reading, taken once at its outermost point.
     /// Stopping and the snapshot of a backup hold it for writing: then nothing is half done.
     pub gate: Arc<RwLock<()>>,
+}
+
+fn write_job_log(path: &Path, log: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(path.parent().expect("a log lies in a folder"))?;
+    std::fs::write(path, log)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2155,7 +2160,27 @@ impl AppState {
         })
     }
 
-    pub fn report_job(
+    /// A verdict counts only for the commit and tree the job asked for.
+    async fn check_built(&self, job: &Job, req: &ReportJobRequest) -> AppResult<()> {
+        let repo = self.get_repo_by_id(job.repo_id)?;
+        let repo_path = self.repo_path(&repo.org, &repo.name);
+        for rep in &req.variant_results {
+            let Some(v) = job.variants.iter().find(|v| v.index == rep.index) else {
+                continue;
+            };
+            let tree =
+                crate::merge::rev_tree(&repo_path, &v.commit_oid, self.config.git_timeout_secs).await?;
+            if rep.commit_oid != v.commit_oid || rep.tree_oid != tree {
+                return Err(AppError::invalid(format!(
+                    "the verdict is about commit {} with tree {}, the job asked for {} with {tree}",
+                    rep.commit_oid, rep.tree_oid, v.commit_oid
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn report_job(
         &self,
         auth: &AuthContext,
         job_id: i64,
@@ -2164,6 +2189,7 @@ impl AppState {
         auth.require_scope(TokenScope::CiWorker)?;
         let job = self.get_job(job_id)?;
         self.require_repo_access(auth, job.repo_id, TokenScope::CiWorker, RepoRole::can_work_ci)?;
+        self.check_built(&job, &req).await?;
         let now = now_ms();
 
         self.db.with_immediate_tx(|tx| {
@@ -2326,6 +2352,12 @@ impl AppState {
             Ok(())
         })?;
 
+        if let Some(log) = &req.log {
+            let path = self.config.job_log_path(job_id);
+            if let Err(e) = write_job_log(&path, log) {
+                tracing::warn!(job_id, "job log not kept: {e}");
+            }
+        }
         self.notify_events();
         self.get_job(job_id)
     }

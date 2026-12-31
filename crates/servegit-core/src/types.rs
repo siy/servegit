@@ -1090,6 +1090,9 @@ pub struct JobVariant {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VariantReportInput {
     pub index: usize,
+    /// What was really built: `HEAD` and `HEAD^{tree}` of the runner's working copy.
+    pub commit_oid: String,
+    pub tree_oid: String,
     #[serde(default)]
     pub compiler_errors: Vec<String>,
     pub test_runner_completed: bool,
@@ -1274,6 +1277,9 @@ pub struct ReportJobRequest {
     pub first_error: Option<String>,
     #[serde(default)]
     pub variant_results: Vec<VariantReportInput>,
+    /// The build's output, kept beside the job.
+    #[serde(default)]
+    pub log: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1325,6 +1331,8 @@ mod tests {
             &v,
             &VariantReportInput {
                 index: 0,
+                commit_oid: String::new(),
+                tree_oid: String::new(),
                 compiler_errors: vec![],
                 test_runner_completed: true,
                 failed_tests: vec!["TestA#bug".into()],
@@ -1341,6 +1349,8 @@ mod tests {
             &v,
             &VariantReportInput {
                 index: 0,
+                commit_oid: String::new(),
+                tree_oid: String::new(),
                 compiler_errors: vec![],
                 test_runner_completed: true,
                 failed_tests: vec!["TestA#bug".into(), "TestB#regression".into()],
@@ -1357,6 +1367,8 @@ mod tests {
             &v,
             &VariantReportInput {
                 index: 0,
+                commit_oid: String::new(),
+                tree_oid: String::new(),
                 compiler_errors: vec!["cannot find symbol".into()],
                 test_runner_completed: true,
                 failed_tests: vec!["TestA#bug".into()],
@@ -1373,6 +1385,8 @@ mod tests {
             &v,
             &VariantReportInput {
                 index: 0,
+                commit_oid: String::new(),
+                tree_oid: String::new(),
                 compiler_errors: vec![],
                 test_runner_completed: false,
                 failed_tests: vec!["TestA#bug".into()],

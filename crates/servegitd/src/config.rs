@@ -125,6 +125,14 @@ impl ServerConfig {
         self.data_dir.join("ssh_host_ed25519_key")
     }
 
+    pub fn logs_dir(&self) -> PathBuf {
+        self.data_dir.join("logs")
+    }
+
+    pub fn job_log_path(&self, job_id: i64) -> PathBuf {
+        self.logs_dir().join(format!("{job_id}.log"))
+    }
+
     pub fn pid_lock_path(&self) -> PathBuf {
         self.data_dir.join("servegitd.pid.lock")
     }

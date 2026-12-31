@@ -40,6 +40,8 @@ impl RunningServer {
         if idle.is_err() {
             tracing::warn!("work still running after {STOP_WAIT:?}, stopping without it");
         }
+        // Never opened again: a request that waited must not begin while the process ends.
+        std::mem::forget(idle);
         for t in self.tasks {
             t.abort();
         }

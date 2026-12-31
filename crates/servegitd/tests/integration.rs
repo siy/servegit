@@ -107,6 +107,17 @@ impl TestHarness {
         tok.token
     }
 
+    fn tree_of(&self, job: &Job) -> String {
+        let repo = self.server.state.repo_path("default", job.repo.split('/').next_back().unwrap());
+        let out = Command::new("git")
+            .arg("--git-dir")
+            .arg(repo)
+            .args(["rev-parse", &format!("{}^{{tree}}", job.variants[0].commit_oid)])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
     async fn create_repo(&self, name: &str, config: Option<RepoConfig>) -> Repo {
         let r = self
             .http
@@ -695,6 +706,7 @@ async fn trials_multivariant_expect_fail_quotas_capacity_supersede_and_idempoten
             summary: None,
             first_error: None,
             variant_results: vec![],
+            log: None,
         })
         .send()
         .await
@@ -735,6 +747,7 @@ async fn trials_multivariant_expect_fail_quotas_capacity_supersede_and_idempoten
             summary: Some("runner OOM".into()),
             first_error: Some("OOM".into()),
             variant_results: vec![],
+            log: None,
         })
         .send()
         .await
@@ -774,6 +787,7 @@ async fn trials_multivariant_expect_fail_quotas_capacity_supersede_and_idempoten
             summary: None,
             first_error: None,
             variant_results: vec![],
+            log: None,
         })
         .send()
         .await
@@ -792,6 +806,8 @@ async fn trials_multivariant_expect_fail_quotas_capacity_supersede_and_idempoten
             first_error: None,
             variant_results: vec![VariantReportInput {
                 index: 0,
+                commit_oid: claimed2b.job.variants[0].commit_oid.clone(),
+                tree_oid: h.tree_of(&claimed2b.job),
                 compiler_errors: vec![],
                 test_runner_completed: true,
                 failed_tests: vec!["Suite#testBug".into()],
@@ -800,6 +816,7 @@ async fn trials_multivariant_expect_fail_quotas_capacity_supersede_and_idempoten
                 summary: None,
                 log_url: None,
             }],
+            log: None,
         })
         .send()
         .await
@@ -1668,6 +1685,8 @@ async fn m3_and_m4_two_stage_speculative_queue_flaky_provisional_drop_and_issues
             first_error: Some("bad_mod.rs:1: syntax error".into()),
             variant_results: vec![VariantReportInput {
                 index: 0,
+                commit_oid: c_stage0.job.variants[0].commit_oid.clone(),
+                tree_oid: h.tree_of(&c_stage0.job),
                 compiler_errors: vec!["bad_mod.rs:1: syntax error".into()],
                 test_runner_completed: false,
                 failed_tests: vec![],
@@ -1676,6 +1695,7 @@ async fn m3_and_m4_two_stage_speculative_queue_flaky_provisional_drop_and_issues
                 summary: None,
                 log_url: None,
             }],
+            log: None,
         })
         .send()
         .await
@@ -1728,6 +1748,8 @@ async fn m3_and_m4_two_stage_speculative_queue_flaky_provisional_drop_and_issues
             first_error: None,
             variant_results: vec![VariantReportInput {
                 index: 0,
+                commit_oid: c_prov.job.variants[0].commit_oid.clone(),
+                tree_oid: h.tree_of(&c_prov.job),
                 compiler_errors: vec![],
                 test_runner_completed: true,
                 failed_tests: vec![],
@@ -1736,6 +1758,7 @@ async fn m3_and_m4_two_stage_speculative_queue_flaky_provisional_drop_and_issues
                 summary: None,
                 log_url: None,
             }],
+            log: None,
         })
         .send()
         .await
@@ -1774,6 +1797,8 @@ async fn m3_and_m4_two_stage_speculative_queue_flaky_provisional_drop_and_issues
             first_error: Some("FlakyNet#timeout".into()),
             variant_results: vec![VariantReportInput {
                 index: 0,
+                commit_oid: c_full1.job.variants[0].commit_oid.clone(),
+                tree_oid: h.tree_of(&c_full1.job),
                 compiler_errors: vec![],
                 test_runner_completed: true,
                 failed_tests: vec!["FlakyNet#timeout".into()],
@@ -1782,6 +1807,7 @@ async fn m3_and_m4_two_stage_speculative_queue_flaky_provisional_drop_and_issues
                 summary: None,
                 log_url: None,
             }],
+            log: None,
         })
         .send()
         .await
@@ -1833,6 +1859,8 @@ async fn m3_and_m4_two_stage_speculative_queue_flaky_provisional_drop_and_issues
             first_error: None,
             variant_results: vec![VariantReportInput {
                 index: 0,
+                commit_oid: c_full2.job.variants[0].commit_oid.clone(),
+                tree_oid: h.tree_of(&c_full2.job),
                 compiler_errors: vec![],
                 test_runner_completed: true,
                 failed_tests: vec![],
@@ -1841,6 +1869,7 @@ async fn m3_and_m4_two_stage_speculative_queue_flaky_provisional_drop_and_issues
                 summary: None,
                 log_url: None,
             }],
+            log: None,
         })
         .send()
         .await

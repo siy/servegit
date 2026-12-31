@@ -4,7 +4,7 @@ use crate::service::{AppState, AuthContext, IdempotencyCheck, LandIdempotencyFin
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{Path, Query, Request, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -94,12 +94,19 @@ pub fn router(state: AppState) -> Router {
         // Worker Protocol
         .route("/api/v1/jobs/claim", post(claim_job))
         .route("/api/v1/jobs/{id}/heartbeat", post(heartbeat_job))
-        .route("/api/v1/jobs/{id}/report", post(report_job))
+        .route(
+            "/api/v1/jobs/{id}/report",
+            post(report_job).layer(DefaultBodyLimit::max(MAX_REPORT_BYTES)),
+        )
+        .route("/api/v1/repos/{org}/{repo}/jobs/{id}/log", get(get_job_log))
         // Events
         .route("/api/v1/events", get(events_handler))
         .layer(middleware::from_fn_with_state(state.clone(), hold_gate))
         .with_state(state)
 }
+
+/// A verdict carries the build's output.
+const MAX_REPORT_BYTES: usize = 32 * 1024 * 1024;
 
 /// How long a request waits for a snapshot to end before it is refused.
 const GATE_WAIT: Duration = Duration::from_secs(10);
@@ -630,6 +637,21 @@ async fn get_job(
     Ok(Json(job))
 }
 
+async fn get_job_log(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name, job_id)): Path<(String, String, i64)>,
+) -> AppResult<String> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::RepoRead, RepoRole::can_read)?;
+    if state.get_job(job_id)?.repo_id != repo.id {
+        return Err(AppError::not_found(format!("job #{job_id} not found")));
+    }
+    std::fs::read_to_string(state.config.job_log_path(job_id))
+        .map_err(|_| AppError::not_found(format!("job #{job_id} has no log")))
+}
+
 async fn cancel_job(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -677,7 +699,7 @@ async fn report_job(
     Json(req): Json<ReportJobRequest>,
 ) -> AppResult<Json<Job>> {
     let auth = extract_auth(&state, &headers)?;
-    let job = state.report_job(&auth, job_id, req)?;
+    let job = state.report_job(&auth, job_id, req).await?;
     if job.kind == JobKind::QueueStage {
         if let Err(e) = state.advance_queue_for_job(job.id).await {
             tracing::warn!(job_id = job.id, "advance_queue_for_job failed: {e}");
