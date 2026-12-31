@@ -1966,7 +1966,40 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                         .join("\n")
                 });
             } else {
-                watch::follow(&client, &path, since, watch::SILENCE).await?;
+                let url = format!("{}{}", client.base_url.trim_end_matches('/'), path);
+                let resp = client
+                    .http
+                    .get(&url)
+                    .bearer_auth(&client.token)
+                    .send()
+                    .await
+                    .map_err(|e| CliErr::generic(e.to_string()))?;
+                if !resp.status().is_success() {
+                    let st = resp.status();
+                    let txt = resp.text().await.unwrap_or_default();
+                    return Err(parse_error_response(st, &txt));
+                }
+                let mut stream = resp.bytes_stream();
+                let mut buf = Vec::<u8>::new();
+                while let Some(chunk) = stream.next().await {
+                    let bytes = chunk.map_err(|e| CliErr::generic(e.to_string()))?;
+                    buf.extend_from_slice(&bytes);
+                    while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                        let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+                        let line = String::from_utf8_lossy(&line_bytes);
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() && !say(format_args!("{trimmed}")) {
+                            return Ok(());
+                        }
+                    }
+                }
+                if !buf.is_empty() {
+                    let line = String::from_utf8_lossy(&buf);
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        println!("{trimmed}");
+                    }
+                }
             }
         }
     }

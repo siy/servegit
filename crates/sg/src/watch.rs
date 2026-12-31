@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 /// So long without a byte, and the connection is dead or something on the way holds it back: the server sends an empty
 /// line every 20 s when nothing happens. Then it is made anew.
-pub const SILENCE: Duration = Duration::from_secs(90);
+const SILENCE: Duration = Duration::from_secs(90);
 /// After that a PR is looked at again: that it waits for a reviewer is told by no event.
 const LOOK: Duration = Duration::from_secs(30);
 /// Before the next try, when the server does not answer.
@@ -155,34 +155,6 @@ impl Tail {
                     return Ok(Next::Quiet);
                 }
             }
-        }
-    }
-}
-
-/// `sg events --follow`: every line as it comes, until the stream ends or is silent for too long.
-pub async fn follow(client: &Client, path: &str, since: i64, silence: Duration) -> Result<(), CliErr> {
-    let mut seen = since;
-    let silent = |seen: i64| {
-        let why = format!("the event stream was silent for {} s; go on with --since {seen}", silence.as_secs());
-        CliErr { exit_code: LOST, ..CliErr::generic(why) }
-    };
-    let mut stream = tokio::time::timeout(silence, client.answer(path)).await.map_err(|_| silent(seen))??;
-    let mut buf = Vec::new();
-    loop {
-        let part = tokio::time::timeout(silence, stream.chunk()).await.map_err(|_| silent(seen))?;
-        let part = part.map_err(|e| CliErr::generic(e.to_string()))?;
-        // The last line may have no end.
-        buf.extend_from_slice(part.as_deref().unwrap_or(b"\n"));
-        while let Some(end) = buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = buf.drain(..=end).collect();
-            let line = String::from_utf8_lossy(&line);
-            if !line.trim().is_empty() && !say(format_args!("{}", line.trim())) {
-                return Ok(());
-            }
-            seen = serde_json::from_str::<Event>(&line).map_or(seen, |event| event.seq);
-        }
-        if part.is_none() {
-            return Ok(());
         }
     }
 }
@@ -437,17 +409,6 @@ mod tests {
         tail.heard = long_ago();
         assert_eq!(tail.ask_only::<Value>("jobs/7").await.ok(), Some(json!(1)));
         assert_eq!(tail.ask_only::<Value>("jobs/7").await.expect_err("no fault").message, "HTTP 404: ");
-    }
-
-    #[tokio::test]
-    async fn events_followed_end_when_nothing_comes_and_name_the_last_one() {
-        let event = json!({"seq": 5, "repo_id": 1, "event_type": "e", "entity_type": "t", "entity_id": "1", "actor_id": 1, "payload": {}, "created_at": 1});
-        let one = format!("{event}\n");
-        let client = server(&[("200 OK\r\nContent-Length: 9999", &one)]).await;
-        client.answer("/").await.ok().unwrap();
-        let follow = follow(&client, "/", 3, Duration::from_millis(500));
-        let end = tokio::time::timeout(Duration::from_secs(20), follow).await.expect("it waits on").expect_err("no fault");
-        assert_eq!((end.exit_code, end.message.ends_with("; go on with --since 5")), (LOST, true), "{}", end.message);
     }
 
     fn long_ago() -> Instant {

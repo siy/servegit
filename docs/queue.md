@@ -153,8 +153,7 @@ runner takes the job, up to `default_max_attempts` times (default 3). After that
 wait, and `sg queue status` says why. After `max_runner_faults` of them (default 10), whichever runners they were, the
 job is red too: it may be the commit that finds no room anywhere. More: [runner.md](runner.md#when-there-is-no-verdict).
 
-To follow all of it: `sg events --since 0 --follow`. When nothing at all comes for 90 s, not even the server's sign of
-life, it ends with exit code 7 and names the event to go on after. The queue writes `queue.enqueued`,
+To follow all of it: `sg events --since 0 --follow`. The queue writes `queue.enqueued`,
 `queue.batch_created`, `queue.stage_advanced`, `queue.flaky_retry`, `queue.bisecting`, `queue.batch_invalidated`,
 `queue.evicted` and `queue.dequeued`; a landing writes `branch.landed` and `pr.merged`.
 
