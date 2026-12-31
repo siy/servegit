@@ -360,6 +360,14 @@ enum JobCmd {
     },
 }
 
+/// Of a job without a green verdict: the first error, and where the output of the build is.
+fn why(job: &Job) -> String {
+    match job.result.as_ref().and_then(|r| r.first_error.as_ref()) {
+        Some(error) => format!("\n  {error}\n  output: GET /api/v1/repos/{}/jobs/{}/log", job.repo, job.id),
+        None => String::new(),
+    }
+}
+
 #[derive(Subcommand)]
 enum RunnerCmd {
     /// Make a login, a key and a token for a new runner of the repository of -R, in a new folder with the runner (admin)
@@ -1545,8 +1553,8 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                         .await?;
                     print_output(cli.json, &job, || {
                         format!(
-                            "Job #{} [{:?}] {:?} profile={} attempts={}/{}",
-                            job.id, job.state, job.kind, job.profile, job.attempt, job.max_attempts
+                            "Job #{} [{:?}] {:?} profile={} attempts={}/{}{}",
+                            job.id, job.state, job.kind, job.profile, job.attempt, job.max_attempts, why(&job)
                         )
                     });
                 }
@@ -1573,7 +1581,7 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                             .await?;
                         if job.state.is_terminal() {
                             print_output(cli.json, &job, || {
-                                format!("Job #{} finished: {:?}", job.id, job.state)
+                                format!("Job #{} finished: {:?}{}", job.id, job.state, why(&job))
                             });
                             if job.state != JobState::Passed {
                                 std::process::exit(1);
