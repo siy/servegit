@@ -136,7 +136,8 @@ sg trial create --commit <oid> [--base main] [--expect-fail <test>]... [--profil
 sg trial create --variants-file variants.json [--profile quick]
 sg job list [--kind k] [--state s] [--limit 50] | view <id> | cancel <id> | wait <id> [--poll-secs 2]
 
-sg runner add <name> <new folder> --for <queue|trials>
+sg runner add <name> <new folder> --for <queue|trials> [--git ssh://git@host:2222]
+sg runner start <folder> (--build-user <user> | --command-isolates) [--work <folder>] [--name <name>] [--time-limit 3600] [--until 2030-01-31T18:00] [--server <url>] [--git <url>] [--token-file <file>] [--ssh-key <file>] -- <command>...
 sg worker claim --worker-id <id> [--kinds queue_stage,trial] [--profiles merge]
 sg worker heartbeat <id> --worker-id <id> --lease-token <tok>
 sg worker report <id> --worker-id <id> --lease-token <tok> --file report.json

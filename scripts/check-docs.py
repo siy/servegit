@@ -83,8 +83,8 @@ events -= {"principal.disable", "principal.enable"}  # actions of the audit log
 compare("event", events, set(re.findall(r"`([a-z]+\.[a-z_]+)`", re.search(r"^Key event types:.*", api, re.M)[0])))
 
 pages = ["README.md", *(f"docs/{n}.md" for n in ("api-and-cli", "operation", "queue", "runner"))]
-check_commands("sg", read("crates/sg/src/main.rs"), pages, "docs/api-and-cli.md")
-# "hook" is what git calls, not a person.
+# "keep" is what the runner calls and "hook" what git calls, not a person.
+check_commands("sg", re.sub(r"\n    Keep \{.*?\n    \},", "", read("crates/sg/src/main.rs"), flags=re.S), pages, "docs/api-and-cli.md")
 check_commands("servegitd", re.sub(r"\n    Hook \{.*?\n    \},", "", read("crates/servegitd/src/main.rs"), flags=re.S), pages, "docs/operation.md")
 
 rows = dict(re.findall(r"^\| `\[?(\w+)\]?` \| (.*?) \|", read("docs/operation.md"), re.M))

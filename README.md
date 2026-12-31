@@ -13,7 +13,7 @@ process (`servegitd`), one SQLite database, plain bare Git repositories, and a c
 - **Approvals hold for the content.** A clean merge of `main` keeps them, a changed byte ends them. Rules by path; neither
   the author nor anybody who pushed one of the commits can approve.
 - **Trial builds** of any commit without a pull request, also with several variants and with tests that must fail.
-- **A runner** that needs Python and git: [docs/runner.md](docs/runner.md).
+- **A runner** that needs `sg` and git, nothing else: [docs/runner.md](docs/runner.md).
 - **Issues** with labels, claims that expire, and `blocked_by`; a merged `Closes #12` closes them.
 - **Events** in one numbered stream, to read again from any number on: `sg events --since 0 --follow`.
 - **Merge drivers** for `pom.xml` and for files of unique lines, installed on the server, not taken from the repository.
@@ -31,7 +31,7 @@ process (`servegitd`), one SQLite database, plain bare Git repositories, and a c
 
 - **git 2.45 or newer** on the server, checked at its start; `ps` and `tar`
 - OpenSSH's `ssh` and `ssh-keygen` for the client
-- Python 3 only where a runner runs
+- Linux where a runner runs
 - Linux or macOS; the runner needs Linux
 - Rust, only to build it from source
 
@@ -66,7 +66,7 @@ The programs are `target/release/servegitd` (the server) and `target/release/sg`
 ## Start in five minutes
 
 All of it on one machine, in the folder of this source after `cargo build --release`. You need a repository with a branch
-`main`, an SSH key, and Python 3 for the runner. In each terminal first:
+`main` and an SSH key. In each terminal first:
 
 ```bash
 export PATH=$PWD/target/release:$PATH
@@ -90,8 +90,7 @@ always green. For real builds read [docs/runner.md](docs/runner.md) first: a bui
 sg auth login --url http://127.0.0.1:8080 --token sg_...   # the token of "admin"
 sg principal create dev --kind user --key ~/.ssh/id_ed25519.pub --role write -R default/demo
 sg runner add queue1 ./runner1 --for queue -R default/demo
-python3 runner1/servegit-runner.py --server http://127.0.0.1:8080 --git ssh://git@127.0.0.1:2222 \
-    --token-file runner1/token --ssh-key runner1/key --work runner1/work --command-isolates -- true
+sg runner start ./runner1 --command-isolates -- true
 ```
 
 **3. A pull request.** In a third terminal; the developer pushes, the admin approves. The first

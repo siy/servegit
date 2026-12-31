@@ -1,9 +1,8 @@
 # The runner
 
-The runner claims a job, checks its commit out, runs one command on it and reports the verdict. It is one file, needs
-Linux, Python 3 and git, and builds one job at a time: start as many as the machine can bear, each with a `--work` of its
-own. `sg runner add` writes it out; in the source it is `runner/servegit-runner.py`. `--help` has every option and what
-the command is told.
+The runner claims a job, checks its commit out, runs one command on it and reports the verdict. It is a part of `sg`: a
+build machine needs Linux, that one file and git with ssh. It builds one job at a time: start as many as the machine can
+bear, each with a `--work` of its own. `sg runner start --help` has every option and what the command is told.
 
 ## Set-up
 
@@ -15,13 +14,14 @@ useradd --system --create-home --shell /usr/sbin/nologin build1
 sg runner add builder1 /etc/servegit-runner --for trials -R default/demo
 ssh-keyscan -p 2222 127.0.0.1 >> ~/.ssh/known_hosts      # compare it with the server's key
 
-python3 /etc/servegit-runner/servegit-runner.py --server http://127.0.0.1:8080 --git ssh://git@127.0.0.1:2222 \
-    --token-file /etc/servegit-runner/token --ssh-key /etc/servegit-runner/key \
-    --work /var/lib/servegit-runner/1 --build-user build1 -- sh ci/build.sh
+sg runner start /etc/servegit-runner --work /var/lib/servegit-runner/1 --build-user build1 -- sh ci/build.sh
 ```
 
-`sg runner add` makes a login with the role `ci_worker` in that one repository, a key and a token, and writes them with the
-runner into a new folder that only you can read. The token is shown nowhere. `--for trials` lets it claim `trial` and
+`sg runner add` makes a login with the role `ci_worker` in that one repository, a key and a token, and writes them
+into a new folder that only you can read. The token is shown nowhere. Beside them lies `runner.toml` with the name, the
+repository, the address of the server and the one of git: `ssh://git@HOST:2222` with the host of the server, or what
+`--git` says. The runner reads it at its start, and an option of `sg runner start` wins over it. So the folder can be made
+anywhere and moved to the build machine; the two addresses have to be right from there. `--for trials` lets it claim `trial` and
 `pr_check`, `--for queue` only `queue_stage`; no runner gets both this way, because whoever runs unlanded code must not
 hold a token whose word lets a change land.
 
@@ -80,13 +80,12 @@ code=$?
 exit $code
 ```
 
-Put it on the machine of the runner, for example as `/etc/servegit-runner/build.sh`, with your image and your limits. The
-runner's user needs the right to use docker, and no root:
+Put it on the machine of the runner, for example as `/etc/servegit-build.sh`, with your image and your limits. The
+runner's user needs the right to use docker, and no root. Without `--work` the runner works in the folder `work` beside
+its token:
 
 ```sh
-servegit-runner.py --server http://127.0.0.1:8080 --git ssh://git@127.0.0.1:2222 \
-    --token-file ./runner-token --ssh-key ./runner-key --work ./runner-work \
-    --command-isolates -- sh /etc/servegit-runner/build.sh
+sg runner start ./runner1 --command-isolates -- sh /etc/servegit-build.sh
 ```
 
 The build must not get the socket of docker, a folder of the machine or `--privileged`: then your word holds, and this
