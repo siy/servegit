@@ -1349,7 +1349,7 @@ async fn runner_add_makes_a_runner_that_works_and_whose_token_has_one_purpose() 
     assert_eq!(mode(&folder), 0o700);
     let mut files: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
     files.sort();
-    assert_eq!(files, ["key", "key.pub", "runner.toml", "token"]);
+    assert_eq!(files, ["key", "key.pub", "known_hosts", "runner.toml", "token"]);
     assert!(files.iter().all(|f| mode(&folder.join(f)) == 0o600));
     let token = std::fs::read_to_string(folder.join("token")).unwrap();
     assert!(token.starts_with("sg_") && !made.contains(&token), "{made}");
@@ -1371,13 +1371,17 @@ async fn runner_add_makes_a_runner_that_works_and_whose_token_has_one_purpose() 
     let all = format!("server = \"{server}\"\ngit = \"ssh://git@127.0.0.1:2222\"\nrepo = \"default/app\"\nname = \"queue1\"\n");
     assert_eq!(settings, all);
 
-    // What is in the folder builds a group of the queue; only the port of git is another one here.
+    // What is in the folder builds a group of the queue; only the port of git is another one here. Nobody has said by
+    // hand which key the server has, and another key than that one is refused.
+    let known = folder.join("known_hosts");
+    let right = std::fs::read_to_string(&known).unwrap();
+    std::fs::write(&known, format!("servegit {}", std::fs::read_to_string(folder.join("key.pub")).unwrap())).unwrap();
     let _runner = Runner(
         Command::new(common::sg_program())
             .args(["runner", "start"])
             .arg(&folder)
             .args(["--git", &format!("ssh://git@127.0.0.1:{}", site.ssh_port), "--command-isolates", "--", "true"])
-            .env("GIT_SSH_COMMAND", "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null")
+            .env_remove("GIT_SSH_COMMAND")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -1389,6 +1393,13 @@ async fn runner_add_makes_a_runner_that_works_and_whose_token_has_one_purpose() 
     let queued = ok(site.sg(&site.token, &["-R", "default/app", "pr", "enqueue", &number.to_string()]));
     assert_eq!(queued.trim(), format!("PR #{number} queue state=waiting waiting_reason=new"));
     site.call_as(&reviewer, Method::POST, &format!("/repos/default/app/pulls/{number}/approve"), json!({})).await;
+    let log = folder.join("work/log");
+    let start = Instant::now();
+    while !std::fs::read_to_string(&log).unwrap_or_default().contains("Host key verification failed") {
+        assert!(start.elapsed() < Duration::from_secs(30), "{:?}", std::fs::read_to_string(&log));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    std::fs::write(&known, right).unwrap();
     site.wait_until_merged(number).await;
 }
 

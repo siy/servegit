@@ -12,21 +12,21 @@ For a machine that builds trials and checks of pull requests. As root, logged in
 ```sh
 useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin build1
 sg runner add builder1 /etc/servegit-runner --for trials -R default/demo
-ssh-keyscan -p 2222 127.0.0.1 >> ~/.ssh/known_hosts      # compare it with the server's key
 
 sg runner start /etc/servegit-runner --work /var/lib/servegit-runner/1 --build-user build1 -- sh ci/build.sh
 ```
 
 `sg runner add` makes a login with the role `ci_worker` in that one repository, a key and a token, and writes them into
-a new folder that only you can read. The token is shown nowhere. Beside them lies `runner.toml` with the name, the
+a new folder that only you can read. The token is shown nowhere. Beside them lie `known_hosts` with the server's SSH
+key, as the server itself has told it, and `runner.toml` with the name, the
 repository, the address of the server and the one of git: `ssh://git@HOST:2222` with the host of the server, or what
 `--git` says. The runner reads it at its start; an option of `sg runner start` wins over it, and so does `SERVEGIT_REPO`
 in the environment. `--for trials` lets it claim `trial` and `pr_check`, `--for queue` only `queue_stage`; no runner
 gets both this way, because whoever runs unlanded code must not hold a token whose word lets a change land.
 
-The runner is started by root, the builds are not. Root's `known_hosts` has to know the server, or `$GIT_SSH_COMMAND`
-says how to check it. On the server, `ssh-keygen -lf <data_dir>/ssh_host_ed25519_key` prints its key. The runner's own
-git reads no settings, neither those of the machine nor root's.
+The runner is started by root, the builds are not. If the server gets another SSH key, put the one that
+`GET /api/v1/ssh-host-key` says into `known_hosts`, after the word `servegit`. Without that file the `known_hosts` of root
+has to know the server. An option in `$GIT_SSH_COMMAND` wins over both. The runner's own git reads no settings, neither those of the machine nor root's.
 
 ## Under systemd
 
@@ -92,8 +92,7 @@ The server listens on `127.0.0.1` only, until its `servegit.toml` says otherwise
    `127.0.0.1` may be left in it.
 3. Move the folder to `/etc/servegit-runner` on the build machine, for example with `scp -rp`, and delete it here. It
    holds the token and the key.
-4. There make the user of the builds with `useradd`, then go on as above from `ssh-keyscan`, with `git.example.org` for
-   `127.0.0.1`.
+4. There make the user of the builds with `useradd`, then go on as above from `sg runner start`.
 
 ## What a build can do, and what it cannot
 

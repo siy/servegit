@@ -149,6 +149,12 @@ pub struct WhoAmI {
     pub scopes: Vec<TokenScope>,
 }
 
+/// What a client of git over ssh has to know the server by.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshHostKey {
+    pub public_key: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreatePrincipalRequest {
     pub name: String,

@@ -64,7 +64,6 @@ your command in its place, for example `sh ci/build.sh`.
 ```sh
 useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin build-queue
 sg runner add queue1 /etc/servegit-queue --for queue -R default/demo
-mkdir -p ~/.ssh && ssh-keyscan -p 2222 127.0.0.1 >> ~/.ssh/known_hosts
 cat > /etc/systemd/system/servegit-queue.service <<'END'
 [Unit]
 Wants=network-online.target

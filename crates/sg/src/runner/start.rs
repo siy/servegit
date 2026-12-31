@@ -3,7 +3,7 @@
 //! Plain threads and blocking calls. A build is code that nobody may have read, and the token of this program can report
 //! any verdict: what is done against that stands in docs/runner.md.
 
-use super::Settings;
+use super::{HOST_ALIAS, KNOWN_HOSTS, Settings};
 use super::keeper::{Keepers, Program, WhileWaiting, adopt_orphans, become_user, kill_left_behind, left_behind, signals};
 use crate::*;
 use nix::sys::signal::Signal;
@@ -154,6 +154,11 @@ pub fn start(cmd: RunnerCmd, repo: Option<String>) -> Result<(), CliErr> {
     let key = ssh_key.to_string_lossy().replace('\'', r"'\''");
     let mut ssh = std::env::var_os("GIT_SSH_COMMAND").unwrap_or("ssh".into());
     ssh.push(format!(" -o IdentitiesOnly=yes -i '{key}'"));
+    let known = folder.join(KNOWN_HOSTS);
+    if known.exists() {
+        let known = real(known)?.to_string_lossy().replace('\'', r"'\''");
+        ssh.push(format!(" -o HostKeyAlias={HOST_ALIAS} -o 'UserKnownHostsFile=\"{known}\"'"));
+    }
     let http = reqwest::blocking::Client::builder().build().map_err(|e| CliErr::generic(e.to_string()))?;
     let runner = Runner {
         server: Server { http, url: server.trim_end_matches('/').into(), token },

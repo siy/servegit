@@ -38,6 +38,7 @@ All HTTP errors return:
 ### Principals, Keys, Tokens & Repositories
 - `GET  /healthz`
 - `GET  /api/v1/principals/me`
+- `GET  /api/v1/ssh-host-key` — `{ "public_key": "ssh-ed25519 ..." }`, the key by which git over ssh knows the server. For everybody with a token.
 - `POST /api/v1/principals` *(admin)*
 - `POST /api/v1/principals/{name}/ssh-keys` *(admin)*
 - `POST /api/v1/principals/{name}/ssh-keys/remove` *(admin)* — `{ "key": "<title or fingerprint>" }`. The key is void for the next git command, also on a connection that is open. A push that has begun still ends. The other keys and the tokens of the principal stay.

@@ -51,6 +51,10 @@ pub fn run(_: RunnerCmd, _: Option<String>) -> Result<(), CliErr> {
     Err(CliErr::generic("a runner needs Linux; `sg runner add` works here, and its folder can be copied there"))
 }
 
+/// The key of the server, by a name of our own: so it holds whatever the address in `git` is.
+const KNOWN_HOSTS: &str = "known_hosts";
+const HOST_ALIAS: &str = "servegit";
+
 #[derive(Serialize)]
 pub struct Made {
     name: String,
@@ -64,7 +68,7 @@ impl Made {
         let kinds: Vec<&str> = self.kinds.iter().map(|k| k.as_str()).collect();
         let folder = self.folder.display();
         format!(
-            "Runner '{}' may claim {} of {}\nIn {folder}: runner.toml, key, key.pub, token\nStart it: sg runner start {folder}\n\
+            "Runner '{}' may claim {} of {}\nIn {folder}: runner.toml, key, key.pub, known_hosts, token\nStart it: sg runner start {folder}\n\
             The --build-user must not be able to write to the home folder of its account; each build gets an empty one",
             self.name,
             kinds.join(", "),
@@ -88,6 +92,7 @@ pub async fn add(
     };
     let repo = repo?;
     let _: Repo = client.send(Method::GET, &format!("/api/v1/repos/{}/{}", repo.0, repo.1), None::<&()>).await?;
+    let host_key: SshHostKey = client.send(Method::GET, "/api/v1/ssh-host-key", None::<&()>).await?;
     let host = || Some(format!("ssh://git@{}:2222", reqwest::Url::parse(&client.base_url).ok()?.host_str()?));
     let settings = Settings {
         server: Some(client.base_url.clone()),
@@ -97,7 +102,7 @@ pub async fn add(
     };
     let made = std::fs::DirBuilder::new().mode(0o700).create(folder);
     made.map_err(|e| CliErr::usage(format!("the folder {} has to be a new one: {e}", folder.display())))?;
-    let filled = fill(client, &repo, name, folder, &kinds, &settings).await;
+    let filled = fill(client, &repo, name, folder, &kinds, &settings, &host_key).await;
     if filled.is_err() {
         // It was made above; without a token it is of no use, and it would stand in the way of the next try.
         let _ = std::fs::remove_dir_all(folder);
@@ -113,6 +118,7 @@ async fn fill(
     folder: &Path,
     kinds: &[JobKind],
     settings: &Settings,
+    host_key: &SshHostKey,
 ) -> Result<(), CliErr> {
     let failed = |e: std::io::Error| CliErr::generic(format!("{}: {e}", folder.display()));
     let write = |file: &str, text: &str| {
@@ -120,6 +126,7 @@ async fn fill(
         made.and_then(|mut f| f.write_all(text.as_bytes())).map_err(failed)
     };
     write("runner.toml", &toml::to_string(settings).map_err(|e| CliErr::generic(e.to_string()))?)?;
+    write(KNOWN_HOSTS, &format!("{HOST_ALIAS} {}\n", host_key.public_key))?;
     let key = folder.join("key");
     let keygen = Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-C", name, "-f"]).arg(&key).output();
     let keygen = keygen.map_err(|e| CliErr::generic(format!("ssh-keygen: {e}")))?;

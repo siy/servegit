@@ -23,6 +23,7 @@ pub fn router(state: AppState) -> Router {
         // Principals, SSH keys, Tokens
         .route("/api/v1/principals", post(create_principal))
         .route("/api/v1/principals/me", get(whoami))
+        .route("/api/v1/ssh-host-key", get(ssh_host_key))
         .route("/api/v1/principals/{name}/ssh-keys", post(add_ssh_key))
         .route("/api/v1/principals/{name}/ssh-keys/remove", post(remove_ssh_key))
         .route("/api/v1/principals/{name}/tokens", post(create_token))
@@ -336,6 +337,13 @@ async fn whoami(State(state): State<AppState>, headers: HeaderMap) -> AppResult<
         principal: auth.principal,
         scopes: auth.scopes,
     }))
+}
+
+async fn ssh_host_key(State(state): State<AppState>, headers: HeaderMap) -> AppResult<Json<SshHostKey>> {
+    extract_auth(&state, &headers)?;
+    let key = crate::ssh::load_or_create_host_key(&state.config.ssh_host_key_path())?;
+    let public_key = key.public_key().to_openssh().map_err(|e| AppError::internal(format!("SSH host key: {e}")))?;
+    Ok(Json(SshHostKey { public_key }))
 }
 
 async fn create_principal(
