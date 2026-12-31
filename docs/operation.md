@@ -285,10 +285,22 @@ withdraw all tokens that you do not know for sure, and make new ones.
 What was pushed, approved and merged after the backup is not there; clients see the same host key. The numbers of pull
 requests made since the backup are given out again, to other ones.
 
-**6. The mirror**, if you have one. The folder has a file `restored`. **While it is there, nothing is pushed to a mirror**, because the mirror may be newer.
-Fetch from the mirror what is missing, then delete the file; within 30 seconds the server makes the mirror as it is
-itself, and what you did not fetch is lost there. A folder that you copied back in another way has no such file: create it
-before the start, with `touch`.
+**6. The mirror**, if you have one. The folder has a file `restored`. **While it is there, nothing is pushed to a mirror**,
+because the mirror may be newer. Fetch from the mirror what is missing, once for each repository. Do this before you
+delete the file: what was not fetched is lost there.
+
+The user of the server needs an SSH key and `known_hosts` on this machine too, see [Mirror](#mirror). Branches and tags
+you can fetch into a clone and push here; only an admin may push a tag. Nobody can push `main`: fetch it on the machine
+of the server, while the server is stopped.
+
+```sh
+systemctl stop servegit
+runuser -u servegit -- git -C /var/lib/servegit/restored/repos/<org>/<repo>.git fetch <address of the mirror> main:main
+systemctl start servegit
+```
+
+Then delete the file. Within 30 seconds the server makes the mirror as it is itself. A folder that you copied back in
+another way has no such file: create it before the start, with `touch`.
 
 ## Mirror
 
