@@ -32,7 +32,10 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(300);
 /// Between two questions while the server does not take the token.
 const SHUT_OUT: Duration = Duration::from_secs(60);
 const REPORT_FOR: Duration = Duration::from_secs(600);
+/// Of the log its end, of the names of failed tests the first. With three bytes for each of these the verdict stays
+/// below the 32 MB that the server takes.
 const LOG_BYTES: u64 = 8 * 1024 * 1024;
+const FAILED_BYTES: usize = 1024 * 1024;
 const MACHINE_FAULT: i32 = 75;
 const ENGINES: [&str; 7] = ["docker", "podman", "containerd", "crio", "buildkit", "lxd", "incus"];
 
@@ -336,7 +339,7 @@ impl Runner {
             }
         }
         report.log = Some(self.log_tail().unwrap_or_else(|e| format!("[the log cannot be read: {e}]")));
-        self.report(job.id, &report);
+        self.report(job.id, &mut report);
         if let Err(Stop::Fault(why)) = output(Command::new("rm").arg("-rf").arg(self.work.join("home"))) {
             println!("the home folder of the last build stays until the next one: {why}");
         }
@@ -468,9 +471,14 @@ impl Runner {
         let mut failed = vec![];
         match File::open(failed_file) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // a container may have deleted it
-            file => _ = file?.take(LOG_BYTES).read_to_end(&mut failed)?,
+            file => _ = file?.take(FAILED_BYTES as u64 + 1).read_to_end(&mut failed)?,
         }
-        let failed = String::from_utf8_lossy(&failed);
+        if failed.len() > FAILED_BYTES {
+            let whole_lines = failed.iter().rposition(|byte| *byte == b'\n').unwrap_or(0);
+            failed.truncate(whole_lines);
+            self.write("only the first 1 MiB of the failed tests is taken".into())?;
+        }
+        let failed = harmless(&failed);
         Ok((code, end, failed.lines().map(str::trim).filter(|name| !name.is_empty()).map(String::from).collect()))
     }
 
@@ -511,14 +519,24 @@ impl Runner {
         file.seek(SeekFrom::Start(cut))?;
         let mut tail = vec![];
         file.take(LOG_BYTES).read_to_end(&mut tail)?;
-        let tail = String::from_utf8_lossy(&tail);
-        Ok(if cut > 0 { format!("[the first {cut} bytes are left out]\n{tail}") } else { tail.into() })
+        let tail = harmless(&tail);
+        Ok(if cut > 0 { format!("[the first {cut} bytes are left out]\n{tail}") } else { tail })
     }
 
-    fn report(&self, id: i64, report: &ReportJobRequest) {
-        let start = Instant::now();
+    fn report(&self, id: i64, report: &mut ReportJobRequest) {
+        let (start, mut whole) = (Instant::now(), true);
         loop {
             match self.server.post(&format!("{id}/report"), report, UPLOAD) {
+                Ok((413, text)) if whole => {
+                    println!("job {id}: verdict too large, sent again without log and failed tests: {text}");
+                    whole = false;
+                    report.log = Some("[log and failed tests are left out, they were too large to be sent]\n".into());
+                    for variant in report.variant_results.iter_mut().filter(|v| !v.failed_tests.is_empty()) {
+                        variant.failed_tests.clear();
+                        variant.test_runner_completed = false; // red without a list, as in `build`
+                    }
+                    continue;
+                }
                 Ok((200, text)) => {
                     let answer: Value = serde_json::from_str(&text).unwrap_or_default();
                     return println!("job {id}: {}", answer["state"].as_str().unwrap_or("reported"));
@@ -532,6 +550,12 @@ impl Runner {
             sleep(POLL);
         }
     }
+}
+
+/// As text without control characters, which JSON makes six bytes of each and a terminal obeys.
+fn harmless(bytes: &[u8]) -> String {
+    let harmful = |c: char| c.is_control() && !matches!(c, '\n' | '\r' | '\t');
+    String::from_utf8_lossy(bytes).replace(harmful, "\u{fffd}")
 }
 
 fn words(words: &[&dyn AsRef<OsStr>]) -> Vec<OsString> {

@@ -184,6 +184,9 @@ is stopped, dies or has any other fault while the command runs, because it may b
 when git answers but the commit cannot be fetched or checked out. Then the runner goes on at once. After
 `default_max_attempts` such tries (3) the job is red, and in the merge queue it costs the pull request its place.
 
+The end of the log is kept, 8 MB of it, and the first 1 MiB of the names of failed tests. If a proxy before the server
+takes less, the verdict is sent without both.
+
 If the server does not let the runner in (401: its login is disabled, its token withdrawn), the runner says so once and
 asks once a minute, without end.
 

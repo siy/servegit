@@ -628,6 +628,47 @@ async fn a_runner_cuts_a_long_log_asks_a_build_to_end_and_survives_the_death_of_
     assert_eq!(processes("sleep 98763"), 0);
 }
 
+/// Whatever a build prints, its verdict arrives: also as bytes of 0, each of them six in JSON, and past a proxy that takes
+/// less than the server.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
+async fn no_output_of_a_build_costs_it_its_verdict() {
+    let site = Site::start("").await;
+    let log = async |job: &str| site.call(Method::GET, &format!("{job}/log"), json!({})).await.as_str().unwrap().to_string();
+    let runner = site.runner("r1");
+    let loud = "head -c 9000000 /dev/zero; echo the-end; (echo Suite#bug; head -c 9000000 /dev/zero | tr '\\0' '\\n'; yes Suite#more | head -c 9000000; head -c 9000000 /dev/zero) > $SERVEGIT_FAILED_TESTS; exit 1";
+    let zeros = site.trial("zeros", loud, &[]).await;
+    let end = site.verdict(&zeros).await;
+    assert_eq!((&end["state"], &end["attempt"]), (&json!("failed"), &json!(1)), "{}", site.said("r1"));
+    let zeros = log(&zeros).await;
+    assert!(zeros.starts_with("[the first ") && zeros.contains("the-end\n==> exit code 1, after"), "{}", zeros.len());
+    assert!(zeros.contains("==> only the first 1 MiB of the failed tests is taken\n"), "{}", &zeros[zeros.len() - 200..]);
+    assert!(!zeros.contains('\0'));
+    drop(runner);
+
+    let (http, server) = (reqwest::Client::new(), site.http.trim_end_matches("/api/v1").to_string());
+    let proxy = axum::Router::new().fallback(async move |request: axum::extract::Request| {
+        let (parts, body) = request.into_parts();
+        let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        if body.len() > 1024 * 1024 {
+            return (axum::http::StatusCode::PAYLOAD_TOO_LARGE, "too large".to_string());
+        }
+        let on = http.request(parts.method, format!("{server}{}", parts.uri)).headers(parts.headers).body(body);
+        let answer = on.send().await.unwrap();
+        (answer.status(), answer.text().await.unwrap())
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, proxy).await.unwrap() });
+    let _runner = site.runner_with("r2", &["--command-isolates", "--server", &address]);
+    for (name, code, state) in [("green", 0, "passed"), ("red", 1, "failed")] {
+        let big = site.trial(name, &format!("head -c 2000000 /dev/zero | tr '\\0' x; echo Suite#bug > $SERVEGIT_FAILED_TESTS; [ {code} = 1 ] || rm $SERVEGIT_FAILED_TESTS; exit {code}"), &[]).await;
+        let end = site.verdict(&big).await;
+        assert_eq!((&end["state"], &end["attempt"]), (&json!(state), &json!(1)), "{end} {}", site.said("r2"));
+        assert!(log(&big).await.contains("too large"), "{}", log(&big).await);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
 async fn a_runner_ends_a_cancelled_build_and_sends_no_verdict_about_a_job_it_has_lost() {
