@@ -149,22 +149,16 @@ pub async fn run_git_output(
         .map_err(|_| AppError::git(format!("git command timed out after {timeout_secs}s")))?
 }
 
-/// Startup check: require Git >= 2.45.0 (`--merge-base` 2.40 + raw tree OIDs 2.45).
+/// Startup check: require Git >= 2.45 (`--merge-base` 2.40 + raw tree OIDs 2.45).
 pub async fn verify_git_version() -> AppResult<(u32, u32)> {
-    let out = run_git_output(None, &["--version"], None, 10).await?;
-    if !out.status.success() {
-        return Err(AppError::git("failed to execute `git --version`"));
-    }
+    let needed = |found: &str| AppError::git(format!("servegit needs git 2.45 or newer on its PATH, found {found}"));
+    let out = git_command().arg("--version").stdin(Stdio::null()).output().await;
+    let out = out.map_err(|e| needed(&format!("none ({e})")))?;
     let text = String::from_utf8_lossy(&out.stdout);
-    let version = parse_git_version(&text)
-        .ok_or_else(|| AppError::git(format!("unparseable git version: {}", text.trim())))?;
-    if version < (2, 45) {
-        return Err(AppError::git(format!(
-            "servegit requires Git >= 2.45.0, found {}.{}",
-            version.0, version.1
-        )));
+    match parse_git_version(&text) {
+        Some(version) if out.status.success() && version >= (2, 45) => Ok(version),
+        _ => Err(needed(&format!("\"{}\"", text.trim()))),
     }
-    Ok(version)
 }
 
 pub fn parse_git_version(s: &str) -> Option<(u32, u32)> {
