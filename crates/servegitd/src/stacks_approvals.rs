@@ -820,10 +820,16 @@ impl AppState {
         Ok(())
     }
 
+    fn may_approve(&self, repo_id: i64, name: &str) -> AppResult<bool> {
+        let principal = self.get_principal_by_name(name)?;
+        Ok(self.effective_repo_role(&principal, repo_id)?.is_some_and(RepoRole::can_write))
+    }
+
     /// Evaluate per-path approval rules from `repo.config.approval_rules` (loaded from protected main config).
     /// Fail-closed invariants:
     /// 1. Only counts approvals where `verified_head_oid == effective_head` (prevents stale approval bypass!).
-    /// 2. If `changed.truncated == true`, treats ALL configured approval_rules as applicable (prevents truncation bypass!).
+    /// 2. Only counts approvals of principals who are enabled and may write to the repository now.
+    /// 3. If `changed.truncated == true`, treats ALL configured approval_rules as applicable (prevents truncation bypass!).
     pub async fn get_pr_approval_status(
         &self,
         repo: &Repo,
@@ -867,16 +873,17 @@ impl AppState {
 
         let facts = self.pr_facts(repo, &pr).await?;
         let pushers = self.pushers_of(repo.id, &facts.commits)?;
-        let valid_approvers: BTreeSet<String> = approvals
-            .iter()
-            .filter(|a| {
-                a.state.is_valid()
-                    && a.approver != pr.author
-                    && !pushers.contains(&a.approver)
-                    && a.verified_head_oid == effective_head
-            })
-            .map(|a| a.approver.clone())
-            .collect();
+        let mut valid_approvers = BTreeSet::new();
+        for a in &approvals {
+            if a.state.is_valid()
+                && a.approver != pr.author
+                && !pushers.contains(&a.approver)
+                && a.verified_head_oid == effective_head
+                && self.may_approve(repo.id, &a.approver)?
+            {
+                valid_approvers.insert(a.approver.clone());
+            }
+        }
 
         let changed = &facts.changed;
         let mut missing_rules = Vec::new();

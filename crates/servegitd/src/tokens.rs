@@ -60,7 +60,7 @@ pub(crate) fn is_disabled(conn: &Connection, principal_id: i64) -> AppResult<boo
 
 impl AppState {
     /// All tokens and SSH keys of a principal are void from here on, or valid again.
-    /// What it did before stays: its branches, PRs and approvals.
+    /// Its branches and PRs stay. Its approvals count again once it is enabled.
     pub fn set_principal_disabled(&self, actor_id: i64, name: &str, disabled: bool) -> AppResult<Value> {
         let principal = self.get_principal_by_name(name)?;
         let answer = self.db.with_immediate_tx(|tx| {

@@ -1940,6 +1940,36 @@ async fn nothing_unapproved_unbuilt_or_changed_becomes_main() {
     assert_eq!(h.server.state.get_pr_row(built.repo_id, bare_pr).unwrap().state, PrState::Open);
 }
 
+/// Whoever approved may be disabled or a mere reader by the time the build is done. Counted at the moment of landing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_counts_only_while_its_giver_is_enabled_and_may_write() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    let main = || rev(&h.server.state.repo_path("default", "demo"), "refs/heads/main");
+    let before = main();
+    let pr = h.ready_pr(&a, &b, "work").await;
+
+    let build = h.claim("demo", &runner).await;
+    h.ok("POST", "principals/b/disable", &h.admin_token, json!(null)).await;
+    h.report("demo", &runner, build, &[], &[]).await;
+    assert_eq!(main(), before, "landed on the word of a disabled principal");
+    assert!(!h.approved(&a, pr).await);
+    assert_eq!(h.queue_pass("demo").await.entries[0].waiting_reason.as_deref(), Some("approval_required"));
+
+    h.ok("POST", "principals/b/enable", &h.admin_token, json!(null)).await;
+    let build = h.claim("demo", &runner).await;
+    h.add_member("demo", "b", RepoRole::Read).await;
+    h.report("demo", &runner, build, &[], &[]).await;
+    assert_eq!(main(), before, "landed on the word of a reader");
+    assert!(!h.approved(&a, pr).await);
+
+    h.add_member("demo", "b", RepoRole::Write).await;
+    assert!(h.approved(&a, pr).await);
+    let built = h.build("demo", &runner, &[], &[]).await;
+    assert_eq!(main(), built.head_oid);
+}
+
 /// Killed after a red group was closed and before its PRs were free. The code writes both at once; a database may still hold it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_prs_of_a_dead_group_go_on() {

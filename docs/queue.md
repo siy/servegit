@@ -42,6 +42,8 @@ curl -sf -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: applicatio
   (`sg --json repo view`), change it, send it whole.
 - A rule may name people: `"required_approvers": ["alice"]`. Every changed file needs a rule that covers it.
 - The author of a PR and everybody who pushed one of its commits cannot approve it.
+- An approval counts only while its giver is enabled and may write to the repository. This is asked again just before
+  the PR lands.
 - An approval holds for the content. It survives a clean merge of `main` into the PR and the move of a stacked PR onto
   `main`. A changed byte ends it; `sg pr resolution-diff <n>` shows what the reviewer has not seen.
 - A PR with more changed files than `changed_files_limit` needs a rule for `**`.
