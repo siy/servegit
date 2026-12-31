@@ -62,7 +62,8 @@ pub fn install(folder: Option<PathBuf>, places: u16, command: &[String]) -> Resu
     let wanted: BTreeSet<String> = (1..=places).map(place).collect();
     let present = present_places()?;
     let all_new = new_access.is_some() || new_program || new_unit;
-    let ending: Vec<String> = present.iter().filter(|name| all_new || !wanted.contains(*name)).cloned().collect();
+    let to_end = |name: &&String| all_new || !wanted.contains(*name) || started_before_its_access(name);
+    let ending: Vec<String> = present.iter().filter(to_end).cloned().collect();
     end(&ending, false)?;
 
     umask(Mode::from_bits_truncate(0o022));
@@ -113,7 +114,7 @@ pub fn install(folder: Option<PathBuf>, places: u16, command: &[String]) -> Resu
     if let Some(name) = wanted.iter().find(|name| !is(name, "is-active")) {
         return Err(CliErr::generic(format!("{name} does not stay up: {}\nThen type the same line again", last_word(name))));
     }
-    println!("{places} places run, {UNIT}1 to {places}, each with a build user of its own; a build runs: {}", command.join(" "));
+    println!("Places at work: {places}, {UNIT}1 and up, each with a build user of its own. A build runs: {}", command.join(" "));
     let settings = Settings::read(Path::new(ACCESS))?;
     ask_server(&settings)?;
     println!(
@@ -137,7 +138,9 @@ pub fn remove(now: bool) -> Result<(), CliErr> {
         }
     }
     systemctl(&["daemon-reload"], &[])?;
-    let _ = systemctl(&["reset-failed"], &places); // an error if none of them has failed
+    // Errors if none of them has failed, or none has run.
+    let _ = systemctl(&["reset-failed"], &places);
+    let _ = systemctl(&["stop", r"system-servegit\x2drunner.slice"], &[]);
     for name in our_users()? {
         remove_user(&name)?;
         removed.push(format!("user {name}"));
@@ -166,7 +169,7 @@ fn of_this_machine() -> Result<(), CliErr> {
         return Err(CliErr::generic("this machine does not run systemd; docs/runner.md says how to start runners without it"));
     }
     if !geteuid().is_root() {
-        return Err(CliErr::generic("only root can do this: sudo sg runner ..."));
+        return Err(CliErr::generic("only root can do this"));
     }
     Ok(())
 }
@@ -272,6 +275,15 @@ fn present_places() -> Result<BTreeSet<String>, CliErr> {
     Ok(names)
 }
 
+/// Somebody has written into the files that a runner reads at its start only.
+fn started_before_its_access(place: &str) -> bool {
+    let written = |file: &str| Path::new(ACCESS).join(file).metadata().map_or(0, |found| found.mtime());
+    let show = ["show", "--timestamp=unix", "--value", "--property=ActiveEnterTimestamp"];
+    let started = systemctl(&show, &[place.into()]).unwrap_or_default();
+    let started = started.trim().trim_start_matches('@').parse::<i64>();
+    started.is_ok_and(|started| started < written("runner.toml").max(written("token")))
+}
+
 /// The places take no new job and are not started again; their builds end with their verdict, or `now` without one.
 fn end(places: &[String], now: bool) -> Result<(), CliErr> {
     if places.is_empty() {
@@ -287,7 +299,7 @@ fn end(places: &[String], now: bool) -> Result<(), CliErr> {
         // Again each time: one that was just starting did not hear it. It ends between two looks.
         let _ = systemctl(&["kill", "--kill-whom=main", "--signal=USR1"], &running);
         if waited == 5 {
-            println!("Waiting for the builds of {} places to end with their verdict; `sg runner remove --now` does not wait", running.len());
+            println!("Waiting for places that are still at work: {}. Their builds end with their verdict; `sg runner remove --now` does not wait", running.len());
         }
         sleep(Duration::from_secs(1));
         waited += 1;
