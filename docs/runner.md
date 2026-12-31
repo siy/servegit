@@ -165,6 +165,13 @@ sg runner add queue1 /etc/servegit-queue --for queue -R default/demo
 The server holds to this whatever the runner asks for, and only the build of a queue stage moves `main`: a green trial,
 even of the very same commit, does not stand in for it.
 
+## When the machine is at fault
+
+A job goes back into the row if the runner cannot fetch or check out, if its disk is full, or if the command ends with exit
+code 75. After `default_max_attempts` such attempts it is red, and in the merge queue it costs the pull request its place. So that one broken machine does
+not use up all attempts, a runner takes no job for 10 seconds after a fault, for twice as long after each more in a
+row, up to 5 minutes, and none before git can read the repository again. It says so in its output.
+
 ## Ending a runner
 
 | | the present job | exit code |

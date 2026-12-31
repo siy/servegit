@@ -413,12 +413,17 @@ async fn runner_reports_what_the_command_said() {
     let red_job = site.verdict(&red).await;
     assert_eq!(red_job["state"], "failed", "{red_job}");
     assert_eq!(red_job["result"]["first_error"], "exit code 3");
+    let id = red.rsplit('/').next().unwrap();
+    let view = ok(site.sg(&site.token, &["-R", "default/app", "job", "view", id]));
+    assert!(view.contains("exit code 3") && view.contains(&format!("{red}/log")), "{view}");
 
     let planted = "echo Suite#bug > $SERVEGIT_FAILED_TESTS; exit 1";
     assert_eq!(site.verdict(&site.trial("planted", planted, &["Suite#bug"]).await).await["state"], "passed");
     assert_eq!(site.verdict(&site.trial("planted2", planted, &["Suite#other"]).await).await["state"], "failed");
 
+    let start = Instant::now();
     let fault = site.verdict(&site.trial("fault", "exit 75", &[]).await).await;
+    assert!(start.elapsed() > Duration::from_secs(25), "no time for another runner between the attempts");
     assert_eq!((&fault["state"], &fault["attempt"]), (&json!("failed"), &json!(3)), "{fault}");
     let why = fault["result"]["first_error"].as_str().unwrap();
     assert!(why.starts_with("no verdict after 3 attempts"), "{why}");
@@ -427,6 +432,27 @@ async fn runner_reports_what_the_command_said() {
     let slow = site.verdict(&site.trial("slow", slow, &[]).await).await;
     assert_eq!(slow["result"]["first_error"], "time limit of 5 s passed", "{slow}");
     assert_eq!(processes("sleep 98764"), 0);
+}
+
+/// Three attempts cost a job its verdict, so a runner that cannot do its work must not take them all.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
+async fn a_runner_that_git_refuses_takes_no_other_job_until_it_is_let_in() {
+    let site = Site::start("").await;
+    let job = site.trial("job", "true", &[]).await;
+    let (key, public, right) = (site.path("key"), site.path("key.pub"), site.path("right"));
+    std::fs::rename(&key, &right).unwrap();
+    std::fs::rename(&public, right.with_extension("pub")).unwrap();
+    ok(Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(&key).output().unwrap());
+    let _runner = site.runner("r1");
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    let now = site.call(Method::GET, &job, json!({})).await;
+    assert_eq!((&now["state"], &now["attempt"]), (&json!("queued"), &json!(1)), "{now} {}", site.said("r1"));
+
+    std::fs::rename(right.with_extension("pub"), &public).unwrap();
+    std::fs::rename(&right, &key).unwrap();
+    let end = site.verdict(&job).await;
+    assert_eq!((&end["state"], &end["attempt"]), (&json!("passed"), &json!(2)), "{end}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

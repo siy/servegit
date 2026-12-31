@@ -25,6 +25,9 @@ const BEAT: Duration = Duration::from_secs(10);
 const ANSWER: Duration = Duration::from_secs(30);
 const UPLOAD: Duration = Duration::from_secs(300);
 const GIT_LIMIT: Duration = Duration::from_secs(1800);
+/// After a fault; twice as long after each more in a row.
+const PAUSE: Duration = Duration::from_secs(10);
+const LONGEST_PAUSE: Duration = Duration::from_secs(300);
 const REPORT_FOR: Duration = Duration::from_secs(600);
 const LOG_BYTES: u64 = 8 * 1024 * 1024;
 const MACHINE_FAULT: i32 = 75;
@@ -183,14 +186,25 @@ fn moment(text: &str) -> Result<u64, CliErr> {
 }
 
 impl Runner {
-    fn serve(&self) {
+    fn goes_on(&self) -> bool {
         let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        !(STOPPING.load(Relaxed) || LAST_JOB.load(Relaxed) || self.until.is_some_and(|end| now() >= end))
+    }
+
+    fn serve(&self) {
         let claim = ClaimJobRequest { worker_id: self.name.clone(), repo: self.repo.clone(), kinds: None, profiles: None };
-        while !(STOPPING.load(Relaxed) || LAST_JOB.load(Relaxed) || self.until.is_some_and(|end| now() >= end)) {
+        let mut pause = PAUSE;
+        while self.goes_on() {
             match self.server.post("claim", &claim, ANSWER) {
-                Ok((200, text)) => match serde_json::from_str(&text) {
+                Ok((200, text)) => match serde_json::from_str::<ClaimedJob>(&text) {
                     Ok(claimed) => {
-                        self.do_job(claimed);
+                        let repo = claimed.job.repo.clone();
+                        if self.do_job(claimed) {
+                            pause = PAUSE;
+                        } else {
+                            self.recover(&repo, pause);
+                            pause = (pause * 2).min(LONGEST_PAUSE);
+                        }
                         continue;
                     }
                     Err(e) => println!("claim not understood: {e}"),
@@ -203,7 +217,33 @@ impl Runner {
         }
     }
 
-    fn do_job(&self, ClaimedJob { job, lease_token, .. }: ClaimedJob) {
+    /// After a fault: a job has few attempts, and a machine that fails at once would use them all up while the others build.
+    fn recover(&self, repo: &str, pause: Duration) {
+        let url = self.url(repo);
+        let answers = || {
+            let argv = words(&[&"git", &"ls-remote", &"-q", &url, &"HEAD"]);
+            let env = self.with_key(self.git_alone()?);
+            let program = Program { argv, cwd: &self.work, env, limit: ANSWER, as_build_user: false };
+            self.keepers.run(program, &mut || if STOPPING.load(Relaxed) { fault("the runner was stopped") } else { Ok(()) })
+        };
+        println!("no new job for {} s, and until git can read {url}", pause.as_secs());
+        let start = Instant::now();
+        while self.goes_on() && (start.elapsed() < pause || !matches!(answers(), Ok(Some(0)))) {
+            sleep(POLL);
+        }
+    }
+
+    fn url(&self, repo: &str) -> String {
+        format!("{}/{repo}.git", self.git)
+    }
+
+    /// Our own environment and the settings `alone`, with the runner's key.
+    fn with_key(&self, alone: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
+        std::env::vars_os().chain(alone).chain([("GIT_SSH_COMMAND".into(), self.ssh.clone())]).collect()
+    }
+
+    /// Returns false if this machine was at fault.
+    fn do_job(&self, ClaimedJob { job, lease_token, .. }: ClaimedJob) -> bool {
         println!("job {}: {} {}", job.id, job.repo, job.head_oid);
         let who = HeartbeatRequest { worker_id: self.name.clone(), lease_token };
         let mut report = ReportJobRequest {
@@ -219,7 +259,10 @@ impl Runner {
         let built = built.and_then(|_| job.variants.iter().map(|variant| self.build(&job, &who, variant)).collect());
         match built {
             Ok(results) => report.variant_results = results,
-            Err(Stop::Lost(why)) => return println!("job {}: given up, {why}", job.id),
+            Err(Stop::Lost(why)) => {
+                println!("job {}: given up, {why}", job.id);
+                return true;
+            }
             Err(Stop::Cancelled) => report.outcome = WorkerOutcome::Cancelled,
             Err(Stop::Fault(why)) => {
                 report.outcome = WorkerOutcome::InfraError;
@@ -228,6 +271,7 @@ impl Runner {
         }
         report.log = Some(self.log_tail().unwrap_or_else(|e| format!("[the log cannot be read: {e}]")));
         self.report(job.id, &report);
+        report.outcome != WorkerOutcome::InfraError
     }
 
     fn build(&self, job: &Job, who: &HeartbeatRequest, variant: &JobVariant) -> Result<VariantReportInput, Stop> {
@@ -269,11 +313,10 @@ impl Runner {
         let alone = self.git_alone()?;
         output(Command::new("git").args(["init", "-q", "--bare"]).arg(&bare).envs(alone.clone()))?;
         remove_locks(&bare)?;
-        let url = format!("{}/{}.git", self.git, job.repo);
+        let url = self.url(&job.repo);
         let fetch = words(&[&"git", &"-C", &bare, &"fetch", &"-q", &"--no-tags", &url, &format!("+{}:refs/job", variant.target_ref)]);
         let ours: Vec<_> = std::env::vars_os().collect();
-        let with_key = [ours.clone(), alone.clone(), vec![("GIT_SSH_COMMAND".into(), self.ssh.clone())]].concat();
-        step("git fetch", fetch, &self.work, with_key, false)?;
+        step("git fetch", fetch, &self.work, self.with_key(alone.clone()), false)?;
         let tree = format!("{commit}^{{tree}}");
         let tree = output(Command::new("git").arg("-C").arg(&bare).args(["rev-parse", "--verify", &tree]).envs(alone.clone()))?;
 
