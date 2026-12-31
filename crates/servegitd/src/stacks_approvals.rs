@@ -6,7 +6,7 @@ use crate::service::AppState;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::json;
 use servegit_core::*;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// What approval needs to know of a PR's content. Kept per head: asked for every waiting PR in every pass of the queue.
 /// The branch below may move on meanwhile; then this names too many files and commits, never too few.
@@ -16,13 +16,53 @@ pub struct PrFacts {
 }
 pub type FactsKey = (i64, String, Option<String>, String);
 
+impl PrFacts {
+    /// What they hold in memory, reckoned: 16 for what the allocator adds to a string, 600 for the key and the fixed part.
+    fn bytes(&self) -> usize {
+        let text = |s: &String| s.capacity() + 16;
+        let commits = self.commits.capacity() * (size_of::<String>() + 1) + self.commits.iter().map(text).sum::<usize>();
+        let files = self.changed.files.capacity() * size_of::<ChangedFile>();
+        let names = self.changed.files.iter().map(|f| text(&f.path) + text(&f.status) + f.old_path.as_ref().map_or(0, text));
+        600 + commits + files + names.sum::<usize>()
+    }
+}
+
+/// Emptied as a whole before it would hold more than `most` bytes; what is asked for again is computed again.
+/// Bytes and not heads, because one head holds from a few hundred bytes to hundreds of thousands.
+pub struct FactsStore {
+    pub most: usize,
+    pub bytes: usize,
+    pub by_head: HashMap<FactsKey, std::sync::Arc<PrFacts>>,
+}
+
+impl Default for FactsStore {
+    fn default() -> Self {
+        Self { most: 100_000_000, bytes: 0, by_head: HashMap::new() }
+    }
+}
+
+impl FactsStore {
+    fn insert(&mut self, key: FactsKey, facts: std::sync::Arc<PrFacts>) {
+        let more = facts.bytes();
+        if self.bytes + more > self.most {
+            self.by_head.clear();
+            self.bytes = 0;
+        }
+        self.bytes += more;
+        // Two who asked at once have both computed it.
+        if let Some(before) = self.by_head.insert(key, facts) {
+            self.bytes -= before.bytes();
+        }
+    }
+}
+
 impl AppState {
-    pub(crate) async fn pr_facts(&self, repo: &Repo, pr: &PullRequest) -> AppResult<std::sync::Arc<PrFacts>> {
+    pub async fn pr_facts(&self, repo: &Repo, pr: &PullRequest) -> AppResult<std::sync::Arc<PrFacts>> {
         let head = pr.restacked_oid.as_deref().unwrap_or(&pr.head_oid);
         // Commits up to `parent_base_oid` are the parent's, also after it landed, for as long as the PR is what the restack made of it.
         let below = if pr.depends_on_pr.is_some() || pr.restacked_oid.is_some() { pr.parent_base_oid.clone() } else { None };
         let key: FactsKey = (pr.id, pr.base_branch.clone(), below, head.to_string());
-        if let Some(f) = self.pr_facts.lock().expect("pr facts").get(&key) {
+        if let Some(f) = self.pr_facts.lock().expect("pr facts").by_head.get(&key) {
             return Ok(f.clone());
         }
         let below = key.2.as_deref();
@@ -32,11 +72,7 @@ impl AppState {
             self.pr_effective_changed_files(repo, pr),
         )?;
         let facts = std::sync::Arc::new(PrFacts { changed, commits });
-        let mut all = self.pr_facts.lock().expect("pr facts");
-        if all.len() >= 10_000 {
-            all.clear();
-        }
-        all.insert(key, facts.clone());
+        self.pr_facts.lock().expect("pr facts").insert(key, facts.clone());
         Ok(facts)
     }
 

@@ -58,7 +58,7 @@ pub struct AppState {
     pub maintenance: Arc<tokio::sync::Mutex<()>>,
     /// Wakes the queue's own task (lib.rs).
     pub queue_wake: Arc<Notify>,
-    pub(crate) pr_facts: Arc<std::sync::Mutex<std::collections::HashMap<crate::stacks_approvals::FactsKey, Arc<crate::stacks_approvals::PrFacts>>>>,
+    pub pr_facts: Arc<std::sync::Mutex<crate::stacks_approvals::FactsStore>>,
 }
 
 fn write_job_log(path: &Path, log: &str) -> std::io::Result<()> {

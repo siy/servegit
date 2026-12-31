@@ -1823,6 +1823,60 @@ async fn whoever_pushed_a_commit_cannot_approve_it() {
     assert!(h.approved(&c, tip).await);
 }
 
+/// The store of facts is emptied before it holds more bytes than it may, and nobody gets another answer by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_facts_of_pull_requests_are_bounded_by_bytes_and_computed_again() {
+    let h = TestHarness::start().await;
+    let [a, b, c] = h.demo(one_approval(), ["a", "b", "c"]).await;
+    let state = &h.server.state;
+    let repo = state.get_repo("default", "demo").unwrap();
+    // The second commit of `one` is pushed by `b`: who may approve hangs on the commits, not on who opened it.
+    let first = a.branch("one", "docs/one.txt", "1\n");
+    assert!(b.git(&["fetch", "-q", "origin"]) && b.git(&["checkout", "-q", "-b", "more", "origin/one"]));
+    let second = b.commit("src/two.txt", "2\n");
+    assert!(b.git(&["push", "-q", "origin", "more"]));
+    let mut prs = vec![h.open_pr(&a, "more").await];
+    for name in ["x", "y"] {
+        a.branch(name, &format!("{name}.txt"), "new\n");
+        prs.push(h.open_pr(&a, name).await);
+    }
+    let held = || {
+        let all = state.pr_facts.lock().unwrap();
+        (all.by_head.len(), all.bytes)
+    };
+    state.pr_facts.lock().unwrap().by_head.clear();
+    state.pr_facts.lock().unwrap().bytes = 0;
+
+    let one = state.pr_facts(&repo, &h.pr(prs[0])).await.unwrap();
+    state.pr_facts(&repo, &h.pr(prs[1])).await.unwrap();
+    let (heads, bytes) = held();
+    assert_eq!(heads, 2);
+    assert!(std::sync::Arc::ptr_eq(&one, &state.pr_facts(&repo, &h.pr(prs[0])).await.unwrap()), "kept while there is room");
+    assert_eq!(held(), (2, bytes), "an answer from the store adds nothing");
+
+    state.pr_facts.lock().unwrap().most = bytes;
+    state.pr_facts(&repo, &h.pr(prs[2])).await.unwrap();
+    let (heads, after) = held();
+    assert_eq!(heads, 1, "emptied before the third");
+    assert!(after < bytes);
+
+    let again = state.pr_facts(&repo, &h.pr(prs[0])).await.unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&one, &again), "computed again");
+    assert_eq!(again.commits, [first, second].into());
+    let files: Vec<_> = again.changed.files.iter().map(|f| (f.path.as_str(), f.status.as_str())).collect();
+    assert_eq!(files, one.changed.files.iter().map(|f| (f.path.as_str(), f.status.as_str())).collect::<Vec<_>>());
+    assert_eq!(files.iter().map(|f| f.0).collect::<Vec<_>>(), ["docs/one.txt", "src/two.txt"]);
+
+    // With no room at all the store holds the last one asked for; the rules hold on facts that were computed again.
+    state.pr_facts.lock().unwrap().most = 0;
+    state.pr_facts(&repo, &h.pr(prs[1])).await.unwrap();
+    assert_eq!(held().0, 1);
+    assert_eq!(h.approve(&b, prs[0]).await, StatusCode::FORBIDDEN);
+    assert_eq!(h.approve(&c, prs[0]).await, StatusCode::OK);
+    assert!(h.approved(&c, prs[0]).await);
+    assert_eq!(held().0, 1);
+}
+
 /// A file that the cut hides may be one no rule speaks of.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cut_off_list_of_files_is_approved_only_under_a_rule_for_all() {
