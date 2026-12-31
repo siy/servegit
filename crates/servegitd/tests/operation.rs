@@ -1057,18 +1057,16 @@ async fn a_runner_whose_builds_could_reach_its_token_does_not_start() {
     // A check without an answer is no permission. And a directory service knows groups that are not in `/etc/group`.
     let bin = site.path("runner-bin");
     std::fs::create_dir_all(&bin).unwrap();
-    let (no_test, no_id) = (format!("checking {user}: test -r"), format!("checking {user}: id -G"));
-    for (program, does, why) in [
-        ("test", "exit 2", no_test.as_str()),
-        ("test", "kill -9 $$", no_test.as_str()),
-        ("id", "exit 1", no_id.as_str()),
-        ("id", "exit 0", no_id.as_str()),
-        ("id", "echo 60903 60904", "can use the container engine"),
+    let no_answer = format!("checking {user}: id -G");
+    for (does, why) in [
+        ("exit 1", no_answer.as_str()),
+        ("exit 0", no_answer.as_str()),
+        ("echo 60903 60904", "can use the container engine"),
     ] {
-        std::fs::write(bin.join(program), format!("#!/bin/sh\n{does}\n")).unwrap();
-        std::fs::set_permissions(bin.join(program), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(bin.join("id"), format!("#!/bin/sh\n{does}\n")).unwrap();
+        std::fs::set_permissions(bin.join("id"), std::fs::Permissions::from_mode(0o755)).unwrap();
         refused("r1", &["--build-user", user], why).await;
-        std::fs::remove_file(bin.join(program)).unwrap();
+        std::fs::remove_file(bin.join("id")).unwrap();
     }
 
     let mut stray = Command::new("sleep").arg("98769").uid(60903).gid(60903).spawn().unwrap();

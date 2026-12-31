@@ -6,16 +6,20 @@
 use super::{HOST_ALIAS, KNOWN_HOSTS, Settings};
 use super::keeper::{Keepers, Program, WhileWaiting, adopt_orphans, become_user, kill_left_behind, left_behind, signals};
 use crate::*;
+use nix::errno::Errno;
+use nix::libc;
 use nix::sys::signal::Signal;
 use nix::sys::stat::{Mode, umask};
 use nix::sys::statvfs::statvfs;
-use nix::unistd::{Gid, User, geteuid, gethostname};
-use std::ffi::{OsStr, OsString};
+use nix::unistd::{AccessFlags, Gid, User, access, geteuid, gethostname};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::linux::net::SocketAddrExt;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, chown};
 use std::os::unix::net::{SocketAddr, UnixListener};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread::sleep;
@@ -680,24 +684,36 @@ fn check_build_user(name: &str, secrets: &[&Path], work: &Path) -> Result<(User,
     if user.uid.is_root() {
         return no("root cannot be the build user".into());
     }
-    let may = |how: &str, path: &Path, groups: &[Gid]| {
-        let mut test = Command::new("test");
-        test.arg(how).arg(path);
-        become_user(&mut test, &user, groups.into());
-        let end = test.status().map_err(failed)?;
+    // The kernel is asked, by a process of that user: the `test` of some distributions leaves out the further groups.
+    let may = |how: AccessFlags, path: &Path, groups: &[Gid]| {
+        let asked = CString::new(path.as_os_str().as_bytes()).map_err(|e| failed(e.into()))?;
+        let mut ask = Command::new("access"); // never started, the process ends before
+        become_user(&mut ask, &user, groups.into());
+        let answer = move || {
+            let code = match access(asked.as_c_str(), how) {
+                Ok(()) => 0,
+                Err(Errno::EACCES | Errno::EPERM | Errno::EROFS | Errno::ENOENT | Errno::ENOTDIR) => 1,
+                Err(_) => 2,
+            };
+            // SAFETY: ends the child at once, without what the parent has registered for its own end.
+            unsafe { libc::_exit(code) }
+        };
+        // SAFETY: runs in the child between fork and exec; two system calls, no memory is taken and no lock.
+        unsafe { ask.pre_exec(answer) };
+        let end = ask.status().map_err(failed)?;
         match end.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
-            _ => Err(failed(std::io::Error::other(format!("test {how} {}: {end}", path.display())))),
+            _ => Err(failed(std::io::Error::other(format!("access to {}: {end}", path.display())))),
         }
     };
     for secret in secrets {
-        if may("-r", secret, &[])? || secret.metadata().map_err(failed)?.uid() == user.uid.as_raw() {
+        if may(AccessFlags::R_OK, secret, &[])? || secret.metadata().map_err(failed)?.uid() == user.uid.as_raw() {
             return no(format!("{name} can read {}", secret.display()));
         }
     }
     // A build gets a home folder of its own, but ssh and others look up the one of the account.
-    if user.dir.metadata().is_ok_and(|at| at.uid() == user.uid.as_raw()) || may("-w", &user.dir, &[])? {
+    if user.dir.metadata().is_ok_and(|at| at.uid() == user.uid.as_raw()) || may(AccessFlags::W_OK, &user.dir, &[])? {
         let home = user.dir.display();
         return no(format!("{name} can change its home folder {home}, and so one build the next: chown root:root {home}; chmod 755 {home}"));
     }
@@ -711,18 +727,18 @@ fn check_build_user(name: &str, secrets: &[&Path], work: &Path) -> Result<(User,
         _ => return Err(no_answer(ids.status.to_string())),
     };
     for path in engine_sockets().map_err(failed)? {
-        if may("-w", path.as_ref(), &groups)? {
+        if may(AccessFlags::W_OK, path.as_ref(), &groups)? {
             return no(format!("{name} can use the container engine at {path}, and with it be root on this machine"));
         }
     }
     for folder in work.ancestors() {
         let at = folder.metadata().map_err(failed)?;
         let sticky = at.mode() & 0o1000 != 0;
-        if at.uid() == user.uid.as_raw() || (may("-w", folder, &[])? && !sticky) {
+        if at.uid() == user.uid.as_raw() || (may(AccessFlags::W_OK, folder, &[])? && !sticky) {
             return no(format!("{name} can change {}, choose another --work", folder.display()));
         }
     }
-    if !may("-x", work, &[])? {
+    if !may(AccessFlags::X_OK, work, &[])? {
         return no(format!("{name} cannot enter {}, choose another --work", work.display()));
     }
     let lock = SocketAddr::from_abstract_name(format!("servegit-runner-build-user-{}", user.uid));
