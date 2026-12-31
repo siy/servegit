@@ -7,7 +7,7 @@ use crate::*;
 use nix::sys::stat::{Mode, umask};
 use nix::unistd::{Group, User, geteuid};
 use std::collections::BTreeSet;
-use std::io::ErrorKind::NotFound;
+use std::io::ErrorKind::{NotFound, ResourceBusy};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, chown};
 use std::path::Path;
 use std::thread::sleep;
@@ -27,14 +27,14 @@ pub fn install(folder: Option<PathBuf>, places: u16, memory: u16, command: &[Str
             return Err(CliErr::generic(format!("{program} is not installed (Debian: apt-get install {package})")));
         }
     }
-    // The same line a second time: the first one has moved the folder.
-    let folder = folder.filter(|from| from.exists() || !Path::new(ACCESS).exists());
-    let new_access = folder.map(|from| Access::read(&from).map(|access| (from, access))).transpose()?;
-    let new_access = new_access.filter(|(from, _)| from.canonicalize().ok() != Path::new(ACCESS).canonicalize().ok());
+    let folder = folder.filter(|from| !Path::new(ACCESS).exists() || from.canonicalize().ok() != Path::new(ACCESS).canonicalize().ok());
+    // The same line a second time: the first one has moved the files, or some of them.
+    let is_new = |from: &&PathBuf| from.join(SETTINGS).exists() || !Path::new(ACCESS).join(SETTINGS).exists();
+    let new_access = folder.as_ref().filter(is_new).map(|from| Access::read(from).map(|access| (from, access))).transpose()?;
     if new_access.is_none() {
         Access::read(Path::new(ACCESS))?;
     }
-    let settings = Settings::read(new_access.as_ref().map_or(Path::new(ACCESS), |(from, _)| from))?;
+    let settings = Settings::read(new_access.as_ref().map_or(Path::new(ACCESS), |(from, _)| from.as_path()))?;
     let own = std::env::current_exe().map_err(|e| at("/proc/self/exe", e))?;
     // A program that somebody else can change must not become one that root starts.
     let program = if own.starts_with("/usr") && only_root_writes(&own) { own.clone() } else { PathBuf::from(PROGRAM) };
@@ -74,12 +74,16 @@ pub fn install(folder: Option<PathBuf>, places: u16, memory: u16, command: &[Str
     let mut changed = Vec::new();
     if let Some((from, access)) = &new_access {
         access.write()?;
+        changed.push(format!("{ACCESS} (moved from {})", from.display()));
+    }
+    if let Some(from) = &folder {
         // Only what was moved: the folder may be the home of somebody.
-        for (name, _) in &access.0 {
-            gone(&from.join(name))?;
+        for name in FILES {
+            if std::fs::read(from.join(name)).is_ok_and(|text| std::fs::read(Path::new(ACCESS).join(name)).ok() == Some(text)) {
+                gone(&from.join(name))?;
+            }
         }
         let _ = std::fs::remove_dir(from); // an error if there is more in it
-        changed.push(format!("{ACCESS} (moved from {})", from.display()));
     }
     if only_for_root()? {
         changed.push(format!("the access rights of {ACCESS}"));
@@ -136,6 +140,12 @@ pub fn remove(now: bool) -> Result<(), CliErr> {
     of_this_machine()?;
     let name = Settings::read(Path::new(ACCESS)).ok().and_then(|settings| settings.name);
     let places: Vec<String> = present_places()?.into_iter().collect();
+    gone(Path::new(NEW_ACCESS))?; // of an `install` that was killed
+    // The access goes last. Without it and without places, a folder of this name is somebody else's.
+    if places.is_empty() && !Path::new(ACCESS).exists() && our_users()?.is_empty() {
+        println!("There is no runner of `sg runner install` on this machine");
+        return Ok(());
+    }
     end(&places, now)?;
     let mut removed = places.clone();
     // The unit, and what `systemctl edit` has put beside it.
@@ -153,11 +163,7 @@ pub fn remove(now: bool) -> Result<(), CliErr> {
         removed.push(format!("user {name}"));
     }
     removed.extend(gone(Path::new(WORK))?);
-    removed.extend(gone(Path::new(ACCESS))?);
-    if removed.is_empty() {
-        println!("There is no runner of `sg runner install` on this machine");
-        return Ok(());
-    }
+    removed.extend(access_gone()?);
     println!(
         "Removed: {}\nLeft: {PROGRAM}, git, and what the runners wrote into the journal\n\
         The server still knows the runner. There, as an admin: sg principal disable {}",
@@ -181,13 +187,18 @@ fn of_this_machine() -> Result<(), CliErr> {
     Ok(())
 }
 
+const SETTINGS: &str = "runner.toml";
 /// The files of `sg runner add`.
+const FILES: [&str; 5] = [SETTINGS, "token", "key", "key.pub", KNOWN_HOSTS];
+const NEW_ACCESS: &str = "/etc/servegit-runner.new";
+
 struct Access(Vec<(&'static str, Vec<u8>)>);
 
 impl Access {
     fn read(folder: &Path) -> Result<Self, CliErr> {
         let mut files = Vec::new();
-        for (name, needed) in [("runner.toml", true), ("token", true), ("key", true), ("key.pub", false), (KNOWN_HOSTS, false)] {
+        for name in FILES {
+            let needed = name != "key.pub" && name != KNOWN_HOSTS;
             match std::fs::read(folder.join(name)) {
                 Ok(text) => files.push((name, text)),
                 Err(e) if e.kind() == NotFound && !needed => {}
@@ -202,16 +213,30 @@ impl Access {
     }
 
     fn write(&self) -> Result<(), CliErr> {
-        let new = PathBuf::from(format!("{ACCESS}.new"));
-        gone(&new)?;
-        std::fs::DirBuilder::new().mode(0o700).create(&new).map_err(|e| at(ACCESS, e))?;
+        let new = Path::new(NEW_ACCESS);
+        gone(new)?;
+        std::fs::DirBuilder::new().mode(0o700).create(new).map_err(|e| at(ACCESS, e))?;
         for (name, text) in &self.0 {
             let made = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(new.join(name));
             made.and_then(|mut file| file.write_all(text)).map_err(|e| at(name, e))?;
         }
-        gone(Path::new(ACCESS))?;
-        std::fs::rename(&new, ACCESS).map_err(|e| at(ACCESS, e))
+        // What somebody else has put beside them stays.
+        for other in std::fs::read_dir(ACCESS).into_iter().flatten().flatten() {
+            if !FILES.iter().any(|name| other.file_name() == *name) {
+                std::fs::rename(other.path(), new.join(other.file_name())).map_err(|e| at(&other.path().display().to_string(), e))?;
+            }
+        }
+        access_gone()?;
+        std::fs::rename(new, ACCESS).map_err(|e| at(ACCESS, e))
     }
+}
+
+/// The files first and by name: the folder may be a link.
+fn access_gone() -> Result<Option<String>, CliErr> {
+    for name in FILES {
+        gone(&Path::new(ACCESS).join(name))?;
+    }
+    gone(Path::new(ACCESS))
 }
 
 /// Says whether something had to be changed for it.
@@ -271,6 +296,8 @@ fn gone(path: &Path) -> Result<Option<String>, CliErr> {
         Err(e) if e.kind() == NotFound => return Ok(None),
         Err(e) => Err(e),
     };
+    // A disk that is mounted there: it is empty now.
+    let removed = removed.or_else(|e| if e.kind() == ResourceBusy { Ok(()) } else { Err(e) });
     removed.map_err(|e| at(&path.display().to_string(), e))?;
     Ok(Some(path.display().to_string()))
 }
