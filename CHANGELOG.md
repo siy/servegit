@@ -16,13 +16,17 @@ Security:
   deletes the old ones, but not in old backups. Renew such tokens: `sg token list` shows them, `sg token revoke <id>` ends
   one, `sg principal mint-token <name> --token-name <n> --scopes <s>` makes a new one. Throw old backups away.
 - **A runner of your own.** 0.1.0 had no runner. If you wrote one and its builds ran as its own user, a build could read
-  its token. Use the runner of `sg`, whose builds have a user of their own: `sg runner add <name> <new folder> --for
-  <queue|trials>` makes it a new token. End the old one with `sg token revoke <id>`.
+  its token. Use the runner of `sg` with `--build-user`, which gives the builds a user of their own; `sg server add` and
+  `sg runner install` set it. `sg runner add <name> <new folder> --for <queue|trials>` makes a new token. End the old one
+  with `sg token revoke <id>`.
+- **New tokens alone are not enough: update.** The SSH library and the SQLite in 0.1.0 have known security holes. In 0.1.0
+  the role `land` could move `main` without an approval or a build, who had pushed a commit could approve it in a pull
+  request of somebody else, and everybody who may write could overwrite the branches of others.
 
 New:
 
-- **A runner**, a part of `sg`: `sg runner start` builds each job as a user of its own, who reaches neither the token nor
-  the next build. `sg server add`, `list` and `retire` take a build machine in and out with one line over ssh.
+- **A runner**, a part of `sg`: `sg runner start --build-user` builds each job as a user of its own, who reaches neither
+  the token nor the next build. `sg server add`, `list` and `retire` take a build machine in and out with one line over ssh.
 - **Waiting without asking again and again:** `sg pr wait` and `sg watch --mine` end or speak when something has happened.
 - **The merge queue:** stages are settings, a group that was red only by a flaky test gets one second build, a job without
   a verdict does not hold the others up, and what waits says why.
