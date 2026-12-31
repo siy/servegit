@@ -29,9 +29,9 @@ process (`servegitd`), one SQLite database, plain bare Git repositories, and a c
 
 ## Requirements
 
-- **git 2.45 or newer** on the server, checked at its start; `ps` and `tar`
+- **git 2.45 or newer** on the server, checked at its start; `ps` and `tar`. Debian 13 and Ubuntu 26.04 bring such a git.
+  Debian 12 and Ubuntu 24.04 do not; for Ubuntu there is a newer one in `ppa:git-core/ppa`.
 - OpenSSH's `ssh` and `ssh-keygen` for the client
-- Linux where a runner runs
 - Linux or macOS; the runner needs Linux
 - Rust, only to build it from source
 
@@ -49,8 +49,8 @@ Optional environment variables:
 
 ```bash
 # Pin a specific release tag and custom install directory
-SERVEGIT_VERSION=v0.1.0 SERVEGIT_INSTALL_DIR=/usr/local/bin \
-  curl -fsSL https://raw.githubusercontent.com/siy/servegit/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/siy/servegit/main/install.sh |
+  SERVEGIT_VERSION=v0.1.0 SERVEGIT_INSTALL_DIR=/usr/local/bin sh
 ```
 
 By default, binaries are installed to `~/.local/bin` (or `/usr/local/bin` when run as root).
@@ -65,8 +65,8 @@ The programs are `target/release/servegitd` (the server) and `target/release/sg`
 
 ## Start in five minutes
 
-All of it on one machine, in the folder of this source after `cargo build --release`. You need a repository with a branch
-`main` and an SSH key. In each terminal first:
+All of it on one machine, in an empty folder, with both programs [installed](#install). You need a repository with a
+branch `main` and an SSH key. If you have built from source, first in each terminal, in the folder of the source:
 
 ```bash
 export PATH=$PWD/target/release:$PATH
@@ -93,8 +93,8 @@ sg runner add queue1 ./runner1 --for queue -R default/demo
 sg runner start ./runner1 --command-isolates -- true
 ```
 
-**3. A pull request.** In a third terminal; the developer pushes, the admin approves. The first
-connection asks whether you trust the server's host key; the runner relies on that answer too.
+**3. A pull request.** In a third terminal; the developer pushes, the admin approves. The first connection asks whether
+you trust the server's host key.
 
 ```bash
 git clone ssh://git@127.0.0.1:2222/default/demo.git && cd demo
