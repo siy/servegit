@@ -24,8 +24,8 @@ sg server list -R default/demo                  # what each may take, what it bu
 sg server retire ops@build1.example.org         # waits for its running builds; --now stops them, another builder takes their jobs
 ```
 
-`retire` takes everything away there but `sg` itself, and the server lets this builder in no more. If the machine is
-gone, `retire --now` does the second half alone. A machine that comes back gets a new login, `build1.example.org_2`.
+`retire` takes everything away there but `sg` itself and files that are not of the runner, and the server lets this
+builder in no more. If the machine is gone or hangs, `retire --now` does the second half alone. A machine that comes back gets a new login, `build1.example.org_2`.
 
 It takes trials and checks of pull requests; `--for queue` makes one for [the merge queue](#the-merge-queue). All places
 together may use 90 percent of the machine's memory, each an equal share; `--memory 60` makes it 60. The builder gets

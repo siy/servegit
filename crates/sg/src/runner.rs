@@ -14,6 +14,7 @@ use std::path::Path;
 /// Where `sg runner install` puts them.
 pub const ACCESS: &str = "/etc/servegit-runner";
 pub const PROGRAM: &str = "/usr/local/bin/sg";
+pub const UNIT_FILE: &str = "/etc/systemd/system/servegit-runner@.service";
 
 const PURPOSES: &str = "say what the runner is for: `--for queue` (builds of the merge queue) or `--for trials` (trials and \
     checks of pull requests); they are apart because whoever runs unlanded code must not hold a token whose word lets a change land";

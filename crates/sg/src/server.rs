@@ -1,7 +1,7 @@
 //! `sg server`: a build machine in and out with one line, over ssh and with the user's own login there. What has to be
 //! done on the machine `sg runner install` and `sg runner remove` do; here is only the way to them.
 
-use crate::runner::{self, ACCESS, PROGRAM};
+use crate::runner::{self, ACCESS, PROGRAM, UNIT_FILE};
 use crate::*;
 use std::process::Stdio;
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -10,6 +10,12 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 const NOT_THERE: i32 = 99;
 /// What ssh says when it was ssh itself that failed.
 const NO_SSH: i32 = 255;
+/// A machine that hangs is one that is gone, also when it still takes the connection.
+const PATIENCE: [&str; 4] = ["-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15"];
+/// For the shell there: is this machine a builder? Everybody can see both. The folder alone can be somebody else's.
+fn is_builder() -> String {
+    format!("[ -e {ACCESS} ] && [ -e {UNIT_FILE} ]")
+}
 
 pub struct Setup {
     pub places: u16,
@@ -28,7 +34,10 @@ pub async fn add(client: &Client, repo: Result<(String, String), CliErr>, host: 
     let program = setup.program.map_or_else(std::env::current_exe, Ok).map_err(|e| CliErr::generic(e.to_string()))?;
     let (folder, has_access) = send_program(host, &program)?;
     let sent = match has_access {
-        true => Ok(None),
+        true => {
+            println!("{host} is a builder already and keeps its repository, its kind of jobs and its addresses: to change those, retire it first");
+            Ok(None)
+        }
         false => match reaches(client, host, &folder, setup.git.clone()) {
             Ok(()) => send_access(client, repo, host, &folder, &setup.purpose, setup.git, &mut stop).await.map(Some),
             Err(e) => Err(e),
@@ -40,8 +49,9 @@ pub async fn add(client: &Client, repo: Result<(String, String), CliErr>, host: 
 
     let words: Vec<String> = setup.command.iter().map(|text| word(text)).collect();
     let end = there(host, &format!(
-        "trap 'end=$?; cd /; rm -rf \"$d\"; [ -e {ACCESS} ] || end={NOT_THERE}; exit $end' EXIT; trap 'exit 1' HUP INT TERM
+        "trap 'end=$?; cd /; rm -rf \"$d\"; {} || end={NOT_THERE}; exit $end' EXIT; trap 'exit 1' HUP INT TERM
         d={folder}; cd \"$d\" && $S ./sg runner install {access} --places {} --memory {} -- {}",
+        is_builder(),
         setup.places,
         setup.memory,
         words.join(" "),
@@ -49,7 +59,7 @@ pub async fn add(client: &Client, repo: Result<(String, String), CliErr>, host: 
         access = if made.is_some() { "access" } else { "" },
     ))?;
     // Has it still begun there? If not, the access lies there for nobody.
-    let look = || ssh(host).arg(format!("rm -rf {}; [ -e {ACCESS} ]", word(&folder))).status().ok()?.code();
+    let look = || ssh(host).arg(format!("rm -rf {}; {}", word(&folder), is_builder())).status().ok()?.code();
     let end = if end == NO_SSH && made.is_some() && look() == Some(1) { NOT_THERE } else { end };
     match (end, made) {
         (0, _) => {
@@ -73,7 +83,8 @@ fn send_program(host: &str, program: &std::path::Path) -> Result<(String, bool),
     let script = format!(
         r#"umask 077; d=$(mktemp -d "$HOME/servegit.XXXXXX") && cat > "$d/sg" && chmod 700 "$d/sg" || exit 1
         "$d/sg" --version > /dev/null || {{ rm -rf "$d"; exit {NOT_THERE}; }}
-        if [ -e {ACCESS} ]; then echo "old $d"; else echo "new $d"; fi"#
+        if {}; then echo "old $d"; else echo "new $d"; fi"#,
+        is_builder()
     );
     let file = std::fs::File::open(program).map_err(failed)?;
     let out = ssh(host).arg(script).stdin(file).stderr(Stdio::inherit()).output().map_err(no_ssh)?;
@@ -117,7 +128,7 @@ async fn send_access(
 ) -> Result<String, CliErr> {
     let here = std::env::temp_dir().join(format!("servegit-access-{}", std::process::id()));
     let name = make_access(client, repo, &name_of(host)?, &here, purpose, git).await?;
-    let copied = Command::new("scp").arg("-qrp").arg(&here).arg(format!("{host}:{folder}/access")).status();
+    let copied = Command::new("scp").args(PATIENCE).arg("-qrp").arg(&here).arg(format!("{host}:{folder}/access")).status();
     let _ = std::fs::remove_dir_all(&here);
     let stopped = tokio::time::timeout(std::time::Duration::ZERO, stop.recv()).await.is_ok();
     if copied.is_ok_and(|end| end.success()) && !stopped {
@@ -149,9 +160,10 @@ async fn make_access(
 pub async fn retire(client: &Client, host: &str, now: bool) -> Result<(), CliErr> {
     let machine = name_of(host)?;
     let end = there(host, &format!(
-        "[ -x {PROGRAM} ] || {{ [ ! -e {ACCESS} ] || {{ echo 'There is no {PROGRAM} to take the runner away; sg server add brings one'; exit 1; }}
+        "[ -x {PROGRAM} ] || {{ {} && {{ echo 'There is no {PROGRAM} to take the runner away; sg server add brings one'; exit 1; }}
         echo 'There is no {PROGRAM}, so no runner to take away'; exit 0; }}
         $S {PROGRAM} runner remove{}",
+        is_builder(),
         if now { " --now" } else { "" }
     ))?;
     match end {
@@ -254,14 +266,14 @@ fn is_place_of(place: &str, name: &str) -> bool {
 
 fn ssh(host: &str) -> Command {
     let mut ssh = Command::new("ssh");
-    ssh.arg(host);
+    ssh.args(PATIENCE).arg(host);
     ssh
 }
 
 /// Runs a script as root there, before the eyes of the user: sudo may ask for a password. Says its exit code.
 fn there(host: &str, script: &str) -> Result<i32, CliErr> {
     let script = format!("S=; [ \"$(id -u)\" = 0 ] || S=sudo\n{script}");
-    let end = Command::new("ssh").args(["-t", "-o", "LogLevel=ERROR", host, &script]).status().map_err(no_ssh)?;
+    let end = Command::new("ssh").args(PATIENCE).args(["-t", "-o", "LogLevel=ERROR", host, &script]).status().map_err(no_ssh)?;
     Ok(end.code().unwrap_or(NO_SSH))
 }
 
