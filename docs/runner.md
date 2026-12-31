@@ -242,7 +242,7 @@ None of them takes a new job. The time is local unless it names its zone (`...T1
 runner alone and would end a build that gets it, so under systemd:
 
 ```sh
-systemctl kill --kill-whom=main --signal=USR1 servegit-runner@1
+systemctl kill --kill-who=main --signal=USR1 servegit-runner@1
 ```
 
 systemd does not start it again after that, because of `Restart=on-failure`. A runner that is killed (`SIGKILL`, power)

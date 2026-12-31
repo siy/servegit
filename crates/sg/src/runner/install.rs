@@ -15,6 +15,7 @@ use std::time::Duration;
 
 const WORK: &str = "/var/lib/servegit-runner";
 const UNITS: &str = "/etc/systemd/system";
+const STARTED: &str = "multi-user.target.wants";
 const UNIT: &str = "servegit-runner@";
 const ALL_UNITS: &str = "servegit-runner@*";
 /// In the account of each user made here: `remove` deletes no other one.
@@ -148,15 +149,15 @@ pub fn remove(now: bool) -> Result<(), CliErr> {
     }
     end(&places, now)?;
     let mut removed = places.clone();
-    // The unit, and what `systemctl edit` has put beside it.
-    for entry in std::fs::read_dir(UNITS).map_err(|e| at(UNITS, e))?.flatten() {
+    // The unit, what `systemctl edit` has put beside it, and the links that start the places with the machine.
+    let started = std::fs::read_dir(Path::new(UNITS).join(STARTED)).into_iter().flatten();
+    for entry in std::fs::read_dir(UNITS).map_err(|e| at(UNITS, e))?.chain(started).flatten() {
         if entry.file_name().to_string_lossy().starts_with(UNIT) {
             removed.extend(gone(&entry.path())?);
         }
     }
     systemctl(&["daemon-reload"], &[])?;
-    // Errors if none of them has failed, or none has run.
-    let _ = systemctl(&["reset-failed"], &places);
+    // An error if none has run.
     let _ = systemctl(&["stop", r"system-servegit\x2drunner.slice"], &[]);
     for name in our_users()? {
         remove_user(&name)?;
@@ -306,7 +307,7 @@ fn gone(path: &Path) -> Result<Option<String>, CliErr> {
 fn present_places() -> Result<BTreeSet<String>, CliErr> {
     let listed = systemctl(&["list-units", "--all", "--full", "--plain", "--no-legend", ALL_UNITS], &[])?;
     let mut names: BTreeSet<String> = listed.lines().filter_map(|line| line.split_whitespace().next()).map(String::from).collect();
-    if let Ok(started) = std::fs::read_dir(Path::new(UNITS).join("multi-user.target.wants")) {
+    if let Ok(started) = std::fs::read_dir(Path::new(UNITS).join(STARTED)) {
         names.extend(started.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()));
     }
     names.retain(|name| name.starts_with(UNIT));
@@ -316,10 +317,11 @@ fn present_places() -> Result<BTreeSet<String>, CliErr> {
 /// Somebody has written into the files that a runner reads at its start only.
 fn started_before_its_access(place: &str) -> bool {
     let written = |file: &str| Path::new(ACCESS).join(file).metadata().map_or(0, |found| found.mtime());
-    let show = ["show", "--timestamp=unix", "--value", "--property=ActiveEnterTimestamp"];
-    let started = systemctl(&show, &[place.into()]).unwrap_or_default();
-    let started = started.trim().trim_start_matches('@').parse::<i64>();
-    started.is_ok_and(|started| started < written("runner.toml").max(written("token")))
+    // `--timestamp=unix` is of systemd 251.
+    let show = ["show", "--value", "--property=ActiveEnterTimestamp", place];
+    let started = done(Command::new("systemctl").env("TZ", "UTC").args(show));
+    let started = started.and_then(|text| done(Command::new("date").args(["+%s", "-d", text.trim()])));
+    started.is_ok_and(|text| text.trim().parse::<i64>().is_ok_and(|started| started < written(SETTINGS).max(written("token"))))
 }
 
 /// The places take no new job and are not started again; their builds end with their verdict, or `now` without one.
@@ -327,26 +329,43 @@ fn end(places: &[String], now: bool) -> Result<(), CliErr> {
     if places.is_empty() {
         return Ok(());
     }
-    systemctl(&["disable", "--quiet"], places)?;
+    // Somebody may have deleted the unit. Then systemd says no to all of this, and what counts is that nothing runs.
+    let is_there = Path::new(UNITS).join(format!("{UNIT}.service")).exists();
+    systemctl(&["disable", "--quiet"], places).map(|_| ()).or_else(|e| if is_there { Err(e) } else { Ok(()) })?;
     if !now {
-        let_builds_end(places);
+        let_builds_end(places)?;
     }
-    systemctl(&["stop"], places).map(|_| ())
+    systemctl(&["stop"], places).map(|_| ()).or_else(|e| if places.iter().all(|name| is_down(name)) { Ok(()) } else { Err(e) })?;
+    // An error if none of them has failed. One that has would stay in the list without its unit.
+    let _ = systemctl(&["reset-failed"], places);
+    Ok(())
 }
 
-fn let_builds_end(places: &[String]) {
+fn is_down(place: &str) -> bool {
+    let state = systemctl(&["show", "--value", "--property=ActiveState"], &[place.into()]);
+    state.is_ok_and(|state| ["inactive", "failed"].contains(&state.trim()))
+}
+
+fn let_builds_end(places: &[String]) -> Result<(), CliErr> {
+    let mut refused = 0;
     for waited in 0.. {
         let running: Vec<String> = places.iter().filter(|name| is(name, "is-active")).cloned().collect();
         if running.is_empty() {
-            return;
+            return Ok(());
         }
-        // Again each time: one that was just starting did not hear it. It ends between two looks.
-        let _ = systemctl(&["kill", "--kill-whom=main", "--signal=USR1"], &running);
+        // Again each time: one that was just starting did not hear it. An error if one has ended since the look, but not
+        // each time. Before systemd 252 --kill-whom is unknown, and later ones know both.
+        match systemctl(&["kill", "--kill-who=main", "--signal=USR1"], &running) {
+            Ok(_) => refused = 0,
+            Err(e) if refused == 5 => return Err(e),
+            Err(_) => refused += 1,
+        }
         if waited == 5 {
             println!("Waiting for places that are still at work: {}. Their builds end with their verdict; `sg runner remove --now` does not wait", running.len());
         }
         sleep(Duration::from_secs(1));
     }
+    unreachable!("the row of numbers has no end")
 }
 
 fn is(place: &str, state: &str) -> bool {
