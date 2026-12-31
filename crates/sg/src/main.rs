@@ -27,7 +27,7 @@ struct Cli {
     url: Option<String>,
 
     /// API bearer token (or SERVEGIT_TOKEN)
-    #[arg(long, env = "SERVEGIT_TOKEN", global = true)]
+    #[arg(long, env = "SERVEGIT_TOKEN", hide_env_values = true, global = true)]
     token: Option<String>,
 
     /// Target repository as <org>/<repo> (or auto-detected from git remote origin)

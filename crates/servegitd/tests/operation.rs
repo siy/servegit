@@ -977,6 +977,14 @@ async fn a_queue_stage_goes_only_to_a_token_that_an_admin_gave_the_kind() {
     assert_eq!(claimed["job"]["kind"], "queue_stage");
 }
 
+#[test]
+fn help_does_not_print_the_token_of_the_environment() {
+    for args in [&["--help"][..], &["pr", "list", "--help"], &["runner", "start", "--help"]] {
+        let help = ok(Command::new(common::sg_program()).args(args).env("SERVEGIT_TOKEN", "sg_secret").output().unwrap());
+        assert!(help.contains("SERVEGIT_TOKEN") && !help.contains("sg_secret"), "{help}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn runner_add_makes_a_runner_that_works_and_whose_token_has_one_purpose() {
     let site = Site::start(QUICK).await;
