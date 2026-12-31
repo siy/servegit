@@ -325,10 +325,10 @@ impl Site {
     fn runner_with(&self, name: &str, more: &[&str]) -> Runner {
         std::fs::write(self.path("token"), &self.worker).unwrap();
         std::fs::set_permissions(self.path("token"), std::fs::Permissions::from_mode(0o600)).unwrap();
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runner/servegit-runner.py");
         let log = std::fs::File::create(self.path(&format!("{name}.log"))).unwrap();
-        let child = Command::new("python3")
-            .arg(script)
+        let child = Command::new(common::sg_program())
+            .args(["runner", "start"])
+            .arg(self.dir.path())
             .args(["--server", self.http.trim_end_matches("/api/v1")])
             .args(["--git", &format!("ssh://git@127.0.0.1:{}", self.ssh_port)])
             .arg("--token-file")
@@ -489,6 +489,7 @@ async fn a_runner_told_to_end_finishes_its_job_and_takes_no_other() {
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
 async fn a_runner_with_an_end_finishes_its_job_and_takes_no_other() {
+    common::sg_program(); // built now, not while the ten seconds run
     let site = Site::start("").await;
     let until = |how: &str| ok(Command::new("date").args(["-d", how, "+%Y-%m-%dT%H:%M:%S"]).output().unwrap());
     let done = ("passed".to_string(), "queued".to_string(), true);
@@ -545,7 +546,8 @@ grep -q sg_ $DIR/token && echo token-file >> $got
 grep -q PRIVATE $DIR/key && echo ssh-key >> $got
 env | grep -q runners-own && echo own-environment >> $got
 grep -qs runners-own /proc/[0-9]*/environ && echo environment-of-the-runner >> $got
-for p in $(pgrep -f servegit-runner); do head -c 1 /proc/$p/maps 2>/dev/null | grep -q . && echo memory-of-the-runner >> $got; done
+pgrep -f "sg runner" >/dev/null || echo no-runner-to-look-into >> $got
+for p in $(pgrep -f "sg runner"); do head -c 1 /proc/$p/maps 2>/dev/null | grep -q . && echo memory-of-the-runner >> $got; done
 bare=$(cat .git/objects/info/alternates) && echo "[x]" 2>/dev/null >> $bare/../config && echo copy-of-the-runner >> $got
 
 printf '#!/bin/sh\nid -un | sed s/^/hook-ran-as-/ >> %s\n' $got > $DIR/left/evil; chmod 755 $DIR/left/evil
@@ -587,7 +589,7 @@ async fn a_hostile_build_gets_neither_the_token_nor_the_next_build() {
     let mut stray = Command::new("sleep").arg("98767").uid(5).gid(60).spawn().unwrap();
 
     // It kills what it can: the runner, and with it all that would clear up behind it.
-    let kill = "setsid sleep 98768 & pkill -KILL -f servegit-runner; sleep 1";
+    let kill = "setsid sleep 98768 & pkill -KILL -f 'sg runner'; sleep 1";
     let kill = site.trial("kill", kill, &[]).await;
     tokio::time::sleep(Duration::from_secs(8)).await;
     if runner.0.try_wait().unwrap().is_some() {
@@ -888,7 +890,7 @@ async fn runner_add_makes_a_runner_that_works_and_whose_token_has_one_purpose() 
     assert_eq!(mode(&folder), 0o700);
     let mut files: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
     files.sort();
-    assert_eq!(files, ["key", "key.pub", "servegit-runner.py", "token"]);
+    assert_eq!(files, ["key", "key.pub", "runner.toml", "token"]);
     assert!(files.iter().all(|f| mode(&folder.join(f)) == 0o600));
     let token = std::fs::read_to_string(folder.join("token")).unwrap();
     assert!(token.starts_with("sg_") && !made.contains(&token), "{made}");
@@ -905,18 +907,17 @@ async fn runner_add_makes_a_runner_that_works_and_whose_token_has_one_purpose() 
     assert_eq!((&of("queue1")["scopes"], &of("queue1")["kinds"]), (&json!(["ci:worker"]), &json!(["queue_stage"])));
     assert_eq!((&of("trials1")["scopes"], &of("trials1")["kinds"]), (&json!(["ci:worker"]), &json!(["trial", "pr_check"])));
 
-    // The script, the key and the token of the folder build a group of the queue.
+    let settings = std::fs::read_to_string(folder.join("runner.toml")).unwrap();
+    let server = site.http.trim_end_matches("/api/v1");
+    let all = format!("server = \"{server}\"\ngit = \"ssh://git@127.0.0.1:2222\"\nrepo = \"default/app\"\nname = \"queue1\"\n");
+    assert_eq!(settings, all);
+
+    // What is in the folder builds a group of the queue; only the port of git is another one here.
     let _runner = Runner(
-        Command::new("python3")
-            .arg(folder.join("servegit-runner.py"))
-            .args(["--server", site.http.trim_end_matches("/api/v1"), "--git", &format!("ssh://git@127.0.0.1:{}", site.ssh_port)])
-            .args(["--command-isolates", "--token-file"])
-            .arg(folder.join("token"))
-            .arg("--ssh-key")
-            .arg(folder.join("key"))
-            .arg("--work")
-            .arg(site.path("queue1-work"))
-            .args(["--", "true"])
+        Command::new(common::sg_program())
+            .args(["runner", "start"])
+            .arg(&folder)
+            .args(["--git", &format!("ssh://git@127.0.0.1:{}", site.ssh_port), "--command-isolates", "--", "true"])
             .env("GIT_SSH_COMMAND", "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null")
             .stdout(Stdio::null())
             .stderr(Stdio::null())

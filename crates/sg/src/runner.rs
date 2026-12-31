@@ -1,14 +1,55 @@
-//! `sg runner add`: all that a new runner needs, in one folder that only its owner can read.
+//! `sg runner add`: all that a new runner needs, in one folder that only its owner can read. `sg runner start` runs it.
+
+#[cfg(target_os = "linux")]
+mod keeper;
+#[cfg(target_os = "linux")]
+mod start;
 
 use super::*;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 
-/// The runner itself, so that a machine with `sg` needs no copy of the source.
-const SCRIPT: &str = include_str!("../../../runner/servegit-runner.py");
-
 const PURPOSES: &str = "say what the runner is for: `--for queue` (builds of the merge queue) or `--for trials` (trials and \
     checks of pull requests); they are apart because whoever runs unlanded code must not hold a token whose word lets a change land";
+
+/// `runner.toml`, beside key and token: what `sg runner start` need not be told again.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    server: Option<String>,
+    git: Option<String>,
+    repo: Option<String>,
+    name: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl Settings {
+    /// Without the file, all of it has to be on the command line.
+    fn read(folder: &Path) -> Result<Self, CliErr> {
+        let file = folder.join("runner.toml");
+        match std::fs::read_to_string(&file) {
+            Ok(text) => toml::from_str(&text).map_err(|e| CliErr::usage(format!("{}: {e}", file.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(CliErr::usage(format!("{}: {e}", file.display()))),
+        }
+    }
+}
+
+/// `start` and `keep`: they need no server at once, and no second thread may be there yet.
+#[cfg(target_os = "linux")]
+pub fn run(cmd: RunnerCmd, repo: Option<String>) -> Result<(), CliErr> {
+    match cmd {
+        RunnerCmd::Keep { limit, log, build_user, command } => {
+            keeper::keep(std::time::Duration::from_secs(limit), &log, build_user.as_deref(), &command)
+        }
+        start => start::start(start, repo),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn run(_: RunnerCmd, _: Option<String>) -> Result<(), CliErr> {
+    Err(CliErr::generic("a runner needs Linux; `sg runner add` works here, and its folder can be copied there"))
+}
 
 #[derive(Serialize)]
 pub struct Made {
@@ -23,7 +64,7 @@ impl Made {
         let kinds: Vec<&str> = self.kinds.iter().map(|k| k.as_str()).collect();
         let folder = self.folder.display();
         format!(
-            "Runner '{}' may claim {} of {}\nIn {folder}: servegit-runner.py, key, key.pub, token",
+            "Runner '{}' may claim {} of {}\nIn {folder}: runner.toml, key, key.pub, token\nStart it: sg runner start {folder}",
             self.name,
             kinds.join(", "),
             self.repo
@@ -37,6 +78,7 @@ pub async fn add(
     name: &str,
     folder: &Path,
     purpose: Option<&str>,
+    git: Option<String>,
 ) -> Result<Made, CliErr> {
     let kinds = match purpose {
         Some("queue") => vec![JobKind::QueueStage],
@@ -45,9 +87,16 @@ pub async fn add(
     };
     let repo = repo?;
     let _: Repo = client.send(Method::GET, &format!("/api/v1/repos/{}/{}", repo.0, repo.1), None::<&()>).await?;
+    let host = || Some(format!("ssh://git@{}:2222", reqwest::Url::parse(&client.base_url).ok()?.host_str()?));
+    let settings = Settings {
+        server: Some(client.base_url.clone()),
+        git: git.or_else(host),
+        repo: Some(format!("{}/{}", repo.0, repo.1)),
+        name: Some(name.into()),
+    };
     let made = std::fs::DirBuilder::new().mode(0o700).create(folder);
     made.map_err(|e| CliErr::usage(format!("the folder {} has to be a new one: {e}", folder.display())))?;
-    let filled = fill(client, &repo, name, folder, &kinds).await;
+    let filled = fill(client, &repo, name, folder, &kinds, &settings).await;
     if filled.is_err() {
         // It was made above; without a token it is of no use, and it would stand in the way of the next try.
         let _ = std::fs::remove_dir_all(folder);
@@ -56,13 +105,20 @@ pub async fn add(
     Ok(Made { name: name.into(), repo: format!("{}/{}", repo.0, repo.1), kinds, folder: folder.into() })
 }
 
-async fn fill(client: &Client, repo: &(String, String), name: &str, folder: &Path, kinds: &[JobKind]) -> Result<(), CliErr> {
+async fn fill(
+    client: &Client,
+    repo: &(String, String),
+    name: &str,
+    folder: &Path,
+    kinds: &[JobKind],
+    settings: &Settings,
+) -> Result<(), CliErr> {
     let failed = |e: std::io::Error| CliErr::generic(format!("{}: {e}", folder.display()));
     let write = |file: &str, text: &str| {
         let made = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(folder.join(file));
         made.and_then(|mut f| f.write_all(text.as_bytes())).map_err(failed)
     };
-    write("servegit-runner.py", SCRIPT)?;
+    write("runner.toml", &toml::to_string(settings).map_err(|e| CliErr::generic(e.to_string()))?)?;
     let key = folder.join("key");
     let keygen = Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-C", name, "-f"]).arg(&key).output();
     let keygen = keygen.map_err(|e| CliErr::generic(format!("ssh-keygen: {e}")))?;

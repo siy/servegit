@@ -1,0 +1,458 @@
+//! `sg runner start`: claim a build job, run one command on its commit, report the verdict.
+//!
+//! Plain threads and blocking calls. A build is code that nobody may have read, and the token of this program can report
+//! any verdict: what is done against that stands in docs/runner.md.
+
+use super::Settings;
+use super::keeper::{Keepers, Program, adopt_orphans, become_user, kill_left_behind, left_behind, signals};
+use crate::*;
+use nix::sys::signal::Signal;
+use nix::sys::stat::{Mode, umask};
+use nix::unistd::{Gid, User, geteuid, getgrouplist, gethostname};
+use std::ffi::{CString, OsStr, OsString};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::fs::{MetadataExt, chown};
+use std::os::unix::net::{SocketAddr, UnixListener};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::thread::sleep;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const POLL: Duration = Duration::from_secs(2);
+const BEAT: Duration = Duration::from_secs(10);
+const ANSWER: Duration = Duration::from_secs(30);
+const UPLOAD: Duration = Duration::from_secs(300);
+const GIT_LIMIT: Duration = Duration::from_secs(1800);
+const REPORT_FOR: Duration = Duration::from_secs(600);
+const LOG_BYTES: u64 = 8 * 1024 * 1024;
+const MACHINE_FAULT: i32 = 75;
+const ENGINES: [&str; 7] = ["docker", "podman", "containerd", "crio", "buildkit", "lxd", "incus"];
+
+/// SIGTERM or SIGINT came: end the present build without a verdict.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+/// SIGUSR1 came: the present job is the last one.
+static LAST_JOB: AtomicBool = AtomicBool::new(false);
+
+/// Why a build ends without a verdict.
+pub enum Stop {
+    /// Another runner should try.
+    Fault(String),
+    Cancelled,
+    /// The job is no longer ours.
+    Lost(String),
+}
+
+impl From<std::io::Error> for Stop {
+    fn from(e: std::io::Error) -> Self {
+        Stop::Fault(e.to_string())
+    }
+}
+
+fn fault<T>(why: impl Into<String>) -> Result<T, Stop> {
+    Err(Stop::Fault(why.into()))
+}
+
+struct Server {
+    http: reqwest::blocking::Client,
+    url: String,
+    token: String,
+}
+
+impl Server {
+    /// Returns status and text of the answer; an error means that the server cannot be reached.
+    fn post(&self, path: &str, body: &impl Serialize, limit: Duration) -> Result<(u16, String), String> {
+        let send = || {
+            let to = self.http.post(format!("{}/api/v1/jobs/{path}", self.url));
+            let answer = to.bearer_auth(&self.token).json(body).timeout(limit).send()?;
+            let status = answer.status();
+            if status.is_server_error() {
+                answer.error_for_status_ref()?;
+            }
+            Ok((status.as_u16(), answer.text()?))
+        };
+        send().map_err(|e: reqwest::Error| {
+            let mut why = e.to_string();
+            let mut cause = std::error::Error::source(&e);
+            while let Some(e) = cause {
+                why += &format!(": {e}");
+                cause = e.source();
+            }
+            why
+        })
+    }
+}
+
+struct Runner {
+    server: Server,
+    keepers: Keepers,
+    git: String,
+    ssh: OsString,
+    repo: Option<String>,
+    name: String,
+    work: PathBuf,
+    time_limit: Duration,
+    until: Option<u64>,
+    command: Vec<OsString>,
+}
+
+pub fn start(cmd: RunnerCmd, repo: Option<String>) -> Result<(), CliErr> {
+    let RunnerCmd::Start {
+        folder, server, git, token_file, ssh_key, work, build_user, command_isolates, name, time_limit, until, command,
+    } = cmd
+    else {
+        unreachable!("only for `start`")
+    };
+    if build_user.is_some() == command_isolates {
+        let which = if command_isolates { "only one" } else { "one" };
+        return Err(CliErr::usage(format!("{which} of the arguments --build-user --command-isolates is required")));
+    }
+    let settings = Settings::read(&folder)?;
+    let missing = |what: &str| CliErr::usage(format!("no {what}, and none in {}", folder.join("runner.toml").display()));
+    let server = server.or(settings.server).ok_or_else(|| missing("--server"))?;
+    let git = git.or(settings.git).ok_or_else(|| missing("--git"))?;
+    let until = until.as_deref().map(moment).transpose()?;
+    let here = || format!("{}-{}", gethostname().unwrap_or_default().display(), std::process::id());
+
+    let at = |path: &Path, e: std::io::Error| CliErr::generic(format!("{}: {e}", path.display()));
+    let real = |path: PathBuf| path.canonicalize().map_err(|e| at(&path, e));
+    umask(Mode::from_bits_truncate(0o022)); // the build user reads our copy of the repository
+    let work = work.unwrap_or_else(|| folder.join("work"));
+    std::fs::create_dir_all(&work).map_err(|e| at(&work, e))?;
+    let (work, token_file) = (real(work)?, real(token_file.unwrap_or_else(|| folder.join("token")))?);
+    let ssh_key = real(ssh_key.unwrap_or_else(|| folder.join("key")))?;
+    let token = std::fs::read_to_string(&token_file).map_err(|e| at(&token_file, e))?.trim().to_string();
+    let lock = File::create(work.join("lock")).map_err(|e| at(&work, e))?;
+    if lock.try_lock().is_err() {
+        return Err(CliErr::generic(format!("{} belongs to a runner that is alive", work.display())));
+    }
+    adopt_orphans().map_err(|e| CliErr::generic(format!("prctl: {e}")))?;
+    let (user, held) = match build_user {
+        Some(name) => check_build_user(&name, &[&token_file, &ssh_key], &work).map(|(user, held)| (Some(user), Some(held)))?,
+        None => (None, None),
+    };
+    listen_to_signals()?;
+
+    // Quoted for the shell in which git starts it.
+    let key = ssh_key.to_string_lossy().replace('\'', r"'\''");
+    let mut ssh = std::env::var_os("GIT_SSH_COMMAND").unwrap_or("ssh".into());
+    ssh.push(format!(" -o IdentitiesOnly=yes -i '{key}'"));
+    let http = reqwest::blocking::Client::builder().build().map_err(|e| CliErr::generic(e.to_string()))?;
+    let runner = Runner {
+        server: Server { http, url: server.trim_end_matches('/').into(), token },
+        keepers: Keepers { log: work.join("log"), user, folder: lock, build_user: held },
+        git: git.trim_end_matches('/').into(),
+        ssh,
+        repo: repo.or(settings.repo),
+        name: name.or(settings.name).unwrap_or_else(here),
+        work,
+        time_limit: Duration::from_secs(time_limit),
+        until,
+        command,
+    };
+    runner.serve();
+    Ok(())
+}
+
+/// From here on the signals wait for this thread, and interrupt nothing. What is started gets them as usual.
+fn listen_to_signals() -> Result<(), CliErr> {
+    let set = signals();
+    set.thread_block().map_err(|e| CliErr::generic(format!("signals: {e}")))?;
+    std::thread::spawn(move || {
+        loop {
+            match set.wait() {
+                Ok(Signal::SIGUSR1) => LAST_JOB.store(true, Relaxed),
+                Ok(_) => STOPPING.store(true, Relaxed),
+                Err(_) => {}
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Seconds since 1970 of 2030-01-31T18:00, local time unless it says another: `date` knows the zones.
+fn moment(text: &str) -> Result<u64, CliErr> {
+    let wrong = || CliErr::usage(format!("--until {text}: not a time like 2030-01-31T18:00"));
+    if text.as_bytes().get(4) != Some(&b'-') || text.as_bytes().get(7) != Some(&b'-') {
+        return Err(wrong()); // `date` would take many other words
+    }
+    let out = Command::new("date").args(["-d", text, "+%s"]).output().map_err(|_| wrong())?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().map_err(|_| wrong())
+}
+
+impl Runner {
+    fn serve(&self) {
+        let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let claim = ClaimJobRequest { worker_id: self.name.clone(), repo: self.repo.clone(), kinds: None, profiles: None };
+        while !(STOPPING.load(Relaxed) || LAST_JOB.load(Relaxed) || self.until.is_some_and(|end| now() >= end)) {
+            match self.server.post("claim", &claim, ANSWER) {
+                Ok((200, text)) => match serde_json::from_str(&text) {
+                    Ok(claimed) => {
+                        self.do_job(claimed);
+                        continue;
+                    }
+                    Err(e) => println!("claim not understood: {e}"),
+                },
+                Ok((204, _)) => {}
+                Ok((status, text)) => println!("claim refused: {status} {text}"),
+                Err(e) => println!("server not reached: {e}"),
+            }
+            sleep(POLL);
+        }
+    }
+
+    fn do_job(&self, ClaimedJob { job, lease_token, .. }: ClaimedJob) {
+        println!("job {}: {} {}", job.id, job.repo, job.head_oid);
+        let who = HeartbeatRequest { worker_id: self.name.clone(), lease_token };
+        let mut report = ReportJobRequest {
+            worker_id: who.worker_id.clone(),
+            lease_token: who.lease_token.clone(),
+            outcome: WorkerOutcome::Completed,
+            summary: None,
+            first_error: None,
+            variant_results: vec![],
+            log: None,
+        };
+        let built = File::create(&self.keepers.log).map_err(Stop::from);
+        let built = built.and_then(|_| job.variants.iter().map(|variant| self.build(&job, &who, variant)).collect());
+        match built {
+            Ok(results) => report.variant_results = results,
+            Err(Stop::Lost(why)) => return println!("job {}: given up, {why}", job.id),
+            Err(Stop::Cancelled) => report.outcome = WorkerOutcome::Cancelled,
+            Err(Stop::Fault(why)) => {
+                report.outcome = WorkerOutcome::InfraError;
+                report.first_error = Some(why);
+            }
+        }
+        report.log = Some(self.log_tail().unwrap_or_else(|e| format!("[the log cannot be read: {e}]")));
+        self.report(job.id, &report);
+    }
+
+    fn build(&self, job: &Job, who: &HeartbeatRequest, variant: &JobVariant) -> Result<VariantReportInput, Stop> {
+        let write = |text: String| File::options().append(true).open(&self.keepers.log)?.write_all(format!("==> {text}\n").as_bytes());
+        let mut last_beat: Option<Instant> = None;
+        let mut alive = || {
+            if STOPPING.load(Relaxed) {
+                return fault("the runner was stopped");
+            }
+            if last_beat.is_some_and(|at| at.elapsed() < BEAT) {
+                return Ok(());
+            }
+            last_beat = Some(Instant::now());
+            match self.server.post(&format!("{}/heartbeat", job.id), who, ANSWER) {
+                Ok((200, text)) => match serde_json::from_str::<HeartbeatResponse>(&text) {
+                    Ok(answer) if answer.cancelled => return Err(Stop::Cancelled),
+                    Ok(_) => {}
+                    Err(e) => println!("job {}: heartbeat not understood: {e}", job.id),
+                },
+                Ok((_, text)) => return Err(Stop::Lost(text)),
+                Err(e) => println!("job {}: no answer to a heartbeat: {e}", job.id),
+            }
+            Ok(())
+        };
+        let mut step = |what: &str, argv: Vec<OsString>, cwd: &Path, env: Vec<(OsString, OsString)>, as_build_user: bool| {
+            let program = Program { argv, cwd, env, limit: GIT_LIMIT, as_build_user };
+            match self.keepers.run(program, &mut alive)? {
+                Some(0) => Ok(()),
+                _ => fault(format!("{what} failed")),
+            }
+        };
+        let user = self.keepers.user.as_ref();
+        let commit = &variant.commit_oid;
+        write(format!("{}: {commit}", variant.name))?;
+        kill_left_behind(user.map(|u| u.uid));
+
+        // Our own copy of the repository. No build can write to it, and only here the runner's keys are used.
+        // `gc` at the end of a fetch has to stay in it: what is left behind gets killed.
+        let bare = self.work.join("repos").join(format!("{}.git", job.repo));
+        let git = words(&[&"git", &"-C", &bare]);
+        let git = [git, words(&[&"-c", &"gc.autoDetach=false", &"-c", &"maintenance.autoDetach=false"])].concat();
+        output(Command::new("git").args(["init", "-q", "--bare"]).arg(&bare))?;
+        remove_locks(&bare)?;
+        let url = format!("{}/{}.git", self.git, job.repo);
+        let fetch = words(&[&"fetch", &"-q", &"--no-tags", &url, &format!("+{}:refs/job", variant.target_ref)]);
+        let ours: Vec<_> = std::env::vars_os().collect();
+        let with_key = [ours.clone(), vec![("GIT_SSH_COMMAND".into(), self.ssh.clone())]].concat();
+        step("git fetch", [git.clone(), fetch].concat(), &self.work, with_key, false)?;
+        let tree = output(Command::new("git").arg("-C").arg(&bare).args(["rev-parse", "--verify", &format!("{commit}^{{tree}}")]))?;
+
+        // The working copy is new for each build, so no hook or setting of an earlier one is in it.
+        let (copy, failed_file) = (self.work.join("copy"), self.work.join("failed-tests"));
+        let own = |name: &str, default: &str| std::env::var_os(name).unwrap_or(default.into());
+        let env: Vec<(OsString, OsString)> = [
+            ("PATH", own("PATH", "/usr/local/bin:/usr/bin:/bin")),
+            ("HOME", user.map_or_else(|| own("HOME", "/"), |u| u.dir.clone().into())),
+            ("LANG", own("LANG", "C.UTF-8")),
+            ("SERVEGIT_JOB", job.id.to_string().into()),
+            ("SERVEGIT_KIND", job.kind.as_str().into()),
+            ("SERVEGIT_PROFILE", job.profile.clone().into()),
+            ("SERVEGIT_BASE", job.base_oid.clone().into()),
+            ("SERVEGIT_COMMIT", commit.into()),
+            ("SERVEGIT_FAILED_TESTS", failed_file.clone().into()),
+        ]
+        .map(|(name, value)| (name.into(), value))
+        .into();
+        step("removing the last working copy", words(&[&"rm", &"-rf", &copy]), &self.work, ours, false)?;
+        std::fs::create_dir(&copy)?;
+        // It lies in a folder of ours: the build can write into it, but not put a link to another file there.
+        match std::fs::remove_file(&failed_file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => File::create_new(&failed_file)?,
+        };
+        if let Some(user) = user {
+            for path in [&copy, &failed_file] {
+                chown(path, Some(user.uid.as_raw()), Some(user.gid.as_raw()))?;
+            }
+        }
+        let script = r#"git init -q . && echo "$1" > .git/objects/info/alternates && git checkout -q --detach "$2""#;
+        let argv = words(&[&"sh", &"-c", &script, &"sh", &bare.join("objects"), commit]);
+        let no_settings = [env.clone(), vec![("GIT_CONFIG_GLOBAL".into(), "/dev/null".into())]].concat();
+        step("git checkout", argv, &copy, no_settings, true)?;
+
+        let start = Instant::now();
+        let program = Program { argv: self.command.clone(), cwd: &copy, env, limit: self.time_limit, as_build_user: true };
+        let code = self.keepers.run(program, &mut alive)?;
+        let end = match code {
+            Some(code) => format!("exit code {code}"),
+            None => format!("time limit of {} s passed", self.time_limit.as_secs()),
+        };
+        write(format!("{end}, after {:.0} s", start.elapsed().as_secs_f64()))?;
+        if STOPPING.load(Relaxed) && code != Some(0) {
+            return fault("the runner was stopped"); // and maybe the build by the same signal
+        }
+        if code == Some(MACHINE_FAULT) {
+            return fault("the build says that the machine is at fault");
+        }
+        let mut failed = vec![];
+        File::open(&failed_file)?.take(LOG_BYTES).read_to_end(&mut failed)?;
+        let failed = String::from_utf8_lossy(&failed);
+        let failed: Vec<String> = failed.lines().map(str::trim).filter(|name| !name.is_empty()).map(String::from).collect();
+        Ok(VariantReportInput {
+            index: variant.index,
+            commit_oid: commit.clone(),
+            tree_oid: tree,
+            compiler_errors: vec![],
+            // Red without a list of failed tests means: they did not all run.
+            test_runner_completed: code == Some(0) || (code.is_some() && !failed.is_empty()),
+            failed_tests: failed,
+            infra_error: false,
+            first_error: (code != Some(0)).then_some(end),
+            summary: None,
+            log_url: None,
+        })
+    }
+
+    fn log_tail(&self) -> std::io::Result<String> {
+        let mut file = File::open(&self.keepers.log)?;
+        let cut = file.metadata()?.len().saturating_sub(LOG_BYTES);
+        file.seek(SeekFrom::Start(cut))?;
+        let mut tail = vec![];
+        file.take(LOG_BYTES).read_to_end(&mut tail)?;
+        let tail = String::from_utf8_lossy(&tail);
+        Ok(if cut > 0 { format!("[the first {cut} bytes are left out]\n{tail}") } else { tail.into() })
+    }
+
+    fn report(&self, id: i64, report: &ReportJobRequest) {
+        let start = Instant::now();
+        loop {
+            match self.server.post(&format!("{id}/report"), report, UPLOAD) {
+                Ok((200, text)) => {
+                    let answer: Value = serde_json::from_str(&text).unwrap_or_default();
+                    return println!("job {id}: {}", answer["state"].as_str().unwrap_or("reported"));
+                }
+                Ok((_, text)) => return println!("job {id}: verdict refused: {text}"),
+                Err(e) => println!("job {id}: verdict not delivered: {e}"),
+            }
+            if STOPPING.load(Relaxed) || start.elapsed() > REPORT_FOR {
+                return;
+            }
+            sleep(POLL);
+        }
+    }
+}
+
+fn words(words: &[&dyn AsRef<OsStr>]) -> Vec<OsString> {
+    words.iter().map(|w| w.as_ref().to_owned()).collect()
+}
+
+/// What a short program of our own says; its complaints go to ours.
+fn output(command: &mut Command) -> Result<String, Stop> {
+    let out = command.stderr(std::process::Stdio::inherit()).output()?;
+    if !out.status.success() {
+        return fault(format!("{command:?}: {}", out.status));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().into())
+}
+
+/// Of a run that was killed; this copy of the repository is ours alone.
+fn remove_locks(folder: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_locks(&entry.path())?;
+        } else if entry.path().extension().is_some_and(|e| e == "lock") {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// The sockets on which a container engine listens, by their names.
+fn engine_sockets() -> std::io::Result<Vec<String>> {
+    let table = std::fs::read("/proc/net/unix")?;
+    let paths = String::from_utf8_lossy(&table).lines().filter_map(|l| Some(format!("/{}", l.split_once(" /")?.1))).collect::<Vec<_>>();
+    Ok(paths.into_iter().filter(|path| ENGINES.iter().any(|engine| path.contains(engine))).collect())
+}
+
+/// The account of the build user and the lock on it, or the end of this program if it could reach one of the secrets.
+fn check_build_user(name: &str, secrets: &[&Path], work: &Path) -> Result<(User, UnixListener), CliErr> {
+    let no = |why: String| Err(CliErr::generic(why));
+    let failed = |e: std::io::Error| CliErr::generic(format!("checking {name}: {e}"));
+    if !geteuid().is_root() {
+        return no("--build-user needs a runner that is started by root".into());
+    }
+    let Some(user) = User::from_name(name).map_err(|e| failed(e.into()))? else {
+        return no(format!("there is no user {name}"));
+    };
+    if user.uid.is_root() {
+        return no("root cannot be the build user".into());
+    }
+    let may = |how: &str, path: &Path, groups: &[Gid]| {
+        let mut test = Command::new("test");
+        test.arg(how).arg(path);
+        become_user(&mut test, &user, groups.into());
+        test.status().map(|s| s.success()).map_err(failed)
+    };
+    for secret in secrets {
+        if may("-r", secret, &[])? || secret.metadata().map_err(failed)?.uid() == user.uid.as_raw() {
+            return no(format!("{name} can read {}", secret.display()));
+        }
+    }
+    // With all groups of the account. A build has only the first of them, but who is in such a group is root.
+    let account = CString::new(name).map_err(|e| failed(e.into()))?;
+    let groups = getgrouplist(&account, user.gid).map_err(|e| failed(e.into()))?;
+    for path in engine_sockets().map_err(failed)? {
+        if may("-w", path.as_ref(), &groups)? {
+            return no(format!("{name} can use the container engine at {path}, and with it be root on this machine"));
+        }
+    }
+    for folder in work.ancestors() {
+        let at = folder.metadata().map_err(failed)?;
+        let sticky = at.mode() & 0o1000 != 0;
+        if at.uid() == user.uid.as_raw() || (may("-w", folder, &[])? && !sticky) {
+            return no(format!("{name} can change {}, choose another --work", folder.display()));
+        }
+    }
+    if !may("-x", work, &[])? {
+        return no(format!("{name} cannot enter {}, choose another --work", work.display()));
+    }
+    let lock = SocketAddr::from_abstract_name(format!("servegit-runner-build-user-{}", user.uid));
+    let Ok(lock) = lock.and_then(|at| UnixListener::bind_addr(&at)) else {
+        return no(format!("{name} is the build user of another runner on this machine"));
+    };
+    if !left_behind(Some(user.uid)).is_empty() {
+        return no(format!("{name} has running processes; a build user is for builds only, each of its processes gets killed"));
+    }
+    Ok((user, lock))
+}

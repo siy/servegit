@@ -5,6 +5,7 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use servegit_core::*;
+use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
@@ -361,6 +362,78 @@ enum RunnerCmd {
         /// code must not hold a token whose word lets a change land.
         #[arg(long = "for", value_name = "queue|trials")]
         purpose: Option<String>,
+        /// Where the runner fetches from; without it ssh://git@HOST:2222, with the host of the server's URL
+        #[arg(long)]
+        git: Option<String>,
+    },
+    /// Claim build jobs, run COMMAND on each commit, report the verdicts (Linux)
+    ///
+    /// COMMAND runs in a new working copy of the commit. Its end is the verdict:
+    ///   0      green
+    ///   75     the machine is at fault, not the commit: the job goes to another runner
+    ///   other  red, and so is a build that passes the time limit
+    /// Its environment is PATH, HOME, LANG, SERVEGIT_JOB, SERVEGIT_KIND, SERVEGIT_PROFILE, SERVEGIT_BASE, SERVEGIT_COMMIT
+    /// and SERVEGIT_FAILED_TESTS, nothing else. For jobs with an expected failure it writes the failed tests, one name
+    /// per line, into the file $SERVEGIT_FAILED_TESTS, which is there already and cannot be replaced.
+    ///
+    /// A build is code that nobody may have read, and the token of the runner can report any verdict. So either
+    /// --build-user or --command-isolates has to be said. Git goes over ssh with the key of the runner and no other;
+    /// $GIT_SSH_COMMAND may say more about how.
+    ///
+    /// SIGTERM ends the present build without a verdict, and its job goes to another runner. SIGUSR1, and the moment
+    /// --until, let the present job end with its verdict and take no new one. All three end the runner with exit code 0.
+    ///
+    /// A runner builds one job at a time; start as many as the machine can bear, each with a --work of its own.
+    /// No process of a build outlives it, even when the runner is killed: a build that starts something elsewhere
+    /// (a container, say) has to end it on SIGTERM, for which it gets 10 seconds.
+    #[command(verbatim_doc_comment, args_override_self = true)]
+    Start {
+        /// The folder of `sg runner add`: runner.toml, key and token. An option given here wins over what is in it
+        folder: PathBuf,
+        /// The server's URL
+        #[arg(long)]
+        server: Option<String>,
+        /// Where to fetch from, like ssh://git@127.0.0.1:2222
+        #[arg(long)]
+        git: Option<String>,
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        #[arg(long)]
+        ssh_key: Option<PathBuf>,
+        /// The runner's own folder for repositories, working copy and log; without it FOLDER/work
+        #[arg(long)]
+        work: Option<PathBuf>,
+        /// The runner is started by root; COMMAND, and git in the working copy, run as this user, who can neither read
+        /// the token or the SSH key nor touch the runner. It does not start if the user can, or may use a container
+        /// engine, for that is to be root. The user is there for builds only: EVERY process of it is killed before and
+        /// after each build. Two runners on one machine need two of them.
+        #[arg(long, value_name = "USER", verbatim_doc_comment)]
+        build_user: Option<String>,
+        /// Your word that COMMAND itself keeps the build away; nothing is checked. If it does not, or if the build
+        /// itself may use a container engine, a build can read the credentials of this machine: the token of this runner
+        /// must then never carry the kind queue_stage.
+        #[arg(long, verbatim_doc_comment)]
+        command_isolates: bool,
+        #[arg(long)]
+        name: Option<String>,
+        /// Seconds after which a build is red
+        #[arg(long, default_value_t = 3600)]
+        time_limit: u64,
+        /// Take no new job after this moment: 2030-01-31T18:00, local time unless it says another
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(last = true, required = true)]
+        command: Vec<OsString>,
+    },
+    /// For the runner itself: run one program of a build and end whatever it started
+    #[command(hide = true)]
+    Keep {
+        limit: u64,
+        log: PathBuf,
+        #[arg(long)]
+        build_user: Option<String>,
+        #[arg(last = true, required = true)]
+        command: Vec<OsString>,
     },
 }
 
@@ -682,12 +755,15 @@ fn print_output<T: Serialize>(json_mode: bool, val: &T, human: impl FnOnce() -> 
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let cli = Cli::parse();
     let json_mode = cli.json;
 
-    if let Err(err) = run(cli).await {
+    let done = match cli.command {
+        Commands::Runner { cmd: cmd @ (RunnerCmd::Start { .. } | RunnerCmd::Keep { .. }) } => runner::run(cmd, cli.repo),
+        _ => tokio::runtime::Runtime::new().expect("threads for the client").block_on(run(cli)),
+    };
+    if let Err(err) = done {
         if json_mode {
             if let Some(env) = err.envelope {
                 eprintln!("{}", serde_json::to_string(&env).unwrap());
@@ -869,10 +945,12 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
             print_output(cli.json, &t, || format!("Token {} '{}' of {} is withdrawn", t.id, t.name, t.principal));
         }
 
-        Commands::Runner { cmd: RunnerCmd::Add { name, folder, purpose } } => {
-            let made = runner::add(&client, resolve_repo(cli.repo.as_deref()), &name, &folder, purpose.as_deref()).await?;
+        Commands::Runner { cmd: RunnerCmd::Add { name, folder, purpose, git } } => {
+            let repo = resolve_repo(cli.repo.as_deref());
+            let made = runner::add(&client, repo, &name, &folder, purpose.as_deref(), git).await?;
             print_output(cli.json, &made, || made.text());
         }
+        Commands::Runner { .. } => unreachable!("main runs these"),
 
         Commands::Repo { cmd } => match cmd {
             RepoCmd::Create {
