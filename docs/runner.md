@@ -48,7 +48,11 @@ these folders are worth nothing: delete them, and type the first line again if y
 Why does a builder take no work? `sg server list` says what it may take and when it was last heard, `sg job list` whether
 there is work of that kind, and `journalctl -fu 'servegit-runner@*'` on the builder what its runners do. And however many
 places there are, the server lets 4 trials of a repository run at once, until
-[`max_concurrent_trials`](operation.md#settings) says another number.
+[`max_concurrent_trials`](operation.md#settings) says another number, and builds 2 groups of the queue at once, until
+`max_speculative_batches` does: more places for the queue than that are idle.
+
+Which builder built a job? The list shows only what runs. The event `job.claimed` keeps it, as `worker_id`; for job 8
+`sg events --limit 500 | grep 'job.claimed job:8 '`, with `--since <number>` if there are more events than that.
 
 **By hand**, when you cannot reach the builder with ssh from here:
 

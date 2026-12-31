@@ -56,7 +56,8 @@ curl -fsSL https://raw.githubusercontent.com/siy/servegit/main/install.sh |
 
 By default, binaries are installed to `~/.local/bin` (or `/usr/local/bin` when run as root). Only root may write to
 `/usr/local/bin`: for the second example be root, or put `sudo env` before `SERVEGIT_VERSION`. `sg --version` and
-`servegitd --version` say what is installed.
+`servegitd --version` say what is installed. Many Linux systems have another `sg`, `/usr/bin/sg`, which changes groups. If
+`sg --version` names no servegit version, put `~/.local/bin` before it in `PATH`.
 
 ### Build from Source
 
@@ -97,7 +98,8 @@ sg runner start ./runner1 --command-isolates -- true
 ```
 
 **3. A pull request.** In a third terminal; the developer pushes, the admin approves. The first connection asks whether
-you trust the server's host key.
+you trust the server's host key: compare it with what `ssh-keygen -lf` says of `ssh_host_ed25519_key` in the server's
+data folder.
 
 ```bash
 git clone ssh://git@127.0.0.1:2222/default/demo.git && cd demo

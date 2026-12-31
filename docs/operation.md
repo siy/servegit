@@ -26,6 +26,7 @@ of a runner. So `sg runner start` refuses such an address on its own machine.
 
 **2. The admin and your repository.** Both commands run as the user of the server; it refuses to work in a folder that
 belongs to another. The first one prints the admin's token, once. `--approvals 1`: every pull request needs one approval.
+If your repository lies on another machine without an address, make the mirror clone there and copy it here with `scp -r`.
 
 ```sh
 cd /
@@ -58,9 +59,13 @@ sg auth login --url http://127.0.0.1 --token sg_...      # the token of step 2
 sleep 2 && sg auth status                                     # says who you are
 ```
 
+The admin reads changes with git before approving them, and for that needs an SSH key too:
+`sg principal add-key admin --title desk --file KEY.pub`.
+
 **4. A runner for the merge queue.** It builds as a user of its own. The build here is `true`, which is always green; put
-your command in its place, for example `sh ci/build.sh`. If a machine of its own is to build, get through these steps
-with `true` first, then [move the runner there](runner.md#the-merge-queue).
+your command in its place, for example `sh ci/build.sh`. If a machine of its own is to build, leave this step out and add
+that one now: `sg server add [<user>@]<host> --places 1 --for queue -R default/demo -- true`
+([a builder](runner.md#add-a-builder)). The address of the server must be one that it reaches.
 
 ```sh
 useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin build-queue
@@ -92,18 +97,21 @@ sg principal create ann --kind user --key ann.pub --role write -R default/demo
 sg principal mint-token ann --token-name laptop --scopes repo:write
 ```
 
-**6. The first change.** Ann, with her key and her token:
+**6. The first change.** Ann, with her key and her token. `sg auth login` writes one file for each user of a machine, and
+the next login replaces it. So two people on one account, as here if you try it alone: one logs in, the other sets
+two variables in a terminal of their own. At the first connection git shows the fingerprint of the server's key. It must be the
+one that `ssh-keygen -lf /var/lib/servegit/data/ssh_host_ed25519_key` says on the server.
 
 ```sh
 git clone ssh://git@127.0.0.1:2222/default/demo.git && cd demo
 git switch -c hello && echo hello > hello.txt && git add hello.txt && git commit -m "Say hello"
 git push origin hello
-sg auth login --url http://127.0.0.1 --token sg_...      # the token of step 5
+export SERVEGIT_URL=http://127.0.0.1 SERVEGIT_TOKEN=sg_...    # the token of step 5
 sg pr create --title "Say hello" --head hello
 sg pr enqueue 1
 ```
 
-The admin approves, and a few seconds later the change is in `main`:
+The admin approves, in another terminal, and a few seconds later the change is in `main`:
 
 ```sh
 sg -R default/demo pr approve 1
@@ -221,7 +229,7 @@ The program itself says more or less with `RUST_LOG`, for example `RUST_LOG=warn
 ## Backup
 
 ```sh
-sg backup --output /backup/servegit.tar                     # while the server runs, by an admin
+sg backup --output /backup/servegit.tar                     # while the server runs, by an admin; the file lands where sg runs
 servegitd backup verify --archive /backup/servegit.tar      # restores it beside the archive and looks at everything
 ```
 
@@ -240,17 +248,44 @@ configuration file and the logs of builds.
 
 ### Restore
 
-The target is a new or empty folder, and the user of the server does it, so that the folder belongs to it:
+**1. Stop the old server** if it still runs, so that nobody works on two: `systemctl disable --now servegit`, and there
+`servegit-queue` too if it has one.
+
+**2. A new machine** first gets the programs, the user and the settings of
+[step 1](#from-the-programs-to-the-first-landed-change), or your copy of `/etc/servegit.toml`, and the file
+`servegit.service` of step 3, not started yet. Leave out `init-admin` and `import`: people, tokens and repositories come
+from the archive. If its address is another one, people log in again with it, their old token and all, and each builder
+is added again with `sg server add`.
+
+**3. Unpack.** Copy the archive to the machine of the server. The target is a new or empty folder, and the user of the
+server does it, so that the folder belongs to it:
 
 ```sh
 install -o servegit -m 600 /backup/servegit.tar /var/lib/servegit/servegit.tar
 runuser -u servegit -- servegitd backup restore --archive /var/lib/servegit/servegit.tar --target-dir /var/lib/servegit/restored
 ```
 
-Then start the server with `data_dir = "/var/lib/servegit/restored"`. What was pushed, approved and merged after the backup is not there; clients see
-the same host key. The numbers of pull requests made since the backup are given out again, to other ones.
+**4. Start** it with `data_dir = "/var/lib/servegit/restored"` in `/etc/servegit.toml`: `systemctl enable --now servegit`.
 
-The folder has a file `restored`. **While it is there, nothing is pushed to a mirror**, because the mirror may be newer.
+**5. End again what you had ended. Every token, SSH key, login and role that was withdrawn after the backup is valid
+again.** If one was withdrawn because a stranger had it, do this before anybody else reaches the server:
+
+```sh
+sg token list                                   # who has which, and which are withdrawn; for each that must not be valid:
+sg token revoke <id>
+sg principal disable <name>                     # a person or a builder that has left: all its tokens and keys at once
+sg principal remove-key <name> <title>
+sg repo remove-member <name> -R <org/repo>      # or add-member with --role, if it has another role now
+```
+
+The restored server does not know what was withdrawn since the backup. The old one does, if it can still be read:
+`sg events` there has `token.revoked`, `principal.disabled`, `principal.key_removed` and `repo.member_removed`. Otherwise
+withdraw all tokens that you do not know for sure, and make new ones.
+
+What was pushed, approved and merged after the backup is not there; clients see the same host key. The numbers of pull
+requests made since the backup are given out again, to other ones.
+
+**6. The mirror**, if you have one. The folder has a file `restored`. **While it is there, nothing is pushed to a mirror**, because the mirror may be newer.
 Fetch from the mirror what is missing, then delete the file; within 30 seconds the server makes the mirror as it is
 itself, and what you did not fetch is lost there. A folder that you copied back in another way has no such file: create it
 before the start, with `touch`.

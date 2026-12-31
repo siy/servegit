@@ -91,6 +91,8 @@ More: [Issues](docs/issues.md).
 
 ## Review
 
+`git fetch` needs an SSH key at the server, the admin's too: `sg principal add-key <name> --title <t> --file KEY.pub` (admin).
+
 ```sh
 sg --json pr view 7                             # what it changes, and head_oid
 git fetch origin
