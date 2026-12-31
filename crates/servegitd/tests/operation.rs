@@ -594,6 +594,70 @@ async fn a_landing_cut_off_by_a_kill_is_recorded_if_main_moved_and_done_again_if
     }
 }
 
+/// A group ends and its pull requests are free in one transaction: a kill in the middle leaves both as they were.
+/// Kills at random moments do not show it, because the next group that ends frees the forgotten ones too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_whose_end_is_cut_off_by_a_kill_is_still_whole() {
+    let mut site = Site::start(QUICK).await;
+    let reviewer = site.open_the_row().await;
+    let config = |paused: bool| json!({"approval_rules": [{"path_glob": "**", "required_count": 1}], "queue": {"paused": paused}});
+    site.call(Method::PATCH, "/repos/default/app/config", config(true)).await;
+    let pulls = [site.send_into_row(&reviewer, "one").await, site.send_into_row(&reviewer, "two").await];
+    site.call(Method::PATCH, "/repos/default/app/config", config(false)).await;
+    let start = Instant::now();
+    let claimed = loop {
+        let claimed = site.call(Method::POST, "/jobs/claim", json!({"worker_id": "w"})).await;
+        if claimed["job"].is_object() {
+            break claimed;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "no group: {}", site.log());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(claimed["job"]["meta"]["prs"], json!(pulls), "{claimed}");
+
+    // To free a pull request takes minutes now.
+    let db = rusqlite::Connection::open(site.path("data/servegit.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER slow BEFORE UPDATE OF state ON queue_entries WHEN OLD.state = 'in_batch' AND NEW.state = 'queued'
+         BEGIN SELECT count(*) FROM events a, events b, events c, events d, events e, events f, events g; END",
+    )
+    .unwrap();
+    let commit = claimed["job"]["head_oid"].as_str().unwrap();
+    let tree = Command::new("git").arg("--git-dir").arg(site.repo()).args(["rev-parse", &format!("{commit}^{{tree}}")]).output().unwrap();
+    let red = reqwest::Client::new()
+        .post(format!("{}/jobs/{}/report", site.http, claimed["job"]["id"]))
+        .bearer_auth(&site.token)
+        .json(&json!({
+            "worker_id": "w", "lease_token": claimed["lease_token"], "outcome": "completed", "log": "red",
+            "variant_results": [{"index": 0, "commit_oid": commit, "tree_oid": ok(tree), "test_runner_completed": false}],
+        }));
+    let red = tokio::spawn(red.send());
+    // The server is in that transaction as soon as nobody else can write for half a second.
+    db.busy_timeout(Duration::ZERO).unwrap();
+    let (start, mut refused) = (Instant::now(), 0);
+    while refused < 10 {
+        assert!(start.elapsed() < Duration::from_secs(30), "the group does not end: {}", site.log());
+        refused = if db.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_err() { refused + 1 } else { 0 };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    site.signal(libc::SIGKILL);
+    site.wait_for_end().await;
+    let _ = red.await;
+
+    let group_and_members = "SELECT (SELECT group_concat(state) FROM queue_batches), (SELECT count(*) FROM queue_entries WHERE state = 'in_batch')";
+    let left: (String, i64) = db.query_row(group_and_members, [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(left, ("testing".to_string(), 2));
+
+    db.execute_batch("DROP TRIGGER slow").unwrap();
+    drop(db);
+    site.daemon = Site::spawn(site.dir.path());
+    site.wait_until_up().await;
+    let _runner = site.runner("r1");
+    for number in pulls {
+        site.wait_until_merged(number).await;
+    }
+}
+
 /// `scripts/kill.py` kills the server at random moments under load and looks from outside at what must hold; its head says how to run it longer.
 #[test]
 fn twenty_kills_lose_nothing() {
