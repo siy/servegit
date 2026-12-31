@@ -1,10 +1,12 @@
 //! The merge queue. A group of approved PRs becomes one commit per PR on top of each other; only the last commit is built.
 //! Green: the branch moves over the whole group. Red: every member's group limit is halved, so the halves are built next
-//! (beside each other when two groups may be in flight), until the culprit is alone and leaves the queue.
+//! (beside each other when two groups may be in flight), until the culprit is alone and leaves the queue. A PR that a
+//! compiler error names leaves at once; a group red only in tests known as unreliable is built once more.
 //! What a group is and what its PRs are changes in ONE transaction, always (`close_group_tx`, `finalize_land_op_committed`).
 
 use crate::db::{insert_event_tx, now_ms};
 use crate::error::{AppError, AppResult};
+use crate::flaky::compile_suspect;
 use crate::git::{self, RefUpdate};
 use crate::merge::{self, MergeOutcome};
 use crate::service::AppState;
@@ -226,9 +228,18 @@ impl AppState {
             match job.as_ref().map(|j| j.state) {
                 Some(JobState::Passed) => return self.land_group_locked(repo, root).await.map(|()| true),
                 Some(JobState::Failed) => {
-                    let details = job.and_then(|j| j.result).and_then(|r| serde_json::to_value(r).ok()).unwrap_or_default();
-                    let culprit = (root.pr_specs.len() == 1).then(|| (root.pr_specs[0].number, &details));
-                    self.close_group(repo, root.id, "failed", "check_failed", true, culprit)?;
+                    let result = job.and_then(|j| j.result);
+                    if let (Some(job_id), Some(r)) = (root.job_id, &result) {
+                        if let Some(excused) = self.only_flaky_tests_failed(root, r)? {
+                            if self.build_once_more(repo, root, job_id, &excused)? {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    let alone = (root.pr_specs.len() == 1).then(|| root.pr_specs[0].number);
+                    let suspect = alone.or_else(|| compile_suspect(root, result.as_ref()?));
+                    let details = result.and_then(|r| serde_json::to_value(r).ok()).unwrap_or_default();
+                    self.close_group(repo, root.id, "failed", "check_failed", true, suspect.map(|n| (n, &details)))?;
                     return Ok(true);
                 }
                 None | Some(JobState::InfraError | JobState::Cancelled) => {
@@ -244,6 +255,34 @@ impl AppState {
         self.refresh_waiting_locked(repo, branch).await?;
         let base = groups.last().map_or(live, |b| b.head_oid.clone());
         self.start_group_locked(repo, branch, groups.last().map(|b| b.id), &base).await
+    }
+
+    /// The same commit gets a second build, and no third: the copy of the job says what it is. False: it was the second.
+    fn build_once_more(&self, repo: &Repo, group: &QueueBatch, job_id: i64, excused: &[i64]) -> AppResult<bool> {
+        let again = self.db.with_immediate_tx(|tx| {
+            let now = now_ms();
+            let new = tx.execute(
+                "INSERT INTO jobs (repo_id, kind, requested_by, pr_id, priority, profile, base_oid, head_oid, variants_json, supersede_key,
+                                   state, attempt, max_attempts, meta_json, created_at)
+                 SELECT repo_id, kind, requested_by, pr_id, priority, profile, base_oid, head_oid, variants_json, supersede_key,
+                        'queued', 0, max_attempts, json_set(meta_json, '$.second_build_of', id), ?1
+                 FROM jobs WHERE id = ?2 AND json_extract(meta_json, '$.second_build_of') IS NULL",
+                params![now, job_id],
+            )?;
+            if new == 0 {
+                return Ok(false);
+            }
+            let second = tx.last_insert_rowid();
+            tx.execute("UPDATE queue_batches SET job_id = ?1, updated_at = ?2 WHERE id = ?3", params![second, now, group.id])?;
+            for id in excused {
+                tx.execute("UPDATE flaky_tests SET hit_count = hit_count + 1 WHERE id = ?1", params![id])?;
+            }
+            insert_event_tx(tx, Some(repo.id), None, "queue.flaky_retry", "queue_batch", &group.id.to_string(),
+                &json!({ "batch_id": group.id, "job_id": second }))?;
+            Ok(true)
+        })?;
+        self.notify_events();
+        Ok(again)
     }
 
     fn close_group(&self, repo: &Repo, id: i64, state: &str, reason: &str, red: bool, culprit: Option<(i64, &Value)>) -> AppResult<()> {

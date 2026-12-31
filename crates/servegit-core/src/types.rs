@@ -923,17 +923,6 @@ pub struct LandPrSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LandBranchRequest {
-    pub branch: String,
-    pub expected_old_oid: String,
-    pub target_oid: String,
-    #[serde(default)]
-    pub merged_prs: Vec<LandPrSpec>,
-    #[serde(default)]
-    pub allow_non_ff: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LandBranchResponse {
     pub branch: String,
     pub old_oid: String,

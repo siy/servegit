@@ -58,6 +58,10 @@ pub fn router(state: AppState) -> Router {
             post(dequeue_pr),
         )
         .route("/api/v1/repos/{org}/{repo}/queue", get(get_queue_status))
+        .route(
+            "/api/v1/repos/{org}/{repo}/flaky-tests",
+            post(upsert_flaky_test).get(list_flaky_tests),
+        )
         // Issues (Milestone 4)
         .route(
             "/api/v1/repos/{org}/{repo}/issues",
@@ -692,7 +696,31 @@ async fn get_queue_status(
     Ok(Json(status))
 }
 
+async fn upsert_flaky_test(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name)): Path<(String, String)>,
+    Json(req): Json<CreateFlakyTestRequest>,
+) -> AppResult<(StatusCode, Json<FlakyTestEntry>)> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    // Require Land or Admin role so ordinary agents cannot waive flaky tests arbitrarily (H8).
+    state.require_repo_access(&auth, repo.id, TokenScope::RepoWrite, RepoRole::can_land)?;
+    let entry = state.upsert_flaky_test(&auth.principal, &repo, req)?;
+    Ok((StatusCode::CREATED, Json(entry)))
+}
 
+async fn list_flaky_tests(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name)): Path<(String, String)>,
+) -> AppResult<Json<Vec<FlakyTestEntry>>> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::RepoRead, RepoRole::can_read)?;
+    let items = state.list_flaky_tests(repo.id)?;
+    Ok(Json(items))
+}
 
 // ---------------------------------------------------------------------------
 // Per-Repo Issues (Milestone 4)
