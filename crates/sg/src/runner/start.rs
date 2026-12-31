@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const POLL: Duration = Duration::from_secs(2);
 const BEAT: Duration = Duration::from_secs(10);
-const ANSWER: Duration = Duration::from_secs(30);
+pub const ANSWER: Duration = Duration::from_secs(30);
 const UPLOAD: Duration = Duration::from_secs(300);
 const GIT_LIMIT: Duration = Duration::from_secs(1800);
 /// After a fault; twice as long after each more in a row.
@@ -154,15 +154,7 @@ pub fn start(cmd: RunnerCmd, repo: Option<String>) -> Result<(), CliErr> {
     let cache = cache.map(|path| kept_folder(path, user.as_ref())).transpose()?;
     listen_to_signals()?;
 
-    // Quoted for the shell in which git starts it.
-    let key = ssh_key.to_string_lossy().replace('\'', r"'\''");
-    let mut ssh = std::env::var_os("GIT_SSH_COMMAND").unwrap_or("ssh".into());
-    ssh.push(format!(" -o IdentitiesOnly=yes -i '{key}'"));
-    let known = folder.join(KNOWN_HOSTS);
-    if known.exists() {
-        let known = real(known)?.to_string_lossy().replace('\'', r"'\''");
-        ssh.push(format!(" -o HostKeyAlias={HOST_ALIAS} -o 'UserKnownHostsFile=\"{known}\"'"));
-    }
+    let ssh = ssh_with_key(&folder, &ssh_key)?;
     let http = reqwest::blocking::Client::builder().build().map_err(|e| CliErr::generic(e.to_string()))?;
     let runner = Runner {
         server: Server { http, url: server.trim_end_matches('/').into(), token },
@@ -180,6 +172,21 @@ pub fn start(cmd: RunnerCmd, repo: Option<String>) -> Result<(), CliErr> {
     println!("runner {} for {} at {}", runner.name, runner.repo.as_deref().unwrap_or("every repository"), runner.server.url);
     runner.serve();
     Ok(())
+}
+
+/// The ssh of git with the key of the runner, and the server known by its key, if the folder has that.
+pub fn ssh_with_key(folder: &Path, key: &Path) -> Result<OsString, CliErr> {
+    // Quoted for the shell in which git starts it.
+    let key = key.to_string_lossy().replace('\'', r"'\''");
+    let mut ssh = std::env::var_os("GIT_SSH_COMMAND").unwrap_or("ssh".into());
+    ssh.push(format!(" -o IdentitiesOnly=yes -i '{key}'"));
+    let known = folder.join(KNOWN_HOSTS);
+    if known.exists() {
+        let known = known.canonicalize().map_err(|e| CliErr::generic(format!("{}: {e}", known.display())))?;
+        let known = known.to_string_lossy().replace('\'', r"'\''");
+        ssh.push(format!(" -o HostKeyAlias={HOST_ALIAS} -o 'UserKnownHostsFile=\"{known}\"'"));
+    }
+    Ok(ssh)
 }
 
 /// From here on the signals wait for this thread, and interrupt nothing. A keeper gives them back to its build.

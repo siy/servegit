@@ -463,6 +463,27 @@ enum RunnerCmd {
         #[arg(last = true, required = true)]
         command: Vec<OsString>,
     },
+    /// Make this machine a builder, under systemd: users, units, and as many runners as --places says (Linux, root)
+    ///
+    /// Type the same line again to repair or update it, or with another number of places. If something has to change, the
+    /// running builds end first, with their verdict; if nothing has, nothing happens.
+    #[command(verbatim_doc_comment)]
+    Install {
+        /// The folder of `sg runner add`, which is moved to /etc/servegit-runner; without it that one is used
+        folder: Option<PathBuf>,
+        /// How many builds at the same moment. Each place gets an equal share of nine tenths of the memory at most
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=90))]
+        places: u16,
+        /// What builds a commit, see `sg runner start --help`
+        #[arg(last = true, default_values = ["sh", "ci/build.sh"])]
+        command: Vec<String>,
+    },
+    /// Take away what `install` has made, when the running builds have ended (Linux, root)
+    Remove {
+        /// Do not wait: running builds are stopped, and their jobs go back into the row
+        #[arg(long)]
+        now: bool,
+    },
     /// For the runner itself: run one program of a build and end whatever it started
     #[command(hide = true)]
     Keep {
@@ -819,7 +840,7 @@ fn main() {
     let json_mode = cli.json;
 
     let done = match cli.command {
-        Commands::Runner { cmd: cmd @ (RunnerCmd::Start { .. } | RunnerCmd::Keep { .. }) } => runner::run(cmd, cli.repo),
+        Commands::Runner { cmd } if !matches!(cmd, RunnerCmd::Add { .. }) => runner::run(cmd, cli.repo),
         _ => tokio::runtime::Runtime::new().expect("threads for the client").block_on(run(cli)),
     };
     if let Err(err) = done {

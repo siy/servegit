@@ -1,6 +1,8 @@
 //! `sg runner add`: all that a new runner needs, in one folder that only its owner can read. `sg runner start` runs it.
 
 #[cfg(target_os = "linux")]
+mod install;
+#[cfg(target_os = "linux")]
 mod keeper;
 #[cfg(target_os = "linux")]
 mod start;
@@ -35,13 +37,15 @@ impl Settings {
     }
 }
 
-/// `start` and `keep`: they need no server at once, and no second thread may be there yet.
+/// All but `add`: they need no server at once, and no second thread may be there yet.
 #[cfg(target_os = "linux")]
 pub fn run(cmd: RunnerCmd, repo: Option<String>) -> Result<(), CliErr> {
     match cmd {
         RunnerCmd::Keep { limit, log, build_user, command } => {
             keeper::keep(std::time::Duration::from_secs(limit), &log, build_user.as_deref(), &command)
         }
+        RunnerCmd::Install { folder, places, command } => install::install(folder, places, &command),
+        RunnerCmd::Remove { now } => install::remove(now),
         start => start::start(start, repo),
     }
 }

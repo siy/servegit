@@ -1,0 +1,407 @@
+//! `sg runner install` and `sg runner remove`: the places of a build machine under systemd. What keeps a build away from
+//! the token is checked by `sg runner start` at each start of a place, and not here.
+
+use super::start::{ANSWER, ssh_with_key};
+use super::{KNOWN_HOSTS, Settings};
+use crate::*;
+use nix::sys::stat::{Mode, umask};
+use nix::unistd::{User, geteuid};
+use std::collections::BTreeSet;
+use std::io::ErrorKind::NotFound;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, chown};
+use std::path::Path;
+use std::thread::sleep;
+use std::time::Duration;
+
+const ACCESS: &str = "/etc/servegit-runner";
+const WORK: &str = "/var/lib/servegit-runner";
+const UNITS: &str = "/etc/systemd/system";
+const UNIT: &str = "servegit-runner@";
+const ALL_UNITS: &str = "servegit-runner@*";
+const PROGRAM: &str = "/usr/local/bin/sg";
+/// In the account of each user made here: `remove` deletes no other one.
+const MARK: &str = "servegit build user";
+
+pub fn install(folder: Option<PathBuf>, places: u16, command: &[String]) -> Result<(), CliErr> {
+    of_this_machine()?;
+    for (program, version, package) in [("git", "--version", "git"), ("ssh", "-V", "openssh-client")] {
+        if Command::new(program).arg(version).output().is_err() {
+            return Err(CliErr::generic(format!("{program} is not installed (Debian: apt-get install {package})")));
+        }
+    }
+    let new_access = folder.map(|from| Access::read(&from).map(|access| (from, access))).transpose()?;
+    let new_access = new_access.filter(|(from, _)| from.canonicalize().ok() != Path::new(ACCESS).canonicalize().ok());
+    if new_access.is_none() {
+        Access::read(Path::new(ACCESS))?;
+    }
+    let own = std::env::current_exe().map_err(|e| at("/proc/self/exe", e))?;
+    // A program in a folder of somebody else must not become one that root starts.
+    let program = if own.starts_with("/usr") { own.clone() } else { PROGRAM.into() };
+    let new_program = own != program && std::fs::read(&own).ok() != std::fs::read(&program).ok();
+    let unit = unit(&program, places, command);
+    let unit_file = Path::new(UNITS).join(format!("{UNIT}.service"));
+    let new_unit = std::fs::read_to_string(&unit_file).ok().as_ref() != Some(&unit);
+
+    let ours = our_users()?;
+    let mut new_users = Vec::new();
+    for name in (1..=places).map(user) {
+        match User::from_name(&name).map_err(|e| at(&name, e.into()))? {
+            None => new_users.push(name),
+            Some(_) if ours.contains(&name) => {}
+            Some(_) => {
+                return Err(CliErr::generic(format!(
+                    "there is a user {name} already, and builds end every process of their user. If it is there for builds only: usermod -c '{MARK}' {name}"
+                )));
+            }
+        }
+    }
+
+    // Before anything changes the running builds end with their verdict, on every place that the change is about.
+    let wanted: BTreeSet<String> = (1..=places).map(place).collect();
+    let present = present_places()?;
+    let all_new = new_access.is_some() || new_program || new_unit;
+    let ending: Vec<String> = present.iter().filter(|name| all_new || !wanted.contains(*name)).cloned().collect();
+    end(&ending, false)?;
+
+    umask(Mode::from_bits_truncate(0o022));
+    let mut changed = Vec::new();
+    if let Some((from, access)) = &new_access {
+        access.write()?;
+        std::fs::remove_dir_all(from).map_err(|e| at(&from.display().to_string(), e))?;
+        changed.push(format!("{ACCESS} (moved from {})", from.display()));
+    }
+    if only_for_root()? {
+        changed.push(format!("the access rights of {ACCESS}"));
+    }
+    if new_program {
+        let beside = format!("{PROGRAM}.new"); // a program that runs cannot be written to, only replaced
+        std::fs::copy(&own, &beside).map_err(|e| at(&beside, e))?;
+        chown(&beside, Some(0), Some(0)).map_err(|e| at(&beside, e))?;
+        std::fs::set_permissions(&beside, std::fs::Permissions::from_mode(0o755)).map_err(|e| at(&beside, e))?;
+        std::fs::rename(&beside, PROGRAM).map_err(|e| at(PROGRAM, e))?;
+        changed.push(PROGRAM.into());
+    }
+    if new_unit {
+        std::fs::write(&unit_file, &unit).map_err(|e| at(&unit_file.display().to_string(), e))?;
+        changed.push(unit_file.display().to_string());
+    }
+    systemctl(&["daemon-reload"], &[])?;
+    for name in &new_users {
+        let no_home = ["--system", "--no-create-home", "--home-dir", "/nonexistent", "--shell", "/usr/sbin/nologin"];
+        done(Command::new("useradd").args(no_home).args(["--comment", MARK, name]))?;
+        changed.push(format!("user {name}"));
+    }
+    for name in ours.iter().filter(|name| !wanted.contains(&place_of(name))) {
+        changed.push(format!("{name} is gone"));
+        remove_user(name)?;
+    }
+    for name in &wanted {
+        if !is(name, "is-enabled") || !is(name, "is-active") {
+            systemctl(&["enable", "--quiet"], std::slice::from_ref(name))?;
+            systemctl(&["restart"], std::slice::from_ref(name))?;
+            changed.push(format!("{name} started"));
+        }
+    }
+
+    match changed.is_empty() {
+        true => println!("Nothing to change"),
+        false => println!("Changed: {}", changed.join(", ")),
+    }
+    sleep(Duration::from_secs(2)); // the checks of `sg runner start` need less
+    if let Some(name) = wanted.iter().find(|name| !is(name, "is-active")) {
+        return Err(CliErr::generic(format!("{name} does not stay up: {}\nThen type the same line again", last_word(name))));
+    }
+    println!("{places} places run, {} to {}, each with its own build user; each build runs: {}", place(1), place(places), command.join(" "));
+    let settings = Settings::read(Path::new(ACCESS))?;
+    ask_server(&settings)?;
+    println!(
+        "Server and git let them in: they take jobs of {}\nLook: sg job list, and here journalctl -fu '{ALL_UNITS}'\n\
+        The same line again repairs or updates; sg runner remove takes all of it away",
+        settings.repo.as_deref().unwrap_or("every repository")
+    );
+    Ok(())
+}
+
+pub fn remove(now: bool) -> Result<(), CliErr> {
+    of_this_machine()?;
+    let name = Settings::read(Path::new(ACCESS)).ok().and_then(|settings| settings.name);
+    let places: Vec<String> = present_places()?.into_iter().collect();
+    end(&places, now)?;
+    let mut removed = places.clone();
+    // The unit, and what `systemctl edit` has put beside it.
+    for entry in std::fs::read_dir(UNITS).map_err(|e| at(UNITS, e))?.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(UNIT) {
+            removed.extend(gone(&entry.path())?);
+        }
+    }
+    systemctl(&["daemon-reload"], &[])?;
+    let _ = systemctl(&["reset-failed"], &places); // an error if none of them has failed
+    for name in our_users()? {
+        remove_user(&name)?;
+        removed.push(format!("user {name}"));
+    }
+    removed.extend(gone(Path::new(WORK))?);
+    removed.extend(gone(Path::new(ACCESS))?);
+    if removed.is_empty() {
+        println!("There is no runner of `sg runner install` on this machine");
+        return Ok(());
+    }
+    println!(
+        "Removed: {}\nLeft: {PROGRAM}, git, and what the runners wrote into the journal\n\
+        The server still knows the runner. There, as an admin: sg principal disable {}",
+        removed.join(", "),
+        name.as_deref().unwrap_or("NAME")
+    );
+    Ok(())
+}
+
+fn at(what: &str, e: std::io::Error) -> CliErr {
+    CliErr::generic(format!("{what}: {e}"))
+}
+
+fn of_this_machine() -> Result<(), CliErr> {
+    if !Path::new("/run/systemd/system").exists() {
+        return Err(CliErr::generic("this machine does not run systemd; docs/runner.md says how to start runners without it"));
+    }
+    if !geteuid().is_root() {
+        return Err(CliErr::generic("only root can do this: sudo sg runner ..."));
+    }
+    Ok(())
+}
+
+/// The files of `sg runner add`.
+struct Access(Vec<(&'static str, Vec<u8>)>);
+
+impl Access {
+    fn read(folder: &Path) -> Result<Self, CliErr> {
+        let mut files = Vec::new();
+        for (name, needed) in [("runner.toml", true), ("token", true), ("key", true), ("key.pub", false), (KNOWN_HOSTS, false)] {
+            match std::fs::read(folder.join(name)) {
+                Ok(text) => files.push((name, text)),
+                Err(e) if e.kind() == NotFound && !needed => {}
+                Err(e) => {
+                    return Err(CliErr::usage(format!(
+                        "{}: {e}. The folder comes from `sg runner add`, which an admin of the server runs", folder.join(name).display()
+                    )));
+                }
+            }
+        }
+        Ok(Self(files))
+    }
+
+    fn write(&self) -> Result<(), CliErr> {
+        let new = PathBuf::from(format!("{ACCESS}.new"));
+        gone(&new)?;
+        std::fs::DirBuilder::new().mode(0o700).create(&new).map_err(|e| at(ACCESS, e))?;
+        for (name, text) in &self.0 {
+            let made = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(new.join(name));
+            made.and_then(|mut file| file.write_all(text)).map_err(|e| at(name, e))?;
+        }
+        gone(Path::new(ACCESS))?;
+        std::fs::rename(&new, ACCESS).map_err(|e| at(ACCESS, e))
+    }
+}
+
+/// Says whether something had to be changed for it.
+fn only_for_root() -> Result<bool, CliErr> {
+    let mut changed = false;
+    let inside = std::fs::read_dir(ACCESS).map_err(|e| at(ACCESS, e))?.flatten().map(|entry| entry.path());
+    for path in std::iter::once(PathBuf::from(ACCESS)).chain(inside) {
+        let failed = |e| at(&path.display().to_string(), e);
+        let found = path.symlink_metadata().map_err(failed)?;
+        if found.is_symlink() {
+            continue;
+        }
+        if found.uid() != 0 || found.mode() & 0o077 != 0 {
+            chown(&path, Some(0), Some(0)).map_err(failed)?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(found.mode() & 0o700)).map_err(failed)?;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+fn user(number: u16) -> String {
+    format!("build{number}")
+}
+
+fn place(number: u16) -> String {
+    format!("{UNIT}{number}.service")
+}
+
+fn place_of(user: &str) -> String {
+    format!("{UNIT}{}.service", user.trim_start_matches("build"))
+}
+
+fn our_users() -> Result<BTreeSet<String>, CliErr> {
+    let accounts = std::fs::read_to_string("/etc/passwd").map_err(|e| at("/etc/passwd", e))?;
+    let ours = |line: &str| {
+        let fields: Vec<&str> = line.split(':').collect();
+        let number = fields[0].strip_prefix("build")?;
+        (number.parse::<u16>().is_ok() && *fields.get(4)? == MARK).then(|| fields[0].to_string())
+    };
+    Ok(accounts.lines().filter_map(ours).collect())
+}
+
+fn remove_user(name: &str) -> Result<(), CliErr> {
+    done(Command::new("userdel").arg(name))?;
+    gone(&Path::new(WORK).join(name.trim_start_matches("build"))).map(|_| ())
+}
+
+fn gone(path: &Path) -> Result<Option<String>, CliErr> {
+    let removed = match path.symlink_metadata() {
+        Ok(found) if found.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) if e.kind() == NotFound => return Ok(None),
+        Err(e) => Err(e),
+    };
+    removed.map_err(|e| at(&path.display().to_string(), e))?;
+    Ok(Some(path.display().to_string()))
+}
+
+/// All places that systemd knows of or would start with the machine, whatever their number.
+fn present_places() -> Result<BTreeSet<String>, CliErr> {
+    let listed = systemctl(&["list-units", "--all", "--full", "--plain", "--no-legend", ALL_UNITS], &[])?;
+    let mut names: BTreeSet<String> = listed.lines().filter_map(|line| line.split_whitespace().next()).map(String::from).collect();
+    if let Ok(started) = std::fs::read_dir(Path::new(UNITS).join("multi-user.target.wants")) {
+        names.extend(started.flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()));
+    }
+    names.retain(|name| name.starts_with(UNIT));
+    Ok(names)
+}
+
+/// The places take no new job and are not started again; their builds end with their verdict, or `now` without one.
+fn end(places: &[String], now: bool) -> Result<(), CliErr> {
+    if places.is_empty() {
+        return Ok(());
+    }
+    systemctl(&["disable", "--quiet"], places)?;
+    let mut waited = 0;
+    while !now {
+        let running: Vec<String> = places.iter().filter(|name| is(name, "is-active")).cloned().collect();
+        if running.is_empty() {
+            break;
+        }
+        // Again each time: one that was just starting did not hear it. It ends between two looks.
+        let _ = systemctl(&["kill", "--kill-whom=main", "--signal=USR1"], &running);
+        if waited == 5 {
+            println!("Waiting for the builds of {} places to end with their verdict; `sg runner remove --now` does not wait", running.len());
+        }
+        sleep(Duration::from_secs(1));
+        waited += 1;
+    }
+    systemctl(&["stop"], places).map(|_| ())
+}
+
+fn is(place: &str, state: &str) -> bool {
+    Command::new("systemctl").args([state, "--quiet", place]).status().is_ok_and(|end| end.success())
+}
+
+fn systemctl(what: &[&str], places: &[String]) -> Result<String, CliErr> {
+    done(Command::new("systemctl").args(what).args(places))
+}
+
+fn done(command: &mut Command) -> Result<String, CliErr> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let out = command.output().map_err(|e| at(&program, e))?;
+    match out.status.success() {
+        true => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        false => Err(CliErr::generic(format!("{program}: {}", String::from_utf8_lossy(&out.stderr).trim()))),
+    }
+}
+
+/// What the runner itself said last, without the words of systemd about it.
+fn last_word(place: &str) -> String {
+    let said = done(Command::new("journalctl").args(["-n1", "-ocat", &format!("_SYSTEMD_UNIT={place}")]));
+    said.map(|text| text.trim().to_string()).unwrap_or_else(|e| e.message)
+}
+
+/// A runner waits without end for a server that is away. Whoever sets it up wants to know now.
+fn ask_server(settings: &Settings) -> Result<(), CliErr> {
+    let folder = Path::new(ACCESS);
+    let no = |what: &str, why: String| {
+        Err(CliErr::generic(format!("But they get no work, {what}: {why}\nThey go on asking. The addresses are in {ACCESS}/runner.toml")))
+    };
+    let (Some(server), Some(git)) = (&settings.server, &settings.git) else {
+        return no("an address is missing", "server or git".into());
+    };
+    let token = std::fs::read_to_string(folder.join("token")).map_err(|e| at("token", e))?;
+    let http = reqwest::blocking::Client::builder().timeout(ANSWER).build().map_err(|e| CliErr::generic(e.to_string()))?;
+    let url = format!("{}/api/v1/principals/me", server.trim_end_matches('/'));
+    match http.get(&url).bearer_auth(token.trim()).send() {
+        Ok(answer) if answer.status().is_success() => {}
+        Ok(answer) => return no("the server refuses their token", format!("{server} says {}", answer.status())),
+        Err(e) => return no("the server does not answer", e.to_string()),
+    }
+    let Some(repo) = &settings.repo else { return Ok(()) };
+    let mut ssh = ssh_with_key(folder, &folder.join("key"))?;
+    ssh.push(" -o BatchMode=yes -o ConnectTimeout=10");
+    let mut git_asks = Command::new("git");
+    git_asks.args(["ls-remote", "-q", &format!("{}/{repo}.git", git.trim_end_matches('/')), "HEAD"]);
+    git_asks.env("GIT_SSH_COMMAND", ssh).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null");
+    match done(&mut git_asks) {
+        Ok(_) => Ok(()),
+        Err(e) => no(&format!("git cannot read {git}"), e.message.lines().next().unwrap_or_default().into()),
+    }
+}
+
+/// The limits hold for a runner and its build together. The places share nine tenths of the memory.
+fn unit(program: &Path, places: u16, command: &[String]) -> String {
+    let command: Vec<String> = command.iter().map(|word| quoted(word)).collect();
+    format!(
+        "# Written by `sg runner install`, which replaces it. Settings of your own: systemctl edit {UNIT}.service
+[Unit]
+Description=servegit runner %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart={} runner start {ACCESS} --name %H-%i --work {WORK}/%i --build-user build%i -- {}
+Restart=on-failure
+RestartSec=10
+# Only the runner gets the signal; it ends its build, which has ten seconds for it.
+KillMode=mixed
+TimeoutStopSec=30
+PrivateTmp=yes
+MemoryMax={}%
+# A build that takes all the memory ends alone, and not the runner with it.
+OOMPolicy=continue
+TasksMax=4000
+
+[Install]
+WantedBy=multi-user.target
+",
+        program.display(),
+        command.join(" "),
+        (90 / places).max(1)
+    )
+}
+
+/// One word for ExecStart, in which systemd replaces nothing.
+fn quoted(word: &str) -> String {
+    let mut text = String::from("\"");
+    for c in word.chars() {
+        match c {
+            '\\' => text.push_str(r"\\"),
+            '"' => text.push_str("\\\""),
+            '\n' => text.push_str(r"\n"),
+            '%' => text.push_str("%%"),
+            '$' => text.push_str("$$"),
+            c => text.push(c),
+        }
+    }
+    text + "\""
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_unit_hands_each_word_of_the_command_on_as_it_is() {
+        let words = ["sh", "-c", "echo \"$HOME\" 100% \\ ;\nend"].map(String::from);
+        let unit = unit(Path::new(PROGRAM), 4, &words);
+        assert!(unit.contains(" -- \"sh\" \"-c\" \"echo \\\"$$HOME\\\" 100%% \\\\ ;\\nend\"\n"), "{unit}");
+        assert!(unit.contains("MemoryMax=22%\n"), "{unit}");
+    }
+}
