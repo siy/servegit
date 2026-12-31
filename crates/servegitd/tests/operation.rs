@@ -1739,8 +1739,11 @@ async fn a_start_removes_what_killed_git_processes_left() {
         while leftovers(&site).is_empty() {
             assert!(start.elapsed() < Duration::from_secs(20) && !push.is_finished(), "no push seen at work");
         }
+        // Held first: a git that hears of the server's end clears up and is gone before it can be killed.
+        let every_git = |signal: &str| ok(Command::new("pkill").args([signal, "-f"]).arg(site.repo()).output().unwrap());
+        every_git("-STOP");
         site.signal(libc::SIGKILL);
-        ok(Command::new("pkill").args(["-9", "-f"]).arg(site.repo()).output().unwrap());
+        every_git("-KILL");
         assert!(!push.join().unwrap().status.success());
     });
     site.wait_for_end().await;
