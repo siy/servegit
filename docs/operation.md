@@ -271,8 +271,8 @@ within that hour does it at once. Git's own maintenance is switched off; do not 
 
 ## After a crash
 
-Start it again; there is nothing to repair by hand. Before it takes connections, it removes locks that git left behind
-and completes or drops the landing that was under way, by looking where the branch stands. Within
+Start it again; there is nothing to repair by hand. Before it takes connections, it removes the locks and
+half-received pushes that git left behind, and completes or drops the landing that was under way, by looking where the branch stands. Within
 `reconcile_interval_secs` it frees the PRs of a group that had ended half way.
 
 - **It refuses to start while a git process still works on its repositories.** Those end by themselves in moments. Let
