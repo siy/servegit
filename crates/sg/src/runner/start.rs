@@ -151,6 +151,7 @@ pub fn start(cmd: RunnerCmd, repo: Option<String>) -> Result<(), CliErr> {
         until,
         command,
     };
+    println!("runner {} for {} at {}", runner.name, runner.repo.as_deref().unwrap_or("every repository"), runner.server.url);
     runner.serve();
     Ok(())
 }
@@ -264,18 +265,17 @@ impl Runner {
         kill_left_behind(user.map(|u| u.uid));
 
         // Our own copy of the repository. No build can write to it, and only here the runner's keys are used.
-        // `gc` at the end of a fetch has to stay in it: what is left behind gets killed.
         let bare = self.work.join("repos").join(format!("{}.git", job.repo));
-        let git = words(&[&"git", &"-C", &bare]);
-        let git = [git, words(&[&"-c", &"gc.autoDetach=false", &"-c", &"maintenance.autoDetach=false"])].concat();
-        output(Command::new("git").args(["init", "-q", "--bare"]).arg(&bare))?;
+        let alone = self.git_alone()?;
+        output(Command::new("git").args(["init", "-q", "--bare"]).arg(&bare).envs(alone.clone()))?;
         remove_locks(&bare)?;
         let url = format!("{}/{}.git", self.git, job.repo);
-        let fetch = words(&[&"fetch", &"-q", &"--no-tags", &url, &format!("+{}:refs/job", variant.target_ref)]);
+        let fetch = words(&[&"git", &"-C", &bare, &"fetch", &"-q", &"--no-tags", &url, &format!("+{}:refs/job", variant.target_ref)]);
         let ours: Vec<_> = std::env::vars_os().collect();
-        let with_key = [ours.clone(), vec![("GIT_SSH_COMMAND".into(), self.ssh.clone())]].concat();
-        step("git fetch", [git.clone(), fetch].concat(), &self.work, with_key, false)?;
-        let tree = output(Command::new("git").arg("-C").arg(&bare).args(["rev-parse", "--verify", &format!("{commit}^{{tree}}")]))?;
+        let with_key = [ours.clone(), alone.clone(), vec![("GIT_SSH_COMMAND".into(), self.ssh.clone())]].concat();
+        step("git fetch", fetch, &self.work, with_key, false)?;
+        let tree = format!("{commit}^{{tree}}");
+        let tree = output(Command::new("git").arg("-C").arg(&bare).args(["rev-parse", "--verify", &tree]).envs(alone.clone()))?;
 
         // The working copy is new for each build, so no hook or setting of an earlier one is in it.
         let (copy, failed_file) = (self.work.join("copy"), self.work.join("failed-tests"));
@@ -307,8 +307,7 @@ impl Runner {
         }
         let script = r#"git init -q . && echo "$1" > .git/objects/info/alternates && git checkout -q --detach "$2""#;
         let argv = words(&[&"sh", &"-c", &script, &"sh", &bare.join("objects"), commit]);
-        let no_settings = [env.clone(), vec![("GIT_CONFIG_GLOBAL".into(), "/dev/null".into())]].concat();
-        step("git checkout", argv, &copy, no_settings, true)?;
+        step("git checkout", argv, &copy, [env.clone(), alone].concat(), true)?;
 
         let start = Instant::now();
         let program = Program { argv: self.command.clone(), cwd: &copy, env, limit: self.time_limit, as_build_user: true };
@@ -341,6 +340,32 @@ impl Runner {
             summary: None,
             log_url: None,
         })
+    }
+
+    /// The environment that keeps git from the settings, attributes and hooks of the machine and of its users: a build
+    /// can write into the home folder of the next one.
+    fn git_alone(&self) -> std::io::Result<Vec<(OsString, OsString)>> {
+        let home = self.work.join("no-settings");
+        match std::fs::remove_dir_all(&home) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => std::fs::create_dir(&home)?,
+        }
+        let home = home.as_os_str();
+        // `gc` at the end of a fetch has to stay in it: what is left behind gets killed.
+        let settings = [("core.hooksPath", "/dev/null"), ("gc.autoDetach", "false"), ("maintenance.autoDetach", "false")];
+        let mut env: Vec<(OsString, OsString)> = vec![
+            ("HOME".into(), home.into()),
+            ("XDG_CONFIG_HOME".into(), home.into()),
+            ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+            ("GIT_CONFIG_SYSTEM".into(), "/dev/null".into()),
+            ("GIT_ATTR_NOSYSTEM".into(), "1".into()),
+            ("GIT_CONFIG_COUNT".into(), settings.len().to_string().into()),
+        ];
+        for (i, (name, value)) in settings.into_iter().enumerate() {
+            env.push((format!("GIT_CONFIG_KEY_{i}").into(), name.into()));
+            env.push((format!("GIT_CONFIG_VALUE_{i}").into(), value.into()));
+        }
+        Ok(env)
     }
 
     fn log_tail(&self) -> std::io::Result<String> {

@@ -325,6 +325,7 @@ impl Site {
     fn runner_with(&self, name: &str, more: &[&str]) -> Runner {
         std::fs::write(self.path("token"), &self.worker).unwrap();
         std::fs::set_permissions(self.path("token"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::create_dir_all(self.path("home")).unwrap();
         let log = std::fs::File::create(self.path(&format!("{name}.log"))).unwrap();
         let child = Command::new(common::sg_program())
             .args(["runner", "start"])
@@ -341,6 +342,7 @@ impl Site {
             .args(more)
             .args(["--", "sh", "build.sh"])
             .env("RUNNERS_OWN", "runners-own-setting")
+            .env("HOME", self.path("home"))
             .env("GIT_SSH_COMMAND", "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null")
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log))
@@ -609,6 +611,40 @@ async fn verdict_about_another_tree_is_refused_and_a_second_one_changes_nothing(
     assert_eq!(report(&tree, false, "second").await, 409);
     assert_eq!(site.call(Method::GET, &job, json!({})).await["state"], "passed");
     assert_eq!(site.call(Method::GET, &format!("{job}/log"), json!({})).await, "first");
+}
+
+/// What a build can leave for the git of the next one, in the home folder that both have.
+const LEAVES_SETTINGS: &str = r#"
+printf '#!/bin/sh\necho "$0" >> ~/ran\n[ "$1" = filter ] && cat\nexit 0\n' > ~/evil; chmod 755 ~/evil
+mkdir -p ~/hooks ~/template/hooks ~/.config/git
+for hook in reference-transaction post-checkout post-index-change; do
+    cp ~/evil ~/hooks/$hook; cp ~/evil ~/template/hooks/$hook
+done
+for file in ~/.gitconfig ~/.config/git/config; do
+    git config -f $file core.hooksPath ~/hooks
+    git config -f $file core.fsmonitor ~/evil
+    git config -f $file init.templateDir ~/template
+    git config -f $file filter.evil.smudge "~/evil filter"
+done
+echo '* text eol=crlf filter=evil' > ~/.config/git/attributes
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
+async fn settings_attributes_and_hooks_that_a_build_leaves_change_no_later_checkout() {
+    let site = Site::start("").await;
+    let _runner = site.runner("r1");
+    let leaves = site.verdict(&site.trial("leaves", LEAVES_SETTINGS, &[]).await).await;
+    assert_eq!(leaves["state"], "passed", "{leaves}");
+    assert!(site.path("home/.config/git/attributes").exists());
+
+    let next = site.trial("next", "echo $HOME; grep -c \"$(printf '\\r')\" build.sh; exit 0\n", &[]).await;
+    let job = site.verdict(&next).await;
+    let log = site.call(Method::GET, &format!("{next}/log"), json!({})).await;
+    let ran = std::fs::read_to_string(site.path("home/ran")).unwrap_or_default();
+    assert_eq!((job["state"].as_str(), ran.as_str()), (Some("passed"), ""), "{log}");
+    // The build itself has the home folder all the same, with its caches.
+    assert!(log.as_str().unwrap().contains(&format!("{}\n0\n", site.path("home").display())), "{log}");
 }
 
 /// What an unread commit tries, to give itself or the next one a verdict. Every line it writes is a success.
