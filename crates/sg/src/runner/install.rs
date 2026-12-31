@@ -29,6 +29,8 @@ pub fn install(folder: Option<PathBuf>, places: u16, command: &[String]) -> Resu
             return Err(CliErr::generic(format!("{program} is not installed (Debian: apt-get install {package})")));
         }
     }
+    // The same line a second time: the first one has moved the folder.
+    let folder = folder.filter(|from| from.exists() || !Path::new(ACCESS).exists());
     let new_access = folder.map(|from| Access::read(&from).map(|access| (from, access))).transpose()?;
     let new_access = new_access.filter(|(from, _)| from.canonicalize().ok() != Path::new(ACCESS).canonicalize().ok());
     if new_access.is_none() {
@@ -99,7 +101,7 @@ pub fn install(folder: Option<PathBuf>, places: u16, command: &[String]) -> Resu
         if !is(name, "is-enabled") || !is(name, "is-active") {
             systemctl(&["enable", "--quiet"], std::slice::from_ref(name))?;
             systemctl(&["restart"], std::slice::from_ref(name))?;
-            changed.push(format!("{name} started"));
+            changed.push(format!("{} started", name.trim_end_matches(".service")));
         }
     }
 
@@ -111,7 +113,7 @@ pub fn install(folder: Option<PathBuf>, places: u16, command: &[String]) -> Resu
     if let Some(name) = wanted.iter().find(|name| !is(name, "is-active")) {
         return Err(CliErr::generic(format!("{name} does not stay up: {}\nThen type the same line again", last_word(name))));
     }
-    println!("{places} places run, {} to {}, each with its own build user; each build runs: {}", place(1), place(places), command.join(" "));
+    println!("{places} places run, {UNIT}1 to {places}, each with a build user of its own; a build runs: {}", command.join(" "));
     let settings = Settings::read(Path::new(ACCESS))?;
     ask_server(&settings)?;
     println!(
