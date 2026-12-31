@@ -46,7 +46,10 @@ RestartSec=10
 # Only the runner gets the signal; it ends its build, which has ten seconds for it.
 KillMode=mixed
 TimeoutStopSec=30
+PrivateTmp=yes
 MemoryMax=8G
+# A build that takes all the memory ends alone, and not the runner with it.
+OOMPolicy=continue
 TasksMax=4000
 
 [Install]

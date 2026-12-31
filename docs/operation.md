@@ -76,6 +76,8 @@ ExecStart=/usr/local/bin/sg runner start /etc/servegit-queue --work /var/lib/ser
 Restart=on-failure
 RestartSec=2
 KillMode=mixed
+PrivateTmp=yes
+OOMPolicy=continue
 
 [Install]
 WantedBy=multi-user.target
