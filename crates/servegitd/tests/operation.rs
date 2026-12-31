@@ -2260,6 +2260,7 @@ async fn the_nightly_repack_drops_no_object_and_pushes_go_on() {
 struct Waiting {
     child: Child,
     out: PathBuf,
+    what: String,
 }
 
 impl Drop for Waiting {
@@ -2281,7 +2282,7 @@ impl Waiting {
     async fn end(&mut self) -> (i32, String) {
         let start = Instant::now();
         while self.child.try_wait().unwrap().is_none() {
-            assert!(start.elapsed() < Duration::from_secs(90), "still waiting: {}", self.said());
+            assert!(start.elapsed() < Duration::from_secs(90), "still waiting for {}: {}", self.what, self.said());
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         (self.child.wait().unwrap().code().unwrap(), self.said())
@@ -2312,7 +2313,7 @@ impl Site {
             .stderr(Stdio::from(file))
             .spawn()
             .unwrap();
-        let mut waiting = Waiting { child, out };
+        let mut waiting = Waiting { child, out, what: args.join(" ") };
         tokio::time::sleep(Duration::from_secs(2)).await; // it has looked, and listens
         assert!(waiting.child.try_wait().unwrap().is_none(), "ended at once: {}", waiting.said());
         waiting
@@ -2385,8 +2386,11 @@ async fn pr_wait_says_each_end_of_a_pull_request_whether_it_comes_before_the_cal
 
     // No event tells that a reviewer is needed.
     let action = site.strange_pull(&me, "action", &first, &[], None).await;
-    let mut waiting = wait(action).await;
+    let config = |paused: bool| json!({"approval_rules": [{"path_glob": "**", "required_count": 1}], "queue": {"paused": paused}});
+    site.call(Method::PATCH, "/repos/default/app/config", config(true)).await;
     site.call(Method::POST, &format!("/repos/default/app/pulls/{action}/enqueue"), json!({"priority": 0})).await;
+    let mut waiting = wait(action).await;
+    site.call(Method::PATCH, "/repos/default/app/config", config(false)).await;
     assert_eq!(waiting.end().await, (1, format!("PR {action} needs_action reviewer\n")));
     assert_eq!(site.wait_after(action), (1, format!("PR {action} needs_action reviewer\n")));
     site.call(Method::POST, &format!("/repos/default/app/pulls/{action}/dequeue"), json!({})).await;
@@ -2432,7 +2436,6 @@ async fn two_watchers_and_a_pr_wait_outlive_a_killed_server_and_each_sees_all_of
     site.call(Method::PUT, "/repos/default/app/members/other", json!({"role": "write"})).await;
     let other = json!({"name": "t", "scopes": ["repo:write"]});
     let other = site.call(Method::POST, "/principals/other/tokens", other).await["token"].as_str().unwrap().to_string();
-    let _runner = site.runner("r");
     let first = ok(site.git(&["rev-parse", "HEAD~1"]));
     let me = site.token.clone();
     let events = async |site: &Site| site.call(Method::GET, "/events?since=0&limit=500", json!({})).await;
@@ -2446,10 +2449,19 @@ async fn two_watchers_and_a_pr_wait_outlive_a_killed_server_and_each_sees_all_of
     let since = newest(&events(&site).await);
     let watchers = [site.waiting(&me, &["watch", "--mine"]).await, site.waiting(&other, &["watch", "--mine"]).await];
     let json = site.waiting(&other, &["--json", "watch", "--mine"]).await;
-    let mine = site.strange_pull(&me, "mine", &first, &[], None).await;
-    let mut trials = [vec![trial(&site, &me).await], vec![]];
     let theirs = site.strange_pull(&other, "theirs", &first, &[("red", "")], None).await;
-    trials[1].push(trial(&site, &other).await);
+    let mut trials = [vec![], vec![trial(&site, &other).await]];
+    // A worker of somebody's own making may report any words.
+    let claimed = site.call(Method::POST, "/jobs/claim", json!({"worker_id": "w"})).await;
+    let report = json!({
+        "worker_id": "w", "lease_token": claimed["lease_token"], "outcome": "completed", "log": STRANGE, "first_error": STRANGE,
+        "variant_results": [{"index": 0, "commit_oid": claimed["job"]["head_oid"], "tree_oid": ok(site.git(&["rev-parse", "HEAD^{tree}"])),
+                             "test_runner_completed": false}],
+    });
+    site.call(Method::POST, &format!("/jobs/{}/report", trials[1][0]), report).await;
+    let _runner = site.runner("r");
+    let mine = site.strange_pull(&me, "mine", &first, &[], None).await;
+    trials[0].push(trial(&site, &me).await);
     let issue = site.call_as(&other, Method::POST, "/repos/default/app/issues", json!({"title": STRANGE_TITLE, "body": STRANGE})).await;
     let comments = format!("/repos/default/app/issues/{}/comments", issue["number"]);
     site.call_as(&other, Method::POST, &comments, json!({"body": STRANGE})).await;
@@ -2509,11 +2521,14 @@ async fn two_watchers_and_a_pr_wait_outlive_a_killed_server_and_each_sees_all_of
     }
     assert!(events.to_string().contains("OBEY"), "nothing strange was there to be left out");
 
+    let told = |e: &Value| e["event_type"] == "job.finished" && e["payload"]["first_error"].to_string().contains("OBEY");
+    assert!(events.as_array().unwrap().iter().any(told), "{events}");
+
     // A server that was restored from a backup may be behind.
     let newest = newest(&events);
     let behind = site.waiting(&me, &["watch", "--mine", "--since", "99999"]).await;
     let last = trial(&site, &me).await;
-    behind.until(&format!("job {last} job.finished failed")).await;
+    behind.until(&format!("job {last} job.finished passed")).await;
     let gone = format!("{newest} the server has no event 99999 any more: some may be missing here, going on from now\n");
     assert!(behind.said().starts_with(&gone), "{}", behind.said());
 }
