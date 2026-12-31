@@ -25,8 +25,8 @@ gets both this way, because whoever runs unlanded code must not hold a token who
 
 The runner is started by root, the builds are not. If the server gets another SSH key, put the one that
 `GET /api/v1/ssh-host-key` says into `known_hosts`, after the word `servegit`. To check the server in another way delete
-that file: then the `known_hosts` of root has to know it, or `$GIT_SSH_COMMAND` says how. The runner's own git
-reads no settings, neither those of the machine nor root's.
+that file and start the runner again: then the `known_hosts` of root has to know it, or `$GIT_SSH_COMMAND` says how. The
+runner's own git reads no settings, neither those of the machine nor root's.
 
 ## Under systemd
 
@@ -80,7 +80,8 @@ The server listens on `127.0.0.1` only, until its `servegit.toml` says otherwise
 
 1. On the server set `ssh_addr = "0.0.0.0:2222"`, which is encrypted, and start it again. HTTP is not encrypted and
    carries the tokens: leave `http_addr` on `127.0.0.1:80` with a proxy with TLS in front, or set it to the server's
-   address in a private network, `10.0.0.1:80` say.
+   address in a private network, `10.0.0.1:80` say. After such a change of `http_addr` nothing answers at `127.0.0.1`:
+   log in again with `sg auth login` at the new address, and write it into the `runner.toml` of each runner on the server.
 2. Make the runner with an address of the server that is right from the build machine. Without `--url` it is the one you
    are logged in at. The one of git gets the same host, if `--git` does not say another:
 
@@ -113,7 +114,8 @@ A build runs code that nobody may have read. With `--build-user` it runs as that
 The runner looks at its start and does not run if the build user can read the token or the key, can change the `--work`
 folder or the home folder of its account (it needs none), has processes already, or may use a container engine. Whoever may use an engine that runs as root is root on
 the machine. The runner finds the engines by the names of their sockets, at its start only: start it after the engine.
-It does not find an engine that listens on a TCP port.
+It does not find an engine that listens on a TCP port. The released programs for Linux know only the users and groups in
+`/etc/passwd` and `/etc/group`, not those of a directory service.
 
 What stays open:
 
