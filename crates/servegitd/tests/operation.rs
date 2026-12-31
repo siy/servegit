@@ -496,22 +496,23 @@ async fn a_runner_that_git_refuses_takes_no_other_job_until_it_is_let_in() {
     assert!(site.said("r1").contains("\ngit can read ssh://"), "{}", site.said("r1"));
 }
 
-/// With the words of git 2.47 on a full disk, of which none is "No space left on device".
+/// Whose fault it is says the disk itself, and no word that a commit or a build can bring into the log.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
-async fn a_disk_that_is_full_at_the_checkout_uses_up_no_try() {
+async fn a_file_name_that_speaks_of_a_full_disk_uses_up_tries() {
     let site = Site::start("").await;
-    let full = "echo 'error: unable to write file big\nfatal: sha1 file '$PWD/.git/index.lock' write error. Out of diskspace' >&2; exit 128";
-    site.other_git("runner-bin", "checkout", full);
+    let said = "x: No space left on device\nx: Disk quota exceeded\nx write error. Out of diskspace\n";
+    let name = format!("{said}{}", "x".repeat(300));
+    std::fs::write(site.path("work/build.sh"), "true").unwrap();
+    let blob = ok(site.git(&["hash-object", "-w", "build.sh"]));
+    ok(site.git(&["update-index", "--add", "--cacheinfo", &format!("100644,{},{name}", blob.trim())]));
+    let commit = ok(site.git(&["commit-tree", "-m", "long", ok(site.git(&["write-tree"])).trim()]));
+    ok(site.push(&format!("{}:refs/heads/long", commit.trim())));
+    let job = site.call(Method::POST, "/repos/default/app/trials", json!({ "commit_oid": commit.trim() })).await;
     let _runner = site.runner("r1");
-    let job = site.trial("job", "true", &[]).await;
-    tokio::time::sleep(Duration::from_secs(8)).await;
-    let waits = site.call(Method::GET, &job, json!({})).await;
-    assert_eq!((&waits["state"], &waits["attempt"]), (&json!("queued"), &json!(0)), "{waits} {}", site.said("r1"));
-    assert!(waits["result"]["first_error"].as_str().unwrap().contains("git checkout failed"), "{waits}");
-
-    std::fs::remove_file(site.path("runner-bin/git")).unwrap();
-    assert_eq!(site.verdict(&job).await["attempt"], 1);
+    let end = site.verdict(&format!("/repos/default/app/jobs/{}", job["id"])).await;
+    assert_eq!((&end["state"], &end["attempt"]), (&json!("failed"), &json!(3)), "{end} {}", site.said("r1"));
+    assert!(end["result"]["first_error"].as_str().unwrap().contains("git checkout failed"), "{end}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

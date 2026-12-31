@@ -278,13 +278,12 @@ impl Runner {
         }
     }
 
-    /// Now, or while the last step ran: git removes what it could not finish.
+    /// Measured, and nothing that git or a build says counts: a file name can bring any words into that.
     fn disk_full(&self) -> bool {
-        let log = self.log_tail().unwrap_or_default();
-        let step = log.rsplit("\n==> ").next().unwrap_or_default();
-        let full = [": No space left on device", ": Disk quota exceeded", " write error. Out of diskspace"];
-        let said = step.lines().any(|line| full.iter().any(|end| line.ends_with(end)));
-        said || statvfs(&self.work).is_ok_and(|disk| disk.blocks_available() * disk.fragment_size() < 16 * 1024 * 1024)
+        statvfs(&self.work).is_ok_and(|disk| {
+            let no_file_more = disk.files() > 0 && disk.files_available() < 16; // some file systems do not count them
+            no_file_more || disk.blocks_available() * disk.fragment_size() < 16 * 1024 * 1024
+        })
     }
 
     fn url(&self, repo: &str) -> String {
@@ -341,8 +340,8 @@ impl Runner {
         }
         report.log = Some(self.log_tail().unwrap_or_else(|e| format!("[the log cannot be read: {e}]")));
         self.report(job.id, &mut report);
-        if let Err(Stop::Fault(why)) = output(Command::new("rm").arg("-rf").arg(self.work.join("home"))) {
-            println!("the home folder of the last build stays until the next one: {why}");
+        if let Err(Stop::Fault(why)) = output(Command::new("rm").arg("-rf").args([self.work.join("home"), self.work.join("copy")])) {
+            println!("the folders of the last build stay until the next one: {why}");
         }
         report.outcome != WorkerOutcome::InfraError
     }
@@ -381,10 +380,12 @@ impl Runner {
         kill_left_behind(user.map(|u| u.uid));
 
         // Our own copy of the repository. No build can write to it, and only here the runner's keys are used.
-        let bare = self.work.join("repos").join(format!("{}.git", job.repo));
+        let repos = self.work.join("repos");
+        std::fs::create_dir_all(&repos)?;
+        remove_leftovers(&repos)?;
+        let bare = repos.join(format!("{}.git", job.repo));
         let alone = self.git_alone()?;
         output(Command::new("git").args(["init", "-q", "--bare"]).arg(&bare).envs(alone.clone()))?;
-        remove_locks(&bare)?;
         let url = self.url(&job.repo);
         let fetch = words(&[&"git", &"-C", &bare, &"fetch", &"-q", &"--no-tags", &url, &format!("+{}:refs/job", variant.target_ref)]);
         let ours: Vec<_> = std::env::vars_os().collect();
@@ -504,7 +505,7 @@ impl Runner {
             ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
             ("GIT_CONFIG_SYSTEM".into(), "/dev/null".into()),
             ("GIT_ATTR_NOSYSTEM".into(), "1".into()),
-            ("LC_ALL".into(), "C".into()), // `disk_full` reads what it says
+            ("LC_ALL".into(), "C".into()), // for the reader of the log
             ("GIT_CONFIG_COUNT".into(), settings.len().to_string().into()),
         ];
         for (i, (name, value)) in settings.into_iter().enumerate() {
@@ -572,13 +573,14 @@ fn output(command: &mut Command) -> Result<String, Stop> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().into())
 }
 
-/// Of a run that was killed; this copy of the repository is ours alone.
-fn remove_locks(folder: &Path) -> std::io::Result<()> {
+/// Of a git that was killed or had no room: its locks, and the half of a pack, which would keep the disk full. These
+/// copies of the repositories are ours alone.
+fn remove_leftovers(folder: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(folder)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
-            remove_locks(&entry.path())?;
-        } else if entry.path().extension().is_some_and(|e| e == "lock") {
+            remove_leftovers(&entry.path())?;
+        } else if entry.path().extension().is_some_and(|e| e == "lock") || entry.file_name().as_encoded_bytes().starts_with(b"tmp_") {
             std::fs::remove_file(entry.path())?;
         }
     }
