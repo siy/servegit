@@ -2,7 +2,8 @@
 //! Green: the branch moves over the whole group. Red: every member's group limit is halved, so the halves are built next
 //! (beside each other when two groups may be in flight), until the culprit is alone and leaves the queue. When compiler
 //! errors name the file of one PR only, that PR is built alone and the others together: it leaves only if it is red alone,
-//! for another PR may have broken what its file uses. A group red only in tests known as unreliable is built once more.
+//! for another PR may have broken what its file uses. A group red only in tests known as unreliable is built again,
+//! `max_flaky_retries` times. With several `stages` each green build is followed by that of the next stage; the last counts.
 //! What a group is and what its PRs are changes in ONE transaction, always (`close_group_tx`, `finalize_land_op_committed`).
 
 use crate::db::{insert_event_tx, now_ms};
@@ -12,6 +13,7 @@ use crate::git::{self, RefUpdate};
 use crate::merge::{self, MergeOutcome};
 use crate::service::AppState;
 use rusqlite::{OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use servegit_core::*;
 use std::collections::{HashMap, HashSet};
@@ -113,9 +115,37 @@ fn evict_tx(tx: &Transaction<'_>, repo_id: i64, pr_number: i64, reason: &str, de
     Ok(())
 }
 
-fn job_created_tx(tx: &Transaction<'_>, repo: &Repo, job_id: i64, batch_id: i64) -> AppResult<()> {
+/// Where a build stands among those of its group; a part of the job's meta.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Place {
+    /// The stages as they were when the group was put together.
+    stages: Vec<QueueStageConfig>,
+    stage: usize,
+    flaky_retry: u32,
+}
+
+impl Place {
+    pub(crate) fn of(job: &Job) -> Option<Self> {
+        serde_json::from_value(job.meta.clone()).ok()
+    }
+
+    /// The last of the stages that are asked for now. Not so when they were changed since the group was put together.
+    pub(crate) fn is_last(&self, now: &QueueConfig) -> bool {
+        self.stages == now.stages && self.stage + 1 == self.stages.len()
+    }
+
+    fn next_stage(self, now: &QueueConfig) -> Option<Self> {
+        (self.stages == now.stages && self.stage + 1 < self.stages.len()).then(|| Self { stage: self.stage + 1, flaky_retry: 0, ..self })
+    }
+
+    fn once_more(self, now: &QueueConfig) -> Option<Self> {
+        (self.flaky_retry < now.max_flaky_retries).then(|| Self { flaky_retry: self.flaky_retry + 1, ..self })
+    }
+}
+
+fn job_created_tx(tx: &Transaction<'_>, repo: &Repo, job_id: i64, batch_id: i64, profile: &str) -> AppResult<()> {
     insert_event_tx(tx, Some(repo.id), None, "job.created", "job", &job_id.to_string(),
-        &json!({ "job_id": job_id, "kind": "queue_stage", "batch_id": batch_id, "profile": repo.config.queue.profile }))?;
+        &json!({ "job_id": job_id, "kind": "queue_stage", "batch_id": batch_id, "profile": profile }))?;
     Ok(())
 }
 
@@ -244,6 +274,13 @@ impl AppState {
             return Ok(false);
         };
         let groups = self.list_active_batches(repo.id, branch)?;
+        for group in &groups {
+            let job = group.job_id.map(|id| self.get_job(id)).transpose()?.filter(|j| j.state == JobState::Passed);
+            if let Some(next) = job.and_then(|j| Place::of(&j)?.next_stage(&repo.config.queue)) {
+                self.next_job(repo, group, &next, "queue.stage_advanced", &[])?;
+                return Ok(true);
+            }
+        }
         if let Some(root) = groups.iter().find(|b| b.parent_batch_id.is_none()) {
             if root.base_oid != live {
                 self.close_group(repo, root.id, "invalidated", "the branch moved", Verdict::NoneYet)?;
@@ -253,12 +290,12 @@ impl AppState {
             match job.as_ref().map(|j| j.state) {
                 Some(JobState::Passed) => return self.land_group_locked(repo, root).await,
                 Some(JobState::Failed) => {
+                    let again = job.as_ref().and_then(|j| Place::of(j)?.once_more(&repo.config.queue));
                     let result = job.and_then(|j| j.result);
-                    if let (Some(job_id), Some(r)) = (root.job_id, &result) {
+                    if let (Some(again), Some(r)) = (again, &result) {
                         if let Some(excused) = self.only_flaky_tests_failed(root, r)? {
-                            if self.build_once_more(repo, root, job_id, &excused)? {
-                                return Ok(true);
-                            }
+                            self.next_job(repo, root, &again, "queue.flaky_retry", &excused)?;
+                            return Ok(true);
                         }
                     }
                     let suspect = result.as_ref().and_then(|r| compile_suspect(root, r));
@@ -287,33 +324,31 @@ impl AppState {
         self.start_group_locked(repo, branch, groups.last().map(|b| b.id), &base).await
     }
 
-    /// The same commit gets a second build, and no third: the copy of the job says what it is. False: it was the second.
-    fn build_once_more(&self, repo: &Repo, group: &QueueBatch, job_id: i64, excused: &[i64]) -> AppResult<bool> {
-        let again = self.db.with_immediate_tx(|tx| {
+    /// The commit of the group gets another build, at `place`; from now on that one is the group's.
+    fn next_job(&self, repo: &Repo, group: &QueueBatch, place: &Place, event: &str, excused: &[i64]) -> AppResult<()> {
+        let stage = &place.stages[place.stage];
+        self.db.with_immediate_tx(|tx| {
             let now = now_ms();
-            let new = tx.execute(
+            tx.execute(
                 "INSERT INTO jobs (repo_id, kind, requested_by, pr_id, priority, profile, base_oid, head_oid, variants_json, supersede_key,
                                    state, attempt, max_attempts, meta_json, created_at)
-                 SELECT repo_id, kind, requested_by, pr_id, priority, profile, base_oid, head_oid, variants_json, supersede_key,
-                        'queued', 0, max_attempts, json_set(meta_json, '$.second_build_of', id), ?1
-                 FROM jobs WHERE id = ?2 AND json_extract(meta_json, '$.second_build_of') IS NULL",
-                params![now, job_id],
+                 SELECT repo_id, kind, requested_by, pr_id, priority, ?1, base_oid, head_oid, variants_json, supersede_key,
+                        'queued', 0, max_attempts, json_patch(meta_json, ?2), ?3
+                 FROM jobs WHERE id = ?4",
+                params![stage.profile, serde_json::to_string(place)?, now, group.job_id],
             )?;
-            if new == 0 {
-                return Ok(false);
-            }
-            let second = tx.last_insert_rowid();
-            tx.execute("UPDATE queue_batches SET job_id = ?1, updated_at = ?2 WHERE id = ?3", params![second, now, group.id])?;
+            let job_id = tx.last_insert_rowid();
+            tx.execute("UPDATE queue_batches SET job_id = ?1, updated_at = ?2 WHERE id = ?3", params![job_id, now, group.id])?;
             for id in excused {
                 tx.execute("UPDATE flaky_tests SET hit_count = hit_count + 1 WHERE id = ?1", params![id])?;
             }
-            job_created_tx(tx, repo, second, group.id)?;
-            insert_event_tx(tx, Some(repo.id), None, "queue.flaky_retry", "queue_batch", &group.id.to_string(),
-                &json!({ "batch_id": group.id, "job_id": second }))?;
-            Ok(true)
+            job_created_tx(tx, repo, job_id, group.id, &stage.profile)?;
+            insert_event_tx(tx, Some(repo.id), None, event, "queue_batch", &group.id.to_string(),
+                &json!({ "batch_id": group.id, "job_id": job_id, "stage": stage.name, "profile": stage.profile, "retry": place.flaky_retry }))?;
+            Ok(())
         })?;
         self.notify_events();
-        Ok(again)
+        Ok(())
     }
 
     fn close_group(&self, repo: &Repo, id: i64, state: &str, reason: &str, verdict: Verdict<'_>) -> AppResult<()> {
@@ -519,6 +554,11 @@ impl AppState {
             expect_fail: vec![],
             changed_files: git::changed_files(&path, base, &head, repo.config.changed_files_limit, secs).await?,
         };
+        let place = Place { stages: repo.config.queue.stages.clone(), stage: 0, flaky_retry: 0 };
+        let profile = &place.stages.first().ok_or_else(|| AppError::invalid("the queue has no stage"))?.profile;
+        let mut meta = serde_json::to_value(&place)?;
+        meta["branch"] = json!(branch);
+        meta["prs"] = json!(specs.iter().map(|s| s.number).collect::<Vec<_>>());
         self.db.with_immediate_tx(|tx| {
             let now = now_ms();
             tx.execute(
@@ -526,8 +566,8 @@ impl AppState {
                                    state, attempt, max_attempts, meta_json, created_at)
                  VALUES (?1, 'queue_stage', (SELECT id FROM principals ORDER BY is_admin DESC, id LIMIT 1), NULL, 100, ?2, ?3, ?4, ?5, NULL,
                          'queued', 0, ?6, ?7, ?8)",
-                params![repo.id, repo.config.queue.profile, base, head, serde_json::to_string(&[&variant])?, repo.config.default_max_attempts,
-                        json!({ "branch": branch, "prs": specs.iter().map(|s| s.number).collect::<Vec<_>>() }).to_string(), now],
+                params![repo.id, profile, base, head, serde_json::to_string(&[&variant])?, repo.config.default_max_attempts,
+                        meta.to_string(), now],
             )?;
             let job_id = tx.last_insert_rowid();
             tx.execute(
@@ -542,7 +582,7 @@ impl AppState {
                     params![batch_id, now, id],
                 )?;
             }
-            job_created_tx(tx, repo, job_id, batch_id)?;
+            job_created_tx(tx, repo, job_id, batch_id, profile)?;
             insert_event_tx(tx, Some(repo.id), None, "queue.batch_created", "queue_batch", &batch_id.to_string(),
                 &json!({ "batch_id": batch_id, "branch": branch, "parent_batch_id": parent, "prs": specs.iter().map(|s| s.number).collect::<Vec<_>>(),
                          "target_ref": target_ref, "head_oid": head, "job_id": job_id }))?;

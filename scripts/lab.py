@@ -77,7 +77,7 @@ class Lab:
     def runner(self, name='runner'):
         self.api('POST', 'principals', dict(name=name, kind='service', is_admin=False))
         self.api('PUT', f'repos/org/mono/members/{name}', dict(role='ci_worker'))
-        return self.api('POST', f'principals/{name}/tokens', dict(name='lab', scopes=['ci:worker']))['token']
+        return self.api('POST', f'principals/{name}/tokens', dict(name='lab', scopes=['ci:worker'], kinds=['queue_stage']))['token']
 
     def claim(self, tok): return self.api('POST', 'jobs/claim', dict(worker_id='lab', repo='org/mono', kinds=['queue_stage']), tok)
 
