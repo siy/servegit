@@ -739,13 +739,24 @@ impl AppState {
             let mut entry = row.ok_or_else(|| {
                 AppError::not_found(format!("no queue entry found for PR #{pr_number}"))
             })?;
-            entry.no_builder = matches!(entry.state, QueueEntryState::Queued | QueueEntryState::InBatch)
+            entry.no_builder = waits_for_a_build(&entry)
                 && !crate::tokens::a_builder_is_there(conn, repo_id, JobKind::QueueStage)?;
             Ok(entry)
         })
     }
 }
 
+
+/// Whether nothing but a build can bring the entry on: its own, or the one of a group that it conflicts with. The other
+/// reasons to wait do not count: `new` waits for the next pass, a missing approval (its own or its parent's), a parent
+/// outside the queue and `error: ...` for a person.
+fn waits_for_a_build(entry: &QueueEntry) -> bool {
+    match entry.state {
+        QueueEntryState::Queued | QueueEntryState::InBatch => true,
+        QueueEntryState::Waiting => entry.waiting_reason.as_deref() == Some("conflict_with_upstream"),
+        _ => false,
+    }
+}
 
 fn row_to_queue_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueEntry> {
     let st_s: String = r.get(6)?;

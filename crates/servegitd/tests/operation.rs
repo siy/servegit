@@ -2899,6 +2899,40 @@ async fn a_pull_request_in_a_queue_without_a_builder_says_so_once_and_lands_when
     assert!(site.call(Method::GET, &entry, json!({})).await["no_builder"].is_null());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_request_that_waits_for_the_build_of_another_one_waits_for_the_same_builder() {
+    let site = Site::start(QUICK).await;
+    let reviewer = site.open_the_row().await;
+    let first = ok(site.git(&["rev-parse", "HEAD"]));
+    let one = site.strange_pull(&site.token, "one", &first, &[("f", "one")], None).await;
+    let two = site.strange_pull(&site.token, "two", &first, &[("f", "two")], None).await;
+    site.approve_and_enqueue(&reviewer, one).await;
+    let entry = async |number: i64| site.call(Method::GET, &format!("/repos/default/app/pulls/{number}/queue-entry"), json!({})).await;
+    let reach = async |number: i64, key: &str, value: &str| {
+        let start = Instant::now();
+        while entry(number).await[key] != value {
+            assert!(start.elapsed() < Duration::from_secs(30), "{}", entry(number).await);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    reach(one, "state", "in_batch").await;
+    site.approve_and_enqueue(&reviewer, two).await;
+    reach(two, "waiting_reason", "conflict_with_upstream").await;
+    assert_eq!(entry(two).await["no_builder"], json!(true));
+    let mut waiting = site.waiting(&site.token, &["pr", "wait", &two.to_string()]).await;
+    let none = "no builder for the merge queue has asked for work";
+    waiting.until(none).await;
+
+    let unapproved = site.strange_pull(&site.token, "unapproved", &first, &[], None).await;
+    site.call(Method::POST, &format!("/repos/default/app/pulls/{unapproved}/enqueue"), json!({"priority": 0})).await;
+    reach(unapproved, "waiting_reason", "approval_required").await;
+    assert!(entry(unapproved).await["no_builder"].is_null(), "it waits for a person");
+
+    let _runner = site.runner("r1");
+    let (code, said) = waiting.end().await;
+    assert!(code != 0 && said.matches(none).count() == 1 && said.contains(&format!("PR {two} conflict")), "{code} {said}");
+}
+
 #[tokio::test]
 async fn what_is_missing_for_a_pull_request_is_said_once_and_without_an_approval_nothing_is_enough() {
     let site = Site::start("").await;

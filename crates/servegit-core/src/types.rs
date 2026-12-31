@@ -796,7 +796,7 @@ pub struct QueueEntry {
     pub group_max: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
-    /// It is in the queue, and no builder for the queue is there. Only in the answer about one entry.
+    /// It waits for a build of the queue, and no builder for the queue is there. Only in the answer about one entry.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_builder: bool,
 }
