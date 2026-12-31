@@ -3,8 +3,11 @@ pub mod backup;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod flaky;
+pub mod gate;
 pub mod git;
 pub mod hook;
+pub mod import;
 pub mod issues;
 pub mod merge;
 pub mod queue;
@@ -89,6 +92,17 @@ pub async fn start_server(config: ServerConfig) -> AppResult<RunningServer> {
         }
     });
 
+    let queue_state = state.clone();
+    let queue_task = tokio::spawn(async move {
+        loop {
+            queue_state.queue_wake.notified().await;
+            let _gate = queue_state.gate.read().await;
+            if let Err(e) = queue_state.advance_all_queues().await {
+                tracing::warn!("queue pass failed: {e}");
+            }
+        }
+    });
+
     let rec_state = state.clone();
     let rec_interval = config.reconcile_interval_secs.max(1);
     let rec_task = tokio::spawn(async move {
@@ -109,6 +123,6 @@ pub async fn start_server(config: ServerConfig) -> AppResult<RunningServer> {
         ssh_addr,
         state,
         _instance_lock: instance_lock,
-        tasks: vec![hook_task, http_task, ssh_task, rec_task],
+        tasks: vec![hook_task, http_task, ssh_task, rec_task, queue_task],
     })
 }

@@ -59,10 +59,6 @@ enum Commands {
         #[command(subcommand)]
         cmd: PrCmd,
     },
-    Branch {
-        #[command(subcommand)]
-        cmd: BranchCmd,
-    },
     Queue {
         #[command(subcommand)]
         cmd: QueueCmd,
@@ -267,22 +263,6 @@ enum IssueCmd {
         number: i64,
         #[arg(long)]
         body: String,
-    },
-}
-
-#[derive(Subcommand)]
-enum BranchCmd {
-    Land {
-        branch: String,
-        #[arg(long)]
-        from: String,
-        #[arg(long)]
-        to: String,
-        /// Repeatable `<pr_number>:<expected_head_oid>` pairs
-        #[arg(long = "pr")]
-        prs: Vec<String>,
-        #[arg(long)]
-        allow_non_ff: bool,
     },
 }
 
@@ -1199,54 +1179,6 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                     });
                 }
             }
-        }
-
-        Commands::Branch {
-            cmd:
-                BranchCmd::Land {
-                    branch,
-                    from,
-                    to,
-                    prs,
-                    allow_non_ff,
-                },
-        } => {
-            let (org, name) = resolve_repo(cli.repo.as_deref())?;
-            let mut merged_prs = Vec::new();
-            for item in prs {
-                let (num_s, oid) = item.split_once(':').ok_or_else(|| {
-                    CliErr::usage("--pr must be formatted as <number>:<expected_head_oid>")
-                })?;
-                let number: i64 = num_s
-                    .parse()
-                    .map_err(|_| CliErr::usage(format!("invalid PR number '{num_s}'")))?;
-                merged_prs.push(LandPrSpec {
-                    number,
-                    expected_head_oid: oid.to_string(),
-                });
-            }
-            let resp: LandBranchResponse = client
-                .send(
-                    Method::POST,
-                    &format!("/api/v1/repos/{org}/{name}/land"),
-                    Some(&LandBranchRequest {
-                        branch,
-                        expected_old_oid: from,
-                        target_oid: to,
-                        merged_prs,
-                        allow_non_ff,
-                    }),
-                )
-                .await?;
-            print_output(cli.json, &resp, || {
-                format!(
-                    "Landed {} {} -> {} (merged PRs: {:?})",
-                    resp.branch,
-                    short_oid(&resp.old_oid),
-                    short_oid(&resp.new_oid),
-                    resp.merged_prs
-                )
-            });
         }
 
         Commands::Trial {

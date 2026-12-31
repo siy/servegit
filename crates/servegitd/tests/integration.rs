@@ -168,6 +168,77 @@ impl TestHarness {
             .unwrap();
         assert_eq!(r.status(), StatusCode::CREATED);
     }
+
+    /// The first branches of an empty repository, the way `servegitd import` brings them.
+    async fn import(&self, repo: &str, source: &Path) {
+        self.server.state.import_repo("default", repo, source).await.unwrap();
+    }
+
+    async fn call(&self, method: &str, path: &str, token: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let r = self
+            .http
+            .request(method.parse().unwrap(), format!("{}/api/v1/{path}", self.base_url))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = r.status();
+        (status, serde_json::from_slice(&r.bytes().await.unwrap()).unwrap_or_default())
+    }
+
+    async fn ok(&self, method: &str, path: &str, token: &str, body: serde_json::Value) -> serde_json::Value {
+        let (status, body) = self.call(method, path, token, body).await;
+        assert!(status.is_success(), "{method} {path}: {status} {body}");
+        body
+    }
+
+    /// The pass the queue's own task makes after every change; asked for here so that a test need not wait for it.
+    async fn queue_pass(&self, repo: &str) -> QueueStatusResponse {
+        let r = self.server.state.get_repo("default", repo).unwrap();
+        self.server.state.advance_queue(&r, "main").await.unwrap();
+        self.server.state.get_queue_status(&r, "main").unwrap()
+    }
+
+    /// A runner takes the next build of the queue and reports `compiler_errors` and `failed_tests`; none of both is green.
+    async fn build(&self, repo: &str, worker: &str, compiler_errors: &[&str], failed_tests: &[&str]) -> Job {
+        let claimed = self.claim(repo, worker).await;
+        self.report(repo, worker, claimed, compiler_errors, failed_tests).await
+    }
+
+    async fn claim(&self, repo: &str, worker: &str) -> ClaimedJob {
+        self.queue_pass(repo).await;
+        let claimed = self
+            .ok("POST", "jobs/claim", worker, json!({ "worker_id": "w1", "repo": format!("default/{repo}"), "kinds": ["queue_stage"] }))
+            .await;
+        serde_json::from_value(claimed).expect("a build to claim")
+    }
+
+    async fn report(&self, repo: &str, worker: &str, claimed: ClaimedJob, compiler_errors: &[&str], failed_tests: &[&str]) -> Job {
+        self.ok(
+            "POST",
+            &format!("jobs/{}/report", claimed.job.id),
+            worker,
+            json!({ "worker_id": "w1", "lease_token": claimed.lease_token, "outcome": "completed", "variant_results": [{
+                "index": 0, "commit_oid": claimed.job.variants[0].commit_oid, "tree_oid": self.tree_of(&claimed.job), "compiler_errors": compiler_errors, "test_runner_completed": compiler_errors.is_empty(), "failed_tests": failed_tests }] }),
+        )
+        .await;
+        self.queue_pass(repo).await;
+        claimed.job
+    }
+}
+
+fn rev(dir: &Path, spec: &str) -> String {
+    let out = git_in(dir, &["rev-parse", "--verify", spec], None);
+    assert!(out.status.success(), "{spec}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn one_approval() -> RepoConfig {
+    RepoConfig {
+        approval_rules: vec![PathApprovalRule { path_glob: "**".into(), required_count: 1, required_approvers: vec![] }],
+        ..RepoConfig::default()
+    }
 }
 
 fn generate_ssh_keypair(dir: &Path) -> (PathBuf, String) {
@@ -214,25 +285,25 @@ fn init_local_repo_with_commit(dir: &Path) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn e2e_ssh_push_pr_land_isolation_and_events() {
+async fn e2e_ssh_push_pr_queue_isolation_and_events() {
     let h = TestHarness::start().await;
     let agent_tok = h
         .create_principal_with_token("agent-1", PrincipalKind::Agent, vec![TokenScope::RepoWrite])
         .await;
-    let lander_tok = h
-        .create_principal_with_token(
-            "queue-bot",
-            PrincipalKind::Service,
-            vec![TokenScope::BranchLand, TokenScope::RepoRead],
-        )
+    let reviewer_tok = h
+        .create_principal_with_token("reviewer", PrincipalKind::User, vec![TokenScope::RepoWrite])
+        .await;
+    let worker_tok = h
+        .create_principal_with_token("ci-1", PrincipalKind::Service, vec![TokenScope::CiWorker])
         .await;
     let outsider_tok = h
         .create_principal_with_token("outsider", PrincipalKind::Agent, vec![TokenScope::RepoRead])
         .await;
 
-    h.create_repo("demo", None).await;
+    h.create_repo("demo", Some(one_approval())).await;
     h.add_member("demo", "agent-1", RepoRole::Write).await;
-    h.add_member("demo", "queue-bot", RepoRole::Land).await;
+    h.add_member("demo", "reviewer", RepoRole::Write).await;
+    h.add_member("demo", "ci-1", RepoRole::CiWorker).await;
 
     let work = TempDir::new().unwrap();
     let (key_path, pub_key) = generate_ssh_keypair(work.path());
@@ -240,11 +311,13 @@ async fn e2e_ssh_push_pr_land_isolation_and_events() {
 
     let local = work.path().join("repo");
     std::fs::create_dir_all(&local).unwrap();
-    let c0 = init_local_repo_with_commit(&local);
+    init_local_repo_with_commit(&local);
+    h.import("demo", &local).await;
     let url = h.ssh_url("default", "demo");
     assert!(git_in(&local, &["remote", "add", "origin", &url], None).status.success());
 
     // 1. Direct SSH push to protected `main` AND case-variant `MAIN` MUST be rejected.
+    assert!(git_in(&local, &["commit", "--allow-empty", "-m", "not through the queue"], None).status.success());
     let push_main = git_in(&local, &["push", "origin", "HEAD:refs/heads/main"], Some(&key_path));
     assert!(!push_main.status.success(), "push to protected main should fail");
     let push_upper = git_in(&local, &["push", "origin", "HEAD:refs/heads/MAIN"], Some(&key_path));
@@ -252,46 +325,13 @@ async fn e2e_ssh_push_pr_land_isolation_and_events() {
     let push_pull = git_in(&local, &["push", "origin", "HEAD:refs/pull/1/head"], Some(&key_path));
     assert!(!push_pull.status.success(), "push to refs/pull/* should fail");
 
-    // 2. Push seed branch over SSH, then land `main` atomically from ZERO_OID.
-    let push_seed = git_in(&local, &["push", "origin", "HEAD:refs/heads/seed"], Some(&key_path));
-    assert!(
-        push_seed.status.success(),
-        "seed push failed: {}",
-        String::from_utf8_lossy(&push_seed.stderr)
-    );
+    assert!(git_in(&local, &["reset", "--hard", "HEAD^"], None).status.success());
 
-    // Non-lander (`agent-1`) cannot call `/land`.
-    let forbidden_land = h
-        .http
-        .post(format!("{}/api/v1/repos/default/demo/land", h.base_url))
-        .bearer_auth(&agent_tok)
-        .json(&LandBranchRequest {
-            branch: "main".into(),
-            expected_old_oid: ZERO_OID.into(),
-            target_oid: c0.clone(),
-            merged_prs: vec![],
-            allow_non_ff: false,
-        })
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(forbidden_land.status(), StatusCode::FORBIDDEN);
-
-    let land_init = h
-        .http
-        .post(format!("{}/api/v1/repos/default/demo/land", h.base_url))
-        .bearer_auth(&lander_tok)
-        .json(&LandBranchRequest {
-            branch: "main".into(),
-            expected_old_oid: ZERO_OID.into(),
-            target_oid: c0.clone(),
-            merged_prs: vec![],
-            allow_non_ff: false,
-        })
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(land_init.status(), StatusCode::OK);
+    // 2. No role moves `main` over HTTP: the operation does not exist.
+    let (land, _) = h
+        .call("POST", "repos/default/demo/land", &h.admin_token, json!({ "branch": "main", "expected_old_oid": ZERO_OID, "target_oid": rev(&local, "HEAD") }))
+        .await;
+    assert_eq!(land, StatusCode::NOT_FOUND);
 
     // 3. Create feature branch with a rename + new file, push over SSH, open PR #1.
     assert!(git_in(&local, &["checkout", "-b", "feat/work"], None).status.success());
@@ -363,60 +403,20 @@ async fn e2e_ssh_push_pr_land_isolation_and_events() {
         .unwrap();
     assert_eq!(pr_after.head_oid, c2);
 
-    // 5. Attempting `land` with STALE expected_head_oid (c1) MUST fail with 409 Conflict!
-    let stale_land = h
-        .http
-        .post(format!("{}/api/v1/repos/default/demo/land", h.base_url))
-        .bearer_auth(&lander_tok)
-        .json(&LandBranchRequest {
-            branch: "main".into(),
-            expected_old_oid: c0.clone(),
-            target_oid: c2.clone(),
-            merged_prs: vec![LandPrSpec {
-                number: 1,
-                expected_head_oid: c1.clone(),
-            }],
-            allow_non_ff: false,
-        })
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(stale_land.status(), StatusCode::CONFLICT);
+    // 5. An approval for a STALE head is refused; one for the live head and a green build bring the PR into `main`.
+    let approve = "repos/default/demo/pulls/1/approve";
+    let (stale, _) = h.call("POST", approve, &reviewer_tok, json!({ "expected_head_oid": c1 })).await;
+    assert_eq!(stale, StatusCode::CONFLICT);
+    h.ok("POST", approve, &reviewer_tok, json!({ "expected_head_oid": c2 })).await;
+    h.ok("POST", "repos/default/demo/pulls/1/enqueue", &agent_tok, json!({ "priority": 0 })).await;
+    let job = h.build("demo", &worker_tok, &[], &[]).await;
 
-    // 6. Landing with exact `c2` succeeds atomically and marks PR #1 merged.
-    let ok_land = h
-        .http
-        .post(format!("{}/api/v1/repos/default/demo/land", h.base_url))
-        .bearer_auth(&lander_tok)
-        .json(&LandBranchRequest {
-            branch: "main".into(),
-            expected_old_oid: c0.clone(),
-            target_oid: c2.clone(),
-            merged_prs: vec![LandPrSpec {
-                number: 1,
-                expected_head_oid: c2.clone(),
-            }],
-            allow_non_ff: false,
-        })
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(ok_land.status(), StatusCode::OK);
-    let landed: LandBranchResponse = ok_land.json().await.unwrap();
-    assert_eq!(landed.merged_prs, vec![1]);
-
-    let pr_merged: PullRequest = h
-        .http
-        .get(format!("{}/api/v1/repos/default/demo/pulls/1", h.base_url))
-        .bearer_auth(&agent_tok)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    // 6. `main` is exactly the commit that was built, and PR #1 is merged as it.
+    let bare = h.server.state.repo_path("default", "demo");
+    assert_eq!(rev(&bare, "refs/heads/main"), job.head_oid);
+    let pr_merged: PullRequest = serde_json::from_value(h.ok("GET", "repos/default/demo/pulls/1", &agent_tok, json!(null)).await).unwrap();
     assert_eq!(pr_merged.state, PrState::Merged);
-    assert_eq!(pr_merged.merged_commit_oid.as_deref(), Some(c2.as_str()));
+    assert_eq!(pr_merged.merged_commit_oid.as_deref(), Some(job.head_oid.as_str()));
 
     // 7. Events catch-up has monotonic seq & strict tenant isolation.
     let events: Vec<Event> = h
@@ -905,10 +905,7 @@ async fn crash_recovery_heals_pending_ref_ops_stale_locks_and_drifted_prs() {
 
     // (c) `main` already updated to `c1` in Git, with `ref_ops` stuck in `pending` before DB Tx 2!
     assert!(git_in(&local, &["push", bare_path.to_str().unwrap(), &format!("{c1}:refs/heads/main")], None).status.success());
-    let payload = json!({
-        "actor_id": admin.id,
-        "merged_prs": [{ "number": pr1.number, "expected_head_oid": c1 }]
-    });
+    let payload = json!({ "batch_id": 0, "merged_prs": [{ "number": pr1.number, "expected_head_oid": c1, "commit_oid": c1 }] });
     h.server
         .state
         .db
@@ -973,12 +970,8 @@ async fn m2_stacks_survive_squash_after_main_merge_approvals_drivers_and_backup(
     let sec_tok = h
         .create_principal_with_token("sec-lead", PrincipalKind::User, vec![TokenScope::RepoWrite])
         .await;
-    let lander_tok = h
-        .create_principal_with_token(
-            "lander",
-            PrincipalKind::Service,
-            vec![TokenScope::BranchLand, TokenScope::RepoRead],
-        )
+    let worker_tok = h
+        .create_principal_with_token("ci-1", PrincipalKind::Service, vec![TokenScope::CiWorker])
         .await;
 
     let mut cfg = RepoConfig::default();
@@ -1008,7 +1001,7 @@ async fn m2_stacks_survive_squash_after_main_merge_approvals_drivers_and_backup(
     h.add_member("stackrepo", "author", RepoRole::Write).await;
     h.add_member("stackrepo", "reviewer", RepoRole::Write).await;
     h.add_member("stackrepo", "sec-lead", RepoRole::Write).await;
-    h.add_member("stackrepo", "lander", RepoRole::Land).await;
+    h.add_member("stackrepo", "ci-1", RepoRole::CiWorker).await;
 
     let work = TempDir::new().unwrap();
     let local = work.path().join("r");
@@ -1182,36 +1175,12 @@ async fn m2_stacks_survive_squash_after_main_merge_approvals_drivers_and_backup(
         .unwrap();
     assert_eq!(app2.status(), StatusCode::OK);
 
-    // Build squash commit S_A for PR #1 on top of M1 and land it via atomic `branch land`!
-    let sa_tree = match servegitd::merge::merge_tree_3way(&bare, &m0, &m1, &a_head, &[], 30)
-        .await
-        .unwrap()
-    {
-        servegitd::merge::MergeOutcome::Clean { tree_oid } => tree_oid,
-        other => panic!("unexpected conflict merging A: {other:?}"),
-    };
-    let s_a = servegitd::merge::commit_tree(&bare, &sa_tree, &[&m1], "squash PR #1", "bot", "bot@local", 30)
-        .await
-        .unwrap();
-
-    let land_a = h
-        .http
-        .post(format!("{}/api/v1/repos/default/stackrepo/land", h.base_url))
-        .bearer_auth(&lander_tok)
-        .json(&LandBranchRequest {
-            branch: "main".into(),
-            expected_old_oid: m1.clone(),
-            target_oid: s_a.clone(),
-            merged_prs: vec![LandPrSpec {
-                number: 1,
-                expected_head_oid: a_head.clone(),
-            }],
-            allow_non_ff: false,
-        })
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(land_a.status(), StatusCode::OK);
+    // PR #1 goes through the queue: approved, built, squashed onto M1.
+    h.ok("POST", "repos/default/stackrepo/pulls/1/approve", &reviewer_tok, json!({})).await;
+    h.ok("POST", "repos/default/stackrepo/pulls/1/enqueue", &author_tok, json!({ "priority": 0 })).await;
+    let s_a = h.build("stackrepo", &worker_tok, &[], &[]).await.head_oid;
+    assert_eq!(rev(&bare, "refs/heads/main"), s_a);
+    assert_eq!(rev(&bare, "refs/heads/main^"), m1);
 
     // Verify PR #2 was AUTOMATICALLY restacked onto S_A with ZERO conflict,
     // `refs/heads/feat-b` was NOT touched, `refs/pull/2/restacked` exists, AND BOTH approvals CARRIED OVER!
@@ -1396,7 +1365,7 @@ async fn m2_stacks_survive_squash_after_main_merge_approvals_drivers_and_backup(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn m3_and_m4_two_stage_speculative_queue_flaky_provisional_drop_and_issues() {
+async fn m3_and_m4_speculative_queue_flaky_compile_suspect_and_issues() {
     let h = TestHarness::start().await;
     let author_tok = h
         .create_principal_with_token("agent-a", PrincipalKind::Agent, vec![TokenScope::RepoWrite])
@@ -1422,17 +1391,7 @@ async fn m3_and_m4_two_stage_speculative_queue_flaky_provisional_drop_and_issues
         paused: true,
         max_batch_size: 2,
         max_speculative_batches: 2,
-        stages: vec![
-            QueueStageConfig {
-                name: "quick_compile".into(),
-                profile: "quick_compile".into(),
-            },
-            QueueStageConfig {
-                name: "full_build".into(),
-                profile: "full_build".into(),
-            },
-        ],
-        max_flaky_retries: 1,
+        ..QueueConfig::default()
     };
     h.create_repo("qrepo", Some(cfg.clone())).await;
     h.add_member("qrepo", "agent-a", RepoRole::Write).await;
@@ -1639,182 +1598,20 @@ async fn m3_and_m4_two_stage_speculative_queue_flaky_provisional_drop_and_issues
         .unwrap();
     assert_eq!(unpause.status(), StatusCode::OK);
 
-    let qst: QueueStatusResponse = h
-        .http
-        .get(format!("{}/api/v1/repos/default/qrepo/queue", h.base_url))
-        .bearer_auth(&reviewer_tok)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let qst = h.queue_pass("qrepo").await;
     assert_eq!(qst.active_batches.len(), 2, "must have Group 1 + Speculative Group 2");
     assert_eq!(qst.active_batches[0].pr_specs.len(), 2, "Group 1 must contain [PR #1, PR #2]");
     assert!(qst.active_batches[0].parent_batch_id.is_none());
     assert_eq!(qst.active_batches[1].parent_batch_id, Some(qst.active_batches[0].id));
 
-    // Worker claims Batch 1 Stage 0 (quick_compile) and reports compiler error pointing to `bad_mod.rs` (PR #2)!
-    let c_stage0: ClaimedJob = h
-        .http
-        .post(format!("{}/api/v1/jobs/claim", h.base_url))
-        .bearer_auth(&worker_tok)
-        .json(&ClaimJobRequest {
-            worker_id: "w1".into(),
-            repo: Some("default/qrepo".into()),
-            kinds: Some(vec![JobKind::QueueStage]),
-            profiles: Some(vec!["quick_compile".into()]),
-        })
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(c_stage0.job.profile, "quick_compile");
+    // A compiler error in a file only PR #2 changes: PR #2 falls out at once, PR #1 and PR #3 are built next.
+    h.build("qrepo", &worker_tok, &["bad_mod.rs:1: syntax error"], &[]).await;
+    let q = h.queue_pass("qrepo").await;
+    assert_eq!(q.entries.iter().map(|e| e.pr_number).collect::<Vec<_>>(), vec![1, 3]);
+    assert_eq!(q.active_batches[0].pr_specs.iter().map(|p| p.number).collect::<Vec<_>>(), vec![1, 3]);
 
-    let _: Job = h
-        .http
-        .post(format!("{}/api/v1/jobs/{}/report", h.base_url, c_stage0.job.id))
-        .bearer_auth(&worker_tok)
-        .json(&ReportJobRequest {
-            worker_id: "w1".into(),
-            lease_token: c_stage0.lease_token,
-            outcome: WorkerOutcome::Completed,
-            summary: Some("compile failed".into()),
-            first_error: Some("bad_mod.rs:1: syntax error".into()),
-            variant_results: vec![VariantReportInput {
-                index: 0,
-                commit_oid: c_stage0.job.variants[0].commit_oid.clone(),
-                tree_oid: h.tree_of(&c_stage0.job),
-                compiler_errors: vec!["bad_mod.rs:1: syntax error".into()],
-                test_runner_completed: false,
-                failed_tests: vec![],
-                infra_error: false,
-                first_error: Some("bad_mod.rs:1: syntax error".into()),
-                summary: None,
-                log_url: None,
-            }],
-            log: None,
-        })
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-
-    // PR #2 MUST be dropped PROVISIONALLY (not evicted yet!) while PR #1 compiles without it!
-    let q_prov: QueueStatusResponse = h
-        .http
-        .get(format!("{}/api/v1/repos/default/qrepo/queue", h.base_url))
-        .bearer_auth(&reviewer_tok)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let pr2_entry = q_prov.entries.iter().find(|e| e.pr_number == 2).expect("PR #2 still held provisionally");
-    assert_eq!(pr2_entry.waiting_reason.as_deref(), Some("provisional_suspect"));
-
-    // Worker claims the provisional quick_compile batch (PR #1) and PASSES it!
-    // -> PR #2 eviction is NOW finalized, AND Batch advances to Stage 1 (`full_build`)!
-    let c_prov: ClaimedJob = h
-        .http
-        .post(format!("{}/api/v1/jobs/claim", h.base_url))
-        .bearer_auth(&worker_tok)
-        .json(&ClaimJobRequest {
-            worker_id: "w1".into(),
-            repo: Some("default/qrepo".into()),
-            kinds: Some(vec![JobKind::QueueStage]),
-            profiles: Some(vec!["quick_compile".into()]),
-        })
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let _: Job = h
-        .http
-        .post(format!("{}/api/v1/jobs/{}/report", h.base_url, c_prov.job.id))
-        .bearer_auth(&worker_tok)
-        .json(&ReportJobRequest {
-            worker_id: "w1".into(),
-            lease_token: c_prov.lease_token,
-            outcome: WorkerOutcome::Completed,
-            summary: Some("compiled ok".into()),
-            first_error: None,
-            variant_results: vec![VariantReportInput {
-                index: 0,
-                commit_oid: c_prov.job.variants[0].commit_oid.clone(),
-                tree_oid: h.tree_of(&c_prov.job),
-                compiler_errors: vec![],
-                test_runner_completed: true,
-                failed_tests: vec![],
-                infra_error: false,
-                first_error: None,
-                summary: None,
-                log_url: None,
-            }],
-            log: None,
-        })
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-
-    // Now Stage 1 (`full_build`) is queued! Report ONLY known flaky test `FlakyNet#timeout`!
-    // Because PR #1 did NOT touch `net/**`, batch MUST retry WITHOUT evicting PR #1!
-    let c_full1: ClaimedJob = h
-        .http
-        .post(format!("{}/api/v1/jobs/claim", h.base_url))
-        .bearer_auth(&worker_tok)
-        .json(&ClaimJobRequest {
-            worker_id: "w1".into(),
-            repo: Some("default/qrepo".into()),
-            kinds: Some(vec![JobKind::QueueStage]),
-            profiles: Some(vec!["full_build".into()]),
-        })
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let _: Job = h
-        .http
-        .post(format!("{}/api/v1/jobs/{}/report", h.base_url, c_full1.job.id))
-        .bearer_auth(&worker_tok)
-        .json(&ReportJobRequest {
-            worker_id: "w1".into(),
-            lease_token: c_full1.lease_token,
-            outcome: WorkerOutcome::Completed,
-            summary: Some("flaky failure".into()),
-            first_error: Some("FlakyNet#timeout".into()),
-            variant_results: vec![VariantReportInput {
-                index: 0,
-                commit_oid: c_full1.job.variants[0].commit_oid.clone(),
-                tree_oid: h.tree_of(&c_full1.job),
-                compiler_errors: vec![],
-                test_runner_completed: true,
-                failed_tests: vec!["FlakyNet#timeout".into()],
-                infra_error: false,
-                first_error: Some("FlakyNet#timeout".into()),
-                summary: None,
-                log_url: None,
-            }],
-            log: None,
-        })
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    // Red only in the known flaky test, whose code no PR here changes: the same commit is built once more.
+    let first = h.build("qrepo", &worker_tok, &[], &["FlakyNet#timeout"]).await;
 
     // Verify flaky hit_count incremented and retry job spawned!
     let flk_list: Vec<FlakyTestEntry> = h
@@ -1829,54 +1626,11 @@ async fn m3_and_m4_two_stage_speculative_queue_flaky_provisional_drop_and_issues
         .unwrap();
     assert_eq!(flk_list[0].hit_count, 1);
 
-    // Worker claims retry `full_build` and PASSES -> PR #1 lands on `main`,
+    // The second build is green -> PR #1 lands on `main`,
     // Issue #1 AUTO-CLOSES (`Closes #1`), and Issue #2 becomes UNBLOCKED!
-    let c_full2: ClaimedJob = h
-        .http
-        .post(format!("{}/api/v1/jobs/claim", h.base_url))
-        .bearer_auth(&worker_tok)
-        .json(&ClaimJobRequest {
-            worker_id: "w1".into(),
-            repo: Some("default/qrepo".into()),
-            kinds: Some(vec![JobKind::QueueStage]),
-            profiles: Some(vec!["full_build".into()]),
-        })
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let _: Job = h
-        .http
-        .post(format!("{}/api/v1/jobs/{}/report", h.base_url, c_full2.job.id))
-        .bearer_auth(&worker_tok)
-        .json(&ReportJobRequest {
-            worker_id: "w1".into(),
-            lease_token: c_full2.lease_token,
-            outcome: WorkerOutcome::Completed,
-            summary: Some("green".into()),
-            first_error: None,
-            variant_results: vec![VariantReportInput {
-                index: 0,
-                commit_oid: c_full2.job.variants[0].commit_oid.clone(),
-                tree_oid: h.tree_of(&c_full2.job),
-                compiler_errors: vec![],
-                test_runner_completed: true,
-                failed_tests: vec![],
-                infra_error: false,
-                first_error: None,
-                summary: None,
-                log_url: None,
-            }],
-            log: None,
-        })
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let second = h.build("qrepo", &worker_tok, &[], &[]).await;
+    assert_ne!(second.id, first.id);
+    assert_eq!(second.head_oid, first.head_oid);
 
     // Check PR #1 is merged, Issue #1 is auto-closed, and Issue #2 can now be claimed!
     let pr1_final: PullRequest = h
@@ -1928,4 +1682,278 @@ async fn m3_and_m4_two_stage_speculative_queue_flaky_provisional_drop_and_issues
     assert!(events.iter().any(|e| e.event_type == "queue.evicted" && e.entity_id == "2"));
 
     h.server.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Who may put what into the branch, and whose work is whose
+// ---------------------------------------------------------------------------
+
+/// A principal with the role `write`, a key of its own and a clone.
+struct Writer {
+    token: String,
+    key: PathBuf,
+    dir: PathBuf,
+    _tmp: TempDir,
+}
+
+impl Writer {
+    fn git(&self, args: &[&str]) -> bool {
+        let out = git_in(&self.dir, args, Some(&self.key));
+        if !out.status.success() {
+            eprintln!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        out.status.success()
+    }
+
+    /// One commit with this file on what is checked out.
+    fn commit(&self, file: &str, content: &str) -> String {
+        let path = self.dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+        assert!(self.git(&["add", "-A"]) && self.git(&["commit", "-q", "-m", file]));
+        rev(&self.dir, "HEAD")
+    }
+
+    /// `branch` from the imported main with one commit, pushed.
+    fn branch(&self, branch: &str, file: &str, content: &str) -> String {
+        assert!(self.git(&["checkout", "-q", "-b", branch, "origin/main"]));
+        let head = self.commit(file, content);
+        assert!(self.git(&["push", "-q", "origin", branch]));
+        head
+    }
+}
+
+impl TestHarness {
+    /// The repository `demo` with an imported main, and its writers.
+    async fn demo<const N: usize>(&self, config: RepoConfig, names: [&str; N]) -> [Writer; N] {
+        self.create_repo("demo", Some(config)).await;
+        let source = TempDir::new().unwrap();
+        init_local_repo_with_commit(source.path());
+        assert!(git_in(source.path(), &["branch", "imported"], None).status.success());
+        self.import("demo", source.path()).await;
+        let mut writers = Vec::new();
+        for name in names {
+            let token = self.create_principal_with_token(name, PrincipalKind::Agent, vec![TokenScope::RepoWrite]).await;
+            self.add_member("demo", name, RepoRole::Write).await;
+            let tmp = TempDir::new().unwrap();
+            let (key, public) = generate_ssh_keypair(tmp.path());
+            self.add_ssh_key(name, &public).await;
+            let dir = tmp.path().join("clone");
+            assert!(git_in(tmp.path(), &["clone", "-q", &self.ssh_url("default", "demo"), "clone"], Some(&key)).status.success());
+            writers.push(Writer { token, key, dir, _tmp: tmp });
+        }
+        writers.try_into().ok().unwrap()
+    }
+
+    async fn open_pr(&self, by: &Writer, branch: &str) -> i64 {
+        let pr = self.ok("POST", "repos/default/demo/pulls", &by.token, json!({ "title": branch, "head_branch": branch, "base_branch": "main" })).await;
+        pr["number"].as_i64().unwrap()
+    }
+
+    async fn approve(&self, by: &Writer, pr: i64) -> StatusCode {
+        self.call("POST", &format!("repos/default/demo/pulls/{pr}/approve"), &by.token, json!({})).await.0
+    }
+
+    async fn runner(&self) -> String {
+        let token = self.create_principal_with_token("runner", PrincipalKind::Service, vec![TokenScope::CiWorker]).await;
+        self.add_member("demo", "runner", RepoRole::CiWorker).await;
+        token
+    }
+
+    /// Opened by `a`, approved by `b`, in the queue.
+    async fn ready_pr(&self, a: &Writer, b: &Writer, branch: &str) -> i64 {
+        a.branch(branch, &format!("{branch}.txt"), "new\n");
+        let pr = self.open_pr(a, branch).await;
+        assert_eq!(self.approve(b, pr).await, StatusCode::OK);
+        self.enqueue(a, pr).await;
+        pr
+    }
+
+    async fn enqueue(&self, by: &Writer, pr: i64) {
+        self.ok("POST", &format!("repos/default/demo/pulls/{pr}/enqueue"), &by.token, json!({ "priority": 0 })).await;
+    }
+
+    fn sql(&self, statement: &str) -> usize {
+        self.server.state.db.with_immediate_tx(|tx| Ok(tx.execute(statement, [])?)).unwrap()
+    }
+
+    async fn approved(&self, by: &Writer, pr: i64) -> bool {
+        self.ok("GET", &format!("repos/default/demo/pulls/{pr}/approvals"), &by.token, json!(null)).await["satisfied"] == true
+    }
+}
+
+/// Somebody else opening the PR, on the tip of a push or on a commit below it, does not make the pusher a reviewer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_pushed_a_commit_cannot_approve_it() {
+    let h = TestHarness::start().await;
+    let [a, b, c] = h.demo(one_approval(), ["a", "b", "c"]).await;
+
+    assert!(a.git(&["checkout", "-q", "-b", "work", "origin/main"]));
+    let below = a.commit("one.txt", "1\n");
+    a.commit("two.txt", "2\n");
+    assert!(a.git(&["push", "-q", "origin", "work"]));
+
+    let tip = h.open_pr(&b, "work").await;
+    assert_eq!(h.approve(&a, tip).await, StatusCode::FORBIDDEN);
+
+    assert!(b.git(&["fetch", "-q", "origin"]) && b.git(&["push", "-q", "origin", &format!("{below}:refs/heads/part")]));
+    let part = h.open_pr(&c, "part").await;
+    assert_eq!(h.approve(&a, part).await, StatusCode::FORBIDDEN);
+    assert_eq!(h.approve(&b, part).await, StatusCode::FORBIDDEN);
+    assert!(!h.approved(&c, part).await);
+    assert_eq!(h.approve(&c, tip).await, StatusCode::OK);
+    assert!(h.approved(&c, tip).await);
+}
+
+/// A file that the cut hides may be one no rule speaks of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_off_list_of_files_is_approved_only_under_a_rule_for_all() {
+    let h = TestHarness::start().await;
+    let docs = PathApprovalRule { path_glob: "docs/**".into(), required_count: 1, required_approvers: vec![] };
+    let config = RepoConfig { approval_rules: vec![docs.clone()], changed_files_limit: 1, ..RepoConfig::default() };
+    let [a, b] = h.demo(config, ["a", "b"]).await;
+
+    a.branch("one", "docs/a.txt", "1\n");
+    let one = h.open_pr(&a, "one").await;
+    assert_eq!(h.approve(&b, one).await, StatusCode::OK);
+    assert!(h.approved(&b, one).await);
+
+    assert!(a.git(&["checkout", "-q", "-b", "two"]));
+    a.commit("src/hidden.txt", "2\n");
+    assert!(a.git(&["push", "-q", "origin", "two"]));
+    let two = h.open_pr(&a, "two").await;
+    assert_eq!(h.approve(&b, two).await, StatusCode::OK);
+    assert!(!h.approved(&b, two).await);
+
+    let mut all = h.server.state.get_repo("default", "demo").unwrap().config;
+    all.approval_rules = vec![docs, PathApprovalRule { path_glob: "**".into(), required_count: 1, required_approvers: vec![] }];
+    h.ok("PATCH", "repos/default/demo/config", &h.admin_token, serde_json::to_value(&all).unwrap()).await;
+    assert!(h.approved(&b, two).await);
+}
+
+/// A branch belongs to who pushed it first, also after its deletion; tags and imported branches belong to the admins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_rewrites_or_deletes_what_another_pushed() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let bare = h.server.state.repo_path("default", "demo");
+    let work = a.branch("work", "a.txt", "a\n");
+
+    // Another's branch: no rewrite, no deletion, no commit on top; and what comes in the same push does not count either.
+    let other = b.branch("other", "b.txt", "b\n");
+    assert!(!b.git(&["push", "-q", "--force", "origin", "other:work"]));
+    assert!(!b.git(&["push", "-q", "origin", ":work"]));
+    assert!(!b.git(&["push", "-q", "--force", "origin", "other:fresh", "other:work"]));
+    assert_eq!(rev(&bare, "refs/heads/work"), work);
+    assert!(a.git(&["push", "-q", "origin", "work:fresh"]));
+
+    // Tags and what the import brought.
+    assert!(!a.git(&["push", "-q", "origin", "work:refs/tags/v1"]));
+    assert!(!a.git(&["push", "-q", "--force", "origin", "work:imported"]));
+    assert!(!a.git(&["push", "-q", "origin", ":imported"]));
+    // A client that says "new" of a branch that is there gets no name by it.
+    let repo = h.server.state.get_repo("default", "demo").unwrap();
+    let lie = servegitd::hook::HookRefUpdate { old_oid: ZERO_OID.into(), new_oid: work.clone(), ref_name: "refs/heads/imported".into() };
+    assert!(h.server.state.accept_push(&repo, "a", &[lie], &[]).await.is_err());
+
+    // One's own: everything, and the name is kept.
+    assert!(a.git(&["commit", "-q", "--amend", "-m", "again"]) && a.git(&["push", "-q", "--force", "origin", "work"]));
+    assert!(a.git(&["push", "-q", "origin", ":work"]));
+    assert!(!b.git(&["push", "-q", "origin", "other:work"]));
+    assert!(a.git(&["push", "-q", "origin", "work"]));
+
+    // An admin hands it over.
+    let hand_over = json!({ "branch": "work", "principal": "b" });
+    assert_eq!(h.call("PUT", "repos/default/demo/branch-owner", &b.token, hand_over.clone()).await.0, StatusCode::FORBIDDEN);
+    h.ok("PUT", "repos/default/demo/branch-owner", &h.admin_token, hand_over).await;
+    assert!(!a.git(&["push", "-q", "origin", ":work"]));
+    assert!(b.git(&["push", "-q", "--force", "origin", "other:work"]));
+    assert_eq!(rev(&bare, "refs/heads/work"), other);
+}
+
+/// The branch takes what is approved and what was built, at the head it has now. Each case is a group whose build went
+/// green and that lost one of these before it landed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_unapproved_unbuilt_or_changed_becomes_main() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    let bare = h.server.state.repo_path("default", "demo");
+    let before = rev(&bare, "refs/heads/main");
+    let main = || rev(&bare, "refs/heads/main");
+
+    // No call moves it, not even an admin's.
+    let head = a.branch("bare", "bare.txt", "nobody has read or built this\n");
+    let bare_pr = h.open_pr(&a, "bare").await;
+    let land = json!({ "branch": "main", "expected_old_oid": before, "target_oid": head,
+                       "merged_prs": [{ "number": bare_pr, "expected_head_oid": head, "commit_oid": head }] });
+    h.call("POST", "repos/default/demo/land", &h.admin_token, land).await;
+    assert_eq!(main(), before, "moved without approval and build");
+
+    // Unapproved: it waits, whoever asks for the queue.
+    h.enqueue(&a, bare_pr).await;
+    let status = h.queue_pass("demo").await;
+    assert!(status.active_batches.is_empty());
+    assert_eq!(status.entries[0].waiting_reason.as_deref(), Some("approval_required"));
+
+    // Approved when the build began, not when it ended: the repository asks for two by then.
+    let pr = h.ready_pr(&a, &b, "work").await;
+    let build = h.claim("demo", &runner).await;
+    let mut config = h.server.state.get_repo("default", "demo").unwrap().config;
+    config.approval_rules[0].required_count = 2;
+    h.ok("PATCH", "repos/default/demo/config", &h.admin_token, serde_json::to_value(&config).unwrap()).await;
+    h.report("demo", &runner, build, &[], &[]).await;
+    assert_eq!(main(), before, "not approved any more");
+    config.approval_rules[0].required_count = 1;
+    h.ok("PATCH", "repos/default/demo/config", &h.admin_token, serde_json::to_value(&config).unwrap()).await;
+
+    // Unbuilt: the build that passed is one of another commit.
+    let build = h.claim("demo", &runner).await;
+    assert_eq!(h.sql(&format!("UPDATE jobs SET state = 'passed', head_oid = '{before}' WHERE id = {}", build.job.id)), 1);
+    h.queue_pass("demo").await;
+    assert_eq!(main(), before, "this commit was not built");
+
+    // Changed after approval and start of the build; the server has not heard of it when the green report comes.
+    let build = h.claim("demo", &runner).await;
+    assert!(a.git(&["checkout", "-q", "work"]));
+    let changed = a.commit("work.txt", "something else\n");
+    assert!(a.git(&["push", "-q", bare.to_str().unwrap(), "work"]));
+    h.report("demo", &runner, build, &[], &[]).await;
+    assert_eq!(main(), before, "another head was built");
+    assert!(!h.approved(&b, pr).await);
+
+    // Approved, built, unchanged.
+    assert_eq!(h.approve(&b, pr).await, StatusCode::OK);
+    let built = h.build("demo", &runner, &[], &[]).await;
+    assert_eq!(main(), built.head_oid);
+    assert_eq!(rev(&bare, "main:work.txt"), rev(&bare, &format!("{changed}:work.txt")));
+    assert_eq!(h.server.state.get_pr_row(built.repo_id, bare_pr).unwrap().state, PrState::Open);
+}
+
+/// Killed after a red group was closed and before its PRs were free. The code writes both at once; a database may still hold it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_prs_of_a_dead_group_go_on() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    let mut config = h.server.state.get_repo("default", "demo").unwrap().config;
+    config.queue.paused = true; // until both are in the row, so that they form one group
+    h.ok("PATCH", "repos/default/demo/config", &h.admin_token, serde_json::to_value(&config).unwrap()).await;
+    let one = h.ready_pr(&a, &b, "one").await;
+    let two = h.ready_pr(&a, &b, "two").await;
+    config.queue.paused = false;
+    h.ok("PATCH", "repos/default/demo/config", &h.admin_token, serde_json::to_value(&config).unwrap()).await;
+    let build = h.claim("demo", &runner).await;
+    assert_eq!(h.sql("UPDATE queue_entries SET state = 'in_batch' WHERE state = 'in_batch'"), 2, "both in one group");
+
+    h.sql(&format!("UPDATE jobs SET state = 'failed' WHERE id = {}", build.job.id));
+    h.sql("UPDATE queue_batches SET state = 'failed'");
+    let status = h.queue_pass("demo").await;
+    assert_eq!(status.active_batches.len(), 1, "the next pass builds them again");
+
+    let built = h.build("demo", &runner, &[], &[]).await;
+    assert_eq!(rev(&h.server.state.repo_path("default", "demo"), "refs/heads/main"), built.head_oid);
+    for pr in [one, two] {
+        assert_eq!(h.server.state.get_pr_row(built.repo_id, pr).unwrap().state, PrState::Merged);
+    }
 }

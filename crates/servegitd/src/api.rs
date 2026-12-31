@@ -1,6 +1,6 @@
 use crate::db::sha256_hex;
 use crate::error::{AppError, AppResult};
-use crate::service::{AppState, AuthContext, IdempotencyCheck, LandIdempotencyFinalize};
+use crate::service::{AppState, AuthContext, IdempotencyCheck};
 use axum::{
     Json, Router,
     body::{Body, Bytes},
@@ -33,6 +33,7 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/repos/{org}/{repo}/members/{principal}",
             put(set_repo_member),
         )
+        .route("/api/v1/repos/{org}/{repo}/branch-owner", put(set_branch_owner))
         // Pull Requests & Atomic Branch Land
         .route("/api/v1/repos/{org}/{repo}/pulls", post(create_pr).get(list_prs))
         .route(
@@ -64,7 +65,6 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/repos/{org}/{repo}/flaky-tests",
             post(upsert_flaky_test).get(list_flaky_tests),
         )
-        .route("/api/v1/repos/{org}/{repo}/land", post(land_branch))
         // Issues (Milestone 4)
         .route(
             "/api/v1/repos/{org}/{repo}/issues",
@@ -363,11 +363,7 @@ async fn update_repo_config(
     let repo = state.get_repo(&org, &repo_name)?;
     state.require_repo_access(&auth, repo.id, TokenScope::Admin, RepoRole::is_admin)?;
     let updated = state.update_repo_config(auth.principal.id, &repo, cfg)?;
-    if updated.config.queue.enabled && !updated.config.queue.paused {
-        for b in &updated.config.protected_branches {
-            let _ = state.advance_queue(&updated, b).await;
-        }
-    }
+    state.wake_queue();
     Ok(Json(updated))
 }
 
@@ -381,6 +377,19 @@ async fn set_repo_member(
     let repo = state.get_repo(&org, &repo_name)?;
     state.require_repo_access(&auth, repo.id, TokenScope::Admin, RepoRole::is_admin)?;
     state.set_repo_member(auth.principal.id, &repo, &principal, req.role)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_branch_owner(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name)): Path<(String, String)>,
+    Json(req): Json<SetBranchOwnerRequest>,
+) -> AppResult<StatusCode> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::Admin, RepoRole::is_admin)?;
+    state.set_branch_owner(auth.principal.id, &repo, &req)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -484,10 +493,7 @@ async fn approve_pr(
     let repo = state.get_repo(&org, &repo_name)?;
     state.require_repo_access(&auth, repo.id, TokenScope::RepoWrite, RepoRole::can_write)?;
     let app = state.approve_pr(&auth.principal, &repo, number, req).await?;
-    // Advance queue immediately in case this PR was waiting for approval!
-    if let Ok(pr) = state.get_pr_row(repo.id, number) {
-        let _ = state.advance_queue(&repo, &pr.base_branch).await;
-    }
+    state.wake_queue();
     Ok(Json(app))
 }
 
@@ -515,43 +521,6 @@ async fn get_pr_resolution_diff(
     Ok(Json(diff))
 }
 
-async fn land_branch(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((org, repo_name)): Path<(String, String)>,
-    method: Method,
-    uri: Uri,
-    body: Bytes,
-) -> Response {
-    let auth = match extract_auth(&state, &headers) {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
-    let repo = match state.get_repo(&org, &repo_name) {
-        Ok(r) => r,
-        Err(e) => return e.into_response(),
-    };
-    let role = match state.require_repo_access(
-        &auth,
-        repo.id,
-        TokenScope::BranchLand,
-        RepoRole::can_land,
-    ) {
-        Ok(r) => r,
-        Err(e) => return e.into_response(),
-    };
-    run_idempotent(&state, &auth, &headers, &method, &uri, &body, StatusCode::OK, |idem_key| async {
-        let req: LandBranchRequest = parse_json(&body)?;
-        let finalize = idem_key.map(|key| LandIdempotencyFinalize {
-            principal_id: auth.principal.id,
-            key,
-        });
-        state
-            .land_branch(&auth.principal, role, &repo, req, finalize)
-            .await
-    })
-    .await
-}
 
 // ---------------------------------------------------------------------------
 // Trials & Jobs & Worker Protocol
@@ -701,9 +670,7 @@ async fn report_job(
     let auth = extract_auth(&state, &headers)?;
     let job = state.report_job(&auth, job_id, req).await?;
     if job.kind == JobKind::QueueStage {
-        if let Err(e) = state.advance_queue_for_job(job.id).await {
-            tracing::warn!(job_id = job.id, "advance_queue_for_job failed: {e}");
-        }
+        state.wake_queue();
     }
     Ok(Json(job))
 }

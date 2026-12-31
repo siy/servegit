@@ -25,6 +25,12 @@ enum Commands {
         #[arg(long, default_value = "admin")]
         name: String,
     },
+    /// Fill an empty repository (created if it does not exist) from a bare repository on this machine. Only while the daemon is stopped.
+    Import {
+        /// `<org>/<name>`
+        repo: String,
+        source: PathBuf,
+    },
     /// Backup, restore, and automated restore-test operations.
     Backup {
         #[command(subcommand)]
@@ -155,6 +161,16 @@ fn main() {
                     }))
                     .unwrap()
                 );
+                Ok(())
+            }
+            Commands::Import { repo, source } => {
+                let (org, name) = repo.split_once('/').ok_or("the repository is named <org>/<name>")?;
+                let _lock = servegitd::git::acquire_instance_lock(&cfg.pid_lock_path())
+                    .map_err(|e| format!("{e} (stop servegitd before an import)"))?;
+                let db = Db::open(&cfg.db_path(), &cfg.default_org).map_err(|e| e.to_string())?;
+                let state = AppState::new(cfg, db);
+                let repo = state.import_repo(org, name, &source).await.map_err(|e| e.to_string())?;
+                println!("{}", serde_json::to_string_pretty(&repo).unwrap());
                 Ok(())
             }
             Commands::Backup { cmd } => match cmd {

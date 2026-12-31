@@ -1,7 +1,7 @@
 use crate::error::{AppError, AppResult};
 use crate::service::AppState;
 use serde::{Deserialize, Serialize};
-use servegit_core::validate_oid;
+use servegit_core::{ZERO_OID, validate_oid};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -39,6 +39,8 @@ pub struct HookRefUpdate {
 struct HookRequest {
     token: String,
     updates: Vec<HookRefUpdate>,
+    /// Every commit the push brings, the ones below its tips too.
+    commits: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -208,15 +210,15 @@ async fn handle_hook_connection(stream: UnixStream, state: AppState) -> AppResul
 
     let guard = state.gate.clone().read_owned().await;
     state.hook_sessions.hold_gate(&req.token, guard);
-    let resp = evaluate_pre_receive(&state, &req);
+    let resp = evaluate_pre_receive(&state, &req).await;
     let mut out = serde_json::to_string(&resp)?;
     out.push('\n');
     writer.write_all(out.as_bytes()).await?;
     Ok(())
 }
 
-fn evaluate_pre_receive(state: &AppState, req: &HookRequest) -> HookResponse {
-    let Some((repo_id, principal_id, _principal_name)) =
+async fn evaluate_pre_receive(state: &AppState, req: &HookRequest) -> HookResponse {
+    let Some((repo_id, principal_id, principal_name)) =
         state.hook_sessions.begin_evaluate(&req.token)
     else {
         return HookResponse {
@@ -291,7 +293,7 @@ fn evaluate_pre_receive(state: &AppState, req: &HookRequest) -> HookResponse {
                 return HookResponse {
                     allowed: false,
                     message: Some(format!(
-                        "direct push to protected branch '{branch}' is forbidden; open a PR or use `sg branch land`"
+                        "direct push to protected branch '{branch}' is forbidden; open a PR and enqueue it"
                     )),
                 };
             }
@@ -309,6 +311,10 @@ fn evaluate_pre_receive(state: &AppState, req: &HookRequest) -> HookResponse {
                 u.ref_name
             )),
         };
+    }
+
+    if let Err(e) = state.accept_push(&repo, &principal_name, &req.updates, &req.commits).await {
+        return HookResponse { allowed: false, message: Some(e.to_string()) };
     }
 
     state
@@ -362,6 +368,19 @@ pub fn run_pre_receive_client() -> i32 {
         });
     }
 
+    // Asked here and not in the daemon: until this hook says yes, only git's own children see the new objects.
+    let mut commits = Vec::new();
+    let tips: Vec<&str> = updates.iter().map(|u| u.new_oid.as_str()).filter(|o| *o != ZERO_OID).collect();
+    if !tips.is_empty() {
+        match std::process::Command::new("git").arg("rev-list").args(&tips).args(["--not", "--all"]).output() {
+            Ok(out) if out.status.success() => commits.extend(String::from_utf8_lossy(&out.stdout).lines().map(str::to_string)),
+            _ => {
+                eprintln!("servegit pre-receive: failed listing the pushed commits");
+                return 1;
+            }
+        }
+    }
+
     let mut stream = match StdUnixStream::connect(&sock_path) {
         Ok(s) => s,
         Err(e) => {
@@ -372,7 +391,7 @@ pub fn run_pre_receive_client() -> i32 {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(HOOK_READ_TIMEOUT_SECS)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(HOOK_READ_TIMEOUT_SECS)));
 
-    let req = HookRequest { token, updates };
+    let req = HookRequest { token, updates, commits };
     let mut payload = match serde_json::to_string(&req) {
         Ok(s) => s,
         Err(e) => {

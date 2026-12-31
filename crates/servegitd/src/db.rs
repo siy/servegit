@@ -123,6 +123,22 @@ CREATE TABLE IF NOT EXISTS pr_head_history (
     UNIQUE(pr_id, head_oid)
 );
 
+-- Who pushed which commit: a pusher's approval of it does not count.
+CREATE TABLE IF NOT EXISTS pushes (
+    repo_id      INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    oid          TEXT NOT NULL,
+    principal_id INTEGER NOT NULL REFERENCES principals(id),
+    PRIMARY KEY (repo_id, oid, principal_id)
+) WITHOUT ROWID;
+
+-- Whose a branch name is: its first pusher's, also after its deletion. No row: only the admins'.
+CREATE TABLE IF NOT EXISTS branch_owners (
+    repo_id      INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    branch       TEXT NOT NULL,
+    principal_id INTEGER NOT NULL REFERENCES principals(id),
+    PRIMARY KEY (repo_id, branch)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS pr_approvals (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
     pr_id              INTEGER NOT NULL REFERENCES pull_requests(id) ON DELETE CASCADE,
@@ -213,11 +229,8 @@ CREATE TABLE IF NOT EXISTS queue_batches (
     head_oid               TEXT NOT NULL,
     target_ref             TEXT NOT NULL,
     pr_specs_json          TEXT NOT NULL,
-    stage_index            INTEGER NOT NULL DEFAULT 0,
     job_id                 INTEGER REFERENCES jobs(id),
-    state                  TEXT NOT NULL CHECK(state IN ('building', 'testing', 'passed', 'failed', 'landed', 'invalidated')),
-    flaky_retries          INTEGER NOT NULL DEFAULT 0,
-    provisional_suspect_pr INTEGER,
+    state                  TEXT NOT NULL CHECK(state IN ('testing', 'failed', 'landed', 'invalidated')),
     created_at             INTEGER NOT NULL,
     updated_at             INTEGER NOT NULL
 );
@@ -237,6 +250,7 @@ CREATE TABLE IF NOT EXISTS queue_entries (
     eviction_reason       TEXT,
     eviction_details_json TEXT,
     batch_id              INTEGER REFERENCES queue_batches(id),
+    group_max             INTEGER,
     created_at            INTEGER NOT NULL,
     updated_at            INTEGER NOT NULL
 );

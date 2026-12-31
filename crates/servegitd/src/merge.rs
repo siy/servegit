@@ -37,6 +37,10 @@ pub async fn rev_tree(repo_path: &Path, spec: &str, timeout_secs: u64) -> AppRes
 }
 
 /// Create a commit object in a bare repository without touching any working tree.
+pub async fn first_parent(repo_path: &Path, commit: &str, timeout_secs: u64) -> AppResult<String> {
+    git::resolve_commit(repo_path, &format!("{commit}^1"), timeout_secs).await
+}
+
 pub async fn commit_tree(
     repo_path: &Path,
     tree_oid: &str,
