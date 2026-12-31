@@ -92,7 +92,7 @@ The server listens on `127.0.0.1` only, until its `servegit.toml` says otherwise
    `127.0.0.1` may be left in it.
 3. Move the folder to `/etc/servegit-runner` on the build machine, for example with `scp -rp`, and delete it here. It
    holds the token and the key.
-4. There make the user of the builds with `useradd`, then go on as above from `sg runner start`.
+4. There install `sg` and git, make the user of the builds with `useradd`, then go on as above from `sg runner start`.
 
 ## What a build can do, and what it cannot
 
@@ -177,6 +177,11 @@ The runner of the queue is one of its own, with its own build user:
 ```sh
 sg runner add queue1 /etc/servegit-queue --for queue -R default/demo
 ```
+
+To build on a machine of its own, go through [the four steps](#on-a-second-machine) with `--for queue`, a new name, the
+folder `/etc/servegit-queue` and the user `build-queue`, and make the service `servegit-queue` there as in
+[step 4 of the set-up](operation.md#from-the-programs-to-the-first-landed-change). If the server has a runner of the
+queue itself, end that one first: `systemctl disable --now servegit-queue`.
 
 The server holds to this whatever the runner asks for, and only the build of a queue stage moves `main`: a green trial,
 even of the very same commit, does not stand in for it.

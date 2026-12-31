@@ -59,7 +59,8 @@ sleep 2 && sg auth status                                     # says who you are
 ```
 
 **4. A runner for the merge queue.** It builds as a user of its own. The build here is `true`, which is always green; put
-your command in its place, for example `sh ci/build.sh`.
+your command in its place, for example `sh ci/build.sh`. If a machine of its own is to build, get through these steps
+with `true` first, then [move the runner there](runner.md#the-merge-queue).
 
 ```sh
 useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin build-queue
