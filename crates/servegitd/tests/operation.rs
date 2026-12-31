@@ -2655,6 +2655,8 @@ async fn a_connection_that_is_held_back_without_a_sign_is_made_anew_and_no_event
     let straight = std::mem::replace(&mut site.http, proxy);
     let watcher = site.waiting(&me, &["watch", "--mine"]).await;
     let mut wait = site.waiting(&me, &["pr", "wait", &number.to_string()]).await;
+    let follower = site.waiting(&me, &["events", "--follow"]).await;
+    let before = follower.said();
     site.http = straight;
 
     // Longer than it takes to hear that all is well, and to look again.
@@ -2664,12 +2666,18 @@ async fn a_connection_that_is_held_back_without_a_sign_is_made_anew_and_no_event
     site.call(Method::PATCH, &format!("/repos/default/app/pulls/{number}"), json!({"state": "closed"})).await;
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert_eq!((watcher.said(), wait.said()), (String::new(), String::new()), "it was not held back");
+    assert_eq!(follower.said(), before, "it was not held back");
     holds.store(false, Ordering::Relaxed);
 
     let away = "the server does not answer, trying again\n";
     assert_eq!(wait.end().await, (1, format!("{away}PR {number} closed\n")));
     watcher.until(&format!("PR {number} pr.")).await;
     assert!(watcher.said().starts_with(away), "{}", watcher.said());
+    // Each event once, in its order.
+    follower.until("pr.updated").await;
+    let said = follower.said().replacen(away, "", 1);
+    let numbers: Vec<i64> = said.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()["seq"].as_i64().unwrap()).collect();
+    assert!(numbers.len() >= 3 && numbers.iter().copied().eq(1..=numbers.len() as i64), "{said}");
 }
 
 #[tokio::test]

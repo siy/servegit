@@ -1,6 +1,7 @@
-//! `sg pr wait` and `sg watch --mine`: an agent starts them in the background, and what they print wakes it.
+//! `sg pr wait` and `sg watch --mine`: an agent starts them in the background, and what they print wakes it. With them the
+//! other commands that wait for the server.
 //!
-//! It goes straight into the agent's context, and strangers write titles, branch names, comments and logs. So a line holds
+//! What those two print goes straight into the agent's context, and strangers write titles, branch names, comments and logs. So a line holds
 //! only numbers, words of servegit and commit ids; every other text of an answer passes through `word` or `commit`.
 
 use crate::{CliErr, Client, say};
@@ -27,6 +28,7 @@ const LOST: i32 = 7;
 /// The events of a repository, across restarts of the server.
 struct Tail {
     client: Client,
+    /// `org/name`, or empty for the events of all repositories.
     repo: String,
     /// The last event seen.
     seq: i64,
@@ -47,26 +49,27 @@ enum Next {
 }
 
 impl Tail {
-    /// From `since` on, or from now on.
-    async fn start(client: &Client, (org, name): (String, String), since: Option<i64>) -> Result<Tail, CliErr> {
+    fn new(client: &Client, repo: String) -> Result<Tail, CliErr> {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(SILENCE)
             .build()
             .map_err(|e| CliErr::generic(e.to_string()))?;
         let client = Client { http, base_url: client.base_url.clone(), token: client.token.clone(), idem_key: None };
-        let repo = format!("{org}/{name}");
-        let mut tail = Tail { client, repo, seq: 0, stream: None, buf: Vec::new(), heard: Instant::now(), told: false };
-        // A fault of this first request ends the command: the address may be wrong.
-        tail.seq = match since {
-            Some(seq) => seq,
-            None => newest(&tail.events(i64::MAX, false).await?)?,
-        };
+        Ok(Tail { client, repo, seq: 0, stream: None, buf: Vec::new(), heard: Instant::now(), told: false })
+    }
+
+    /// From `since` on, or from now on. A fault of this first request ends the command: the address may be wrong.
+    async fn start(client: &Client, repo: String, since: Option<i64>) -> Result<Tail, CliErr> {
+        let mut tail = Tail::new(client, repo)?;
+        let newest = newest(&tail.events(since.unwrap_or(i64::MAX), false).await?)?;
+        tail.seq = since.unwrap_or(newest);
         Ok(tail)
     }
 
     async fn events(&self, since: i64, follow: bool) -> Result<Response, CliErr> {
-        self.client.answer(&format!("/api/v1/events?repo={}&since={since}&follow={follow}", self.repo)).await
+        let repo = if self.repo.is_empty() { String::new() } else { format!("&repo={}", self.repo) };
+        self.client.answer(&format!("/api/v1/events?since={since}&follow={follow}{repo}")).await
     }
 
     /// `path` is that of a thing in the repository.
@@ -198,8 +201,8 @@ async fn look(tail: &mut Tail, number: i64) -> Result<Option<(&'static str, Stri
     })
 }
 
-pub async fn pr_wait(client: &Client, repo: (String, String), number: i64, json: bool) -> Result<(), CliErr> {
-    let mut tail = Tail::start(client, repo, None).await?;
+pub async fn pr_wait(client: &Client, (org, name): (String, String), number: i64, json: bool) -> Result<(), CliErr> {
+    let mut tail = Tail::start(client, format!("{org}/{name}"), None).await?;
     let (end, more) = 'end: loop {
         let looked = Instant::now();
         if let Some(end) = look(&mut tail, number).await? {
@@ -231,8 +234,8 @@ pub async fn pr_wait(client: &Client, repo: (String, String), number: i64, json:
 }
 
 /// The job when it has ended.
-pub async fn job_wait(client: &Client, repo: (String, String), id: i64, poll: Duration) -> Result<Job, CliErr> {
-    let mut tail = Tail::start(client, repo, Some(0)).await?;
+pub async fn job_wait(client: &Client, (org, name): (String, String), id: i64, poll: Duration) -> Result<Job, CliErr> {
+    let mut tail = Tail::new(client, format!("{org}/{name}"))?;
     let path = format!("jobs/{id}");
     // A fault of the first request ends the command: the address may be wrong.
     let mut job: Job = tail.client.send(Method::GET, &format!("/api/v1/repos/{}/{path}", tail.repo), None::<&()>).await?;
@@ -276,8 +279,8 @@ impl Mine {
     }
 }
 
-pub async fn watch(client: &Client, repo: (String, String), since: Option<i64>, json: bool) -> Result<(), CliErr> {
-    let mut tail = Tail::start(client, repo, since).await?;
+pub async fn watch(client: &Client, (org, name): (String, String), since: Option<i64>, json: bool) -> Result<(), CliErr> {
+    let mut tail = Tail::start(client, format!("{org}/{name}"), since).await?;
     let me: WhoAmI = tail.client.send(Method::GET, "/api/v1/principals/me", None::<&()>).await?;
     let mut mine = Mine { name: me.principal.name, pulls: HashMap::new(), jobs: HashMap::new() };
     loop {
@@ -310,6 +313,24 @@ pub async fn watch(client: &Client, repo: (String, String), since: Option<i64>, 
                     say(format_args!("{}", format!("{} {what} {number} {event} {more}", e.seq).trim_end()))
                 }
             }
+        };
+        if !read_on {
+            return Ok(());
+        }
+    }
+}
+
+/// `sg events --follow`: each event as the server gives it, one JSON object to a line.
+pub async fn follow(client: &Client, repo: String, since: i64) -> Result<(), CliErr> {
+    let mut tail = Tail::start(client, repo, Some(since)).await?;
+    loop {
+        let read_on = match tail.next().await? {
+            Next::Quiet => true,
+            Next::Gone(seq) => {
+                eprintln!("the server has no event {seq} any more: some may be missing here, going on from now");
+                true
+            }
+            Next::Event(e) => say(format_args!("{}", json!(e))),
         };
         if !read_on {
             return Ok(());
@@ -376,7 +397,7 @@ mod tests {
         assert_eq!(wait_ends_with(&answers).await, "HTTP 404: ");
 
         let client = server(&[("502 Bad Gateway", "")]).await;
-        let mut tail = Tail::start(&client, ("o".into(), "r".into()), None).await.ok().unwrap();
+        let mut tail = Tail::start(&client, "o/r".into(), None).await.ok().unwrap();
         tail.heard = long_ago();
         let end = tokio::time::timeout(Duration::from_secs(1), tail.ask::<Value>("pulls/7")).await;
         let end = end.expect("it waits on").expect_err("no fault");
@@ -390,7 +411,7 @@ mod tests {
         // The head of the answer comes, and of its body never a byte.
         let held = format!("200 OK\r\n{NEWEST_EVENT}: 1\r\nContent-Length: 9");
         let client = server(&[(&held, "")]).await;
-        let mut tail = Tail::start(&client, ("o".into(), "r".into()), None).await.ok().unwrap();
+        let mut tail = Tail::start(&client, "o/r".into(), None).await.ok().unwrap();
         // The real time is that of `SILENCE`; a test of the whole program waits for it.
         tail.client.http = reqwest::Client::builder().read_timeout(Duration::from_millis(200)).build().unwrap();
         for _ in 0..2 {
@@ -405,7 +426,7 @@ mod tests {
     #[tokio::test]
     async fn without_the_event_stream_every_answer_counts() {
         let client = server(&[("200 OK", "1"), ("502 Bad Gateway", ""), ("404 Not Found", "")]).await;
-        let mut tail = Tail::start(&client, ("o".into(), "r".into()), None).await.ok().unwrap();
+        let mut tail = Tail::start(&client, "o/r".into(), None).await.ok().unwrap();
         tail.heard = long_ago();
         assert_eq!(tail.ask_only::<Value>("jobs/7").await.ok(), Some(json!(1)));
         assert_eq!(tail.ask_only::<Value>("jobs/7").await.expect_err("no fault").message, "HTTP 404: ");

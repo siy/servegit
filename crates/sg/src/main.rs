@@ -1946,61 +1946,27 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                     .or_else(detect_git_repo)
                     .map(|(o, r)| format!("{o}/{r}"))
             };
-            let mut qs = format!("since={since}&follow={follow}&limit={limit}");
+            if follow {
+                return watch::follow(&client, repo_param.unwrap_or_default(), since).await;
+            }
+            let mut qs = format!("since={since}&limit={limit}");
             if let Some(rp) = repo_param {
                 qs.push_str(&format!("&repo={rp}"));
             }
             let path = format!("/api/v1/events?{qs}");
-            if !follow {
-                let events: Vec<Event> = client.send(Method::GET, &path, None::<&()>).await?;
-                print_output(cli.json, &events, || {
-                    events
-                        .iter()
-                        .map(|e| {
-                            format!(
-                                "[{}] {} {}:{} {}",
-                                e.seq, e.event_type, e.entity_type, e.entity_id, e.payload
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                });
-            } else {
-                let url = format!("{}{}", client.base_url.trim_end_matches('/'), path);
-                let resp = client
-                    .http
-                    .get(&url)
-                    .bearer_auth(&client.token)
-                    .send()
-                    .await
-                    .map_err(|e| CliErr::generic(e.to_string()))?;
-                if !resp.status().is_success() {
-                    let st = resp.status();
-                    let txt = resp.text().await.unwrap_or_default();
-                    return Err(parse_error_response(st, &txt));
-                }
-                let mut stream = resp.bytes_stream();
-                let mut buf = Vec::<u8>::new();
-                while let Some(chunk) = stream.next().await {
-                    let bytes = chunk.map_err(|e| CliErr::generic(e.to_string()))?;
-                    buf.extend_from_slice(&bytes);
-                    while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                        let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
-                        let line = String::from_utf8_lossy(&line_bytes);
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() && !say(format_args!("{trimmed}")) {
-                            return Ok(());
-                        }
-                    }
-                }
-                if !buf.is_empty() {
-                    let line = String::from_utf8_lossy(&buf);
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        println!("{trimmed}");
-                    }
-                }
-            }
+            let events: Vec<Event> = client.send(Method::GET, &path, None::<&()>).await?;
+            print_output(cli.json, &events, || {
+                events
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "[{}] {} {}:{} {}",
+                            e.seq, e.event_type, e.entity_type, e.entity_id, e.payload
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
         }
     }
 
