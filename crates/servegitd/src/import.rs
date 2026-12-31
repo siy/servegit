@@ -31,6 +31,8 @@ impl AppState {
             vec!["fetch", "--quiet", "--atomic", "--no-tags", "--", &source, "refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*",
                  "refs/pull/*:refs/archive/pull/*"],
             vec!["pack-refs", "--all"],
+            // Every push asks which commits are new against all refs: with many thousands of refs the graph answers four times faster.
+            vec!["commit-graph", "write", "--reachable"],
         ] {
             let out = git::run_git_output(Some(&path), &args, None, FETCH_SECS).await?;
             if !out.status.success() {
