@@ -25,8 +25,8 @@ in the environment. `--for trials` lets it claim `trial` and `pr_check`, `--for 
 gets both this way, because whoever runs unlanded code must not hold a token whose word lets a change land.
 
 The runner is started by root, the builds are not. If the server gets another SSH key, put the one that
-`GET /api/v1/ssh-host-key` says into `known_hosts`, after the word `servegit`. Without that file the `known_hosts` of root
-has to know the server. An option in `$GIT_SSH_COMMAND` wins over both. The runner's own git reads no settings, neither those of the machine nor root's.
+`GET /api/v1/ssh-host-key` says into `known_hosts`, after the word `servegit`. To check the server in another way delete
+that file: then the `known_hosts` of root has to know it, or `$GIT_SSH_COMMAND` says how. The runner's own git reads no settings, neither those of the machine nor root's.
 
 ## Under systemd
 
