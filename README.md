@@ -138,4 +138,4 @@ The second one kills the server at random moments under load and looks from outs
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or Apache-2.0.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

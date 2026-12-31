@@ -54,7 +54,7 @@ jobs:
           mkdir -p "dist/${PKG}"
           cp "target/${{ matrix.target }}/release/servegitd" "dist/${PKG}/"
           cp "target/${{ matrix.target }}/release/sg" "dist/${PKG}/"
-          cp README.md LICENSE-MIT "dist/${PKG}/"
+          cp README.md LICENSE-MIT LICENSE-APACHE "dist/${PKG}/"
           tar -czf "dist/${PKG}.tar.gz" -C dist "${PKG}"
 
       - name: Upload build artifact
