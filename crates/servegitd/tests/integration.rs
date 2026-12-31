@@ -2025,6 +2025,24 @@ impl TestHarness {
     }
 }
 
+/// Git cannot move the branch: the pass ends instead of trying for ever, and a later one lands the group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_branch_that_cannot_be_moved_does_not_hold_the_server() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    let pr = h.ready_pr(&a, &b, "one").await;
+    let build = h.claim("demo", &runner).await;
+    let lock = h.server.state.repo_path("default", "demo").join("refs/heads/main.lock");
+    std::fs::write(&lock, "").unwrap();
+    tokio::time::timeout(Duration::from_secs(20), h.report("demo", &runner, build, &[], &[])).await.expect("the pass ends");
+    assert_eq!(h.pr(pr).state, PrState::Open);
+
+    std::fs::remove_file(&lock).unwrap();
+    h.queue_pass("demo").await;
+    assert_eq!(h.pr(pr).state, PrState::Merged);
+}
+
 /// `culprit` removes what a file of `innocent` uses: the compiler names the file of the innocent one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pr_that_a_compiler_error_names_is_built_alone_before_it_is_judged() {

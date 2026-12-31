@@ -250,7 +250,7 @@ impl AppState {
             }
             let job = root.job_id.map(|id| self.get_job(id)).transpose()?;
             match job.as_ref().map(|j| j.state) {
-                Some(JobState::Passed) => return self.land_group_locked(repo, root).await.map(|()| true),
+                Some(JobState::Passed) => return self.land_group_locked(repo, root).await,
                 Some(JobState::Failed) => {
                     let result = job.and_then(|j| j.result);
                     if let (Some(job_id), Some(r)) = (root.job_id, &result) {
@@ -378,13 +378,15 @@ impl AppState {
     }
 
     /// Moves the branch to the group's commit, if the gate says yes: intent, compare-and-swap, completion.
-    async fn land_group_locked(&self, repo: &Repo, root: &QueueBatch) -> AppResult<()> {
+    /// False: git could not move it, and this pass is over; the next one comes in its time and tries again.
+    async fn land_group_locked(&self, repo: &Repo, root: &QueueBatch) -> AppResult<bool> {
         self.reconcile_repo_prs_locked(repo, None).await?;
         if !self.list_active_batches(repo.id, &root.branch)?.iter().any(|b| b.id == root.id) {
-            return Ok(()); // a head had moved: that ended the group
+            return Ok(true); // a head had moved: that ended the group
         }
         if let Some(why) = self.may_become_main(repo, root).await? {
-            return self.close_group(repo, root.id, "invalidated", &why, Verdict::NoneYet);
+            self.close_group(repo, root.id, "invalidated", &why, Verdict::NoneYet)?;
+            return Ok(true);
         }
         let merged: Vec<LandPrSpec> = root
             .pr_specs
@@ -406,14 +408,14 @@ impl AppState {
         )
         .await;
         if let Err(e) = moved {
-            // Whether the ref moved is read from the ref, not from the error: the next pass settles the intent.
+            // Whether the ref moved is read from the ref, not from the error.
             tracing::warn!("moving '{}' failed: {e}", root.branch);
             self.reconcile_pending_ref_ops_for_repo_locked(repo).await?;
-            return Ok(());
+            return Ok(!self.list_active_batches(repo.id, &root.branch)?.iter().any(|b| b.id == root.id));
         }
         let landed = self.finalize_land_op_committed(op)?;
         self.after_land_locked(repo, &landed).await;
-        Ok(())
+        Ok(true)
     }
 
     /// The PR's change on top of `onto`, as a tree.
