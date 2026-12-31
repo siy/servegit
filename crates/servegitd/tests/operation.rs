@@ -672,6 +672,57 @@ impl Site {
     }
 }
 
+/// The files below `dir` that hold `text`.
+fn files_with(dir: &Path, text: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+        if entry.is_dir() {
+            found.extend(files_with(&entry, text));
+        } else if std::fs::read(&entry).is_ok_and(|b| b.windows(text.len()).any(|w| w == text.as_bytes())) {
+            found.push(entry);
+        }
+    }
+    found
+}
+
+/// Whoever reads the disk or a backup finds no token, not even as the kept answer to a request with an idempotency key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_is_nowhere_on_the_disk() {
+    let mut site = Site::start("").await;
+    let ask = |key: &str| {
+        let url = format!("{}/principals/runner/tokens", site.http);
+        let new = json!({"name": key, "scopes": ["ci:worker"]});
+        reqwest::Client::new().post(url).bearer_auth(&site.token).header("Idempotency-Key", key).json(&new).send()
+    };
+    let made: Value = ask("once").await.unwrap().json().await.unwrap();
+    let token = made["token"].as_str().unwrap();
+    assert_eq!(files_with(&site.path("data"), token), Vec::<PathBuf>::new());
+    let again = ask("once").await.unwrap();
+    assert_eq!(again.status().as_u16(), 409);
+    assert!(again.text().await.unwrap().contains("shown only once"));
+    let tokens = site.call(Method::GET, "/tokens", json!({})).await;
+    assert_eq!(tokens.as_array().unwrap().iter().filter(|t| t["name"] == "once").count(), 1);
+
+    // As an older version left it: one answer is still kept, one is deleted and its bytes are still in the file.
+    site.signal(libc::SIGTERM);
+    assert!(site.wait_for_end().await.success());
+    let db = rusqlite::Connection::open(site.path("data/servegit.db")).unwrap();
+    for (key, body) in [("kept", "sg_old_kept"), ("gone", "sg_old_gone"), ("other", "none")] {
+        let row = "INSERT INTO idempotency_keys SELECT principal_id, ?1, method, path_with_query, request_hash, state, 201, ?2, created_at, expires_at
+                   FROM idempotency_keys WHERE key = 'once'";
+        assert_eq!(db.execute(row, [key, &json!({"id": 1, "token": body}).to_string()]).unwrap(), 1);
+    }
+    db.execute_batch("DELETE FROM idempotency_keys WHERE key = 'gone'; PRAGMA user_version = 0;").unwrap();
+    drop(db);
+    assert_eq!(files_with(&site.path("data"), "sg_old_gone").len(), 1);
+    site.daemon = Site::spawn(site.dir.path());
+    site.wait_until_up().await;
+    assert_eq!(files_with(&site.path("data"), "sg_old_"), Vec::<PathBuf>::new());
+    let db = rusqlite::Connection::open(site.path("data/servegit.db")).unwrap();
+    let keys: String = db.query_row("SELECT group_concat(key) FROM (SELECT key FROM idempotency_keys ORDER BY key)", [], |r| r.get(0)).unwrap();
+    assert_eq!(keys, "once,other");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_withdrawn_token_is_refused_and_its_job_goes_to_another() {
     let site = Site::start(QUICK).await;

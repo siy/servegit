@@ -227,6 +227,26 @@ where
     F: FnOnce(Option<String>) -> Fut,
     Fut: std::future::Future<Output = AppResult<T>>,
 {
+    run_idempotent_once(state, auth, headers, method, uri, raw_body, success_status, None, f).await
+}
+
+/// With `repeat`, that is kept for a repeated request in place of the answer, which holds a secret.
+async fn run_idempotent_once<T, F, Fut>(
+    state: &AppState,
+    auth: &AuthContext,
+    headers: &HeaderMap,
+    method: &Method,
+    uri: &Uri,
+    raw_body: &[u8],
+    success_status: StatusCode,
+    repeat: Option<AppError>,
+    f: F,
+) -> Response
+where
+    T: Serialize,
+    F: FnOnce(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = AppResult<T>>,
+{
     let idem_key = extract_idem_key(headers);
     let mut guard = IdemDropGuard {
         state: state.clone(),
@@ -256,7 +276,11 @@ where
         Ok(val) => {
             let body = serde_json::to_string(&val).unwrap_or_else(|_| "{}".into());
             if let Some(key) = guard.key.take() {
-                state.finish_idempotency(auth.principal.id, &key, success_status.as_u16(), &body);
+                let (status, kept) = match &repeat {
+                    Some(e) => (e.code.http_status(), serde_json::to_string(&e.envelope()).unwrap_or_else(|_| "{}".into())),
+                    None => (success_status.as_u16(), body.clone()),
+                };
+                state.finish_idempotency(auth.principal.id, &key, status, &kept);
             }
             json_response(success_status, body)
         }
@@ -347,7 +371,8 @@ async fn create_token(
     if let Err(e) = auth.require_admin() {
         return e.into_response();
     }
-    run_idempotent(&state, &auth, &headers, &method, &uri, &body, StatusCode::CREATED, |_| async {
+    let repeat = AppError::conflict("this request has made a token already, and a token is shown only once: revoke it and make another one");
+    run_idempotent_once(&state, &auth, &headers, &method, &uri, &body, StatusCode::CREATED, Some(repeat), |_| async {
         let req: CreateTokenRequest = parse_json(&body)?;
         state.create_api_token(Some(auth.principal.id), &name, req)
     })

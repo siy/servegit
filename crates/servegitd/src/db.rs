@@ -316,6 +316,16 @@ fn add_column(conn: &Connection, table: &str, column: &str, kind: &str) -> AppRe
     Ok(())
 }
 
+/// Older versions kept the answer to a request for a token, with the token in it. What was deleted since is still in the
+/// free pages of the file, so all of it is written anew, once.
+fn forget_kept_tokens(conn: &Connection) -> AppResult<()> {
+    if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 0 {
+        conn.execute(r#"DELETE FROM idempotency_keys WHERE instr(response_body, '"token":"sg_') > 0"#, [])?;
+        conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA user_version = 1;")?;
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
@@ -336,6 +346,7 @@ impl Db {
         add_column(&conn, "principals", "disabled_at", "INTEGER")?;
         add_column(&conn, "api_tokens", "last_used_at", "INTEGER")?;
         add_column(&conn, "api_tokens", "kinds_json", "TEXT")?;
+        forget_kept_tokens(&conn)?;
 
         let now = now_ms();
         conn.execute(
