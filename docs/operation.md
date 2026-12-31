@@ -1,27 +1,124 @@
 # Running the server
 
-One process, `servegitd`, and one folder with everything in it: `data_dir`. It needs git 2.45 or newer, `ps` and `tar`.
-Put the folder on a local disk with ext4 or XFS, and let NTP keep the machine's clock: leases and tokens end by it.
+## From the programs to the first landed change
+
+For one machine with Linux and systemd, all of it as root, `servegitd` and `sg` lying in `/usr/local/bin`
+([install](../README.md#install)). It also needs git 2.45 or newer, `ps`, `tar`, `ssh` and Python 3. At the end a change
+has gone through the merge queue into `main`. To try it out without root, take the
+[five minutes of the README](../README.md#start-in-five-minutes).
+
+**1. A user for the server, and its settings.** Put its folder on a local disk with ext4 or XFS, and let NTP keep the
+machine's clock: leases and tokens end by it.
 
 ```sh
-export SERVEGIT_DATA_DIR=/var/lib/servegit
-servegitd init-admin --name admin         # prints this admin's token, once
-servegitd --config /etc/servegit.toml serve
+useradd --system --create-home --home-dir /var/lib/servegit --shell /usr/sbin/nologin servegit
+cat > /etc/servegit.toml <<'END'
+data_dir = "/var/lib/servegit/data"
+http_addr = "127.0.0.1:8080"
+ssh_addr = "127.0.0.1:2222"
+END
 ```
 
-As a service, with a user of its own:
+With these addresses only this machine reaches the server. For people and runners on other machines write its address in a
+private network into both lines, and below in place of `127.0.0.1`. HTTP is not encrypted, and tokens travel in it.
 
-```ini
+**2. The admin and your repository.** Both commands run as the user of the server; it refuses to work in a folder that
+belongs to another. The first one prints the admin's token, once. `--approvals 1`: every pull request needs one approval.
+
+```sh
+cd /
+runuser -u servegit -- servegitd --config /etc/servegit.toml init-admin
+git clone --mirror https://example.org/demo.git /var/lib/servegit/demo.git
+chown -R servegit: /var/lib/servegit/demo.git
+runuser -u servegit -- servegitd --config /etc/servegit.toml import default/demo /var/lib/servegit/demo.git --approvals 1
+```
+
+**3. The server as a service.**
+
+```sh
+cat > /etc/systemd/system/servegit.service <<'END'
+[Unit]
+Wants=network-online.target
+After=network-online.target
+
 [Service]
 User=servegit
 ExecStart=/usr/local/bin/servegitd --config /etc/servegit.toml serve
 Restart=always
 RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+END
+systemctl enable --now servegit
+sg auth login --url http://127.0.0.1:8080 --token sg_...      # the token of step 2
+sleep 2 && sg auth status                                     # says who you are
 ```
 
+**4. A runner for the merge queue.** It builds as a user of its own. The build here is `true`, which is always green; put
+your command in its place, for example `sh ci/build.sh`.
+
+```sh
+useradd --system --create-home --shell /usr/sbin/nologin build-queue
+sg runner add queue1 /etc/servegit-queue --for queue -R default/demo
+mkdir -p ~/.ssh && ssh-keyscan -p 2222 127.0.0.1 >> ~/.ssh/known_hosts
+cat > /etc/systemd/system/servegit-queue.service <<'END'
+[Unit]
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /etc/servegit-queue/servegit-runner.py \
+    --server http://127.0.0.1:8080 --git ssh://git@127.0.0.1:2222 \
+    --token-file /etc/servegit-queue/token --ssh-key /etc/servegit-queue/key \
+    --work /var/lib/servegit-queue --build-user build-queue -- true
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+END
+systemctl enable --now servegit-queue
+```
+
+**5. A person.** `ann.pub` is the public SSH key of Ann. The second command prints a token for her `sg`.
+
+```sh
+sg principal create ann --kind user --key ann.pub --role write -R default/demo
+sg principal mint-token ann --token-name laptop --scopes repo:write
+```
+
+**6. The first change.** Ann, with her key and her token:
+
+```sh
+git clone ssh://git@127.0.0.1:2222/default/demo.git && cd demo
+git switch -c hello && echo hello > hello.txt && git add hello.txt && git commit -m "Say hello"
+git push origin hello
+sg auth login --url http://127.0.0.1:8080 --token sg_...      # the token of step 5
+sg pr create --title "Say hello" --head hello
+sg pr enqueue 1
+```
+
+The admin approves, and a few seconds later the change is in `main`:
+
+```sh
+sg -R default/demo pr approve 1
+sg -R default/demo pr view 1
+```
+
+If not, `sg -R default/demo pr view 1` says what is missing, and `journalctl -u servegit -u servegit-queue` what went
+wrong. Now set up a [backup](#backup).
+
+Next: [runners for trials and for real builds](runner.md), [approval, stages and unreliable tests](queue.md).
+
+## The service
+
+One process, `servegitd`, and one folder with everything in it: `data_dir`. The folder belongs to the user of the server,
+and at each start the server closes it to all others.
+
 `SIGTERM` stops it: it takes no new work and gives the running work 15 seconds. `GET /healthz` answers without a token
-while HTTP is served. HTTP is not encrypted, and tokens travel in it: leave it on the loopback address, or put a proxy
-with TLS or a private network in front.
+while HTTP is served. HTTP is not encrypted: leave it on the loopback address, or put a proxy with TLS or a private
+network in front.
 
 **A newer version.** Stop the server, take a [backup](#backup), put the new programs in place, start it. The first start
 brings the database up to date; there is no way back but the backup. Coming from 0.1.0: branches that were there belong to
