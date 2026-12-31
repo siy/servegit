@@ -893,17 +893,18 @@ impl AppState {
         let open = changed.files.iter().find(|f| !covered(&f.path) || f.old_path.as_deref().is_some_and(|p| !covered(p)));
         // A list that was cut off may hide such a file.
         let hidden = changed.truncated && !repo.config.approval_rules.iter().any(|r| r.path_glob == "**");
-        if open.is_some() || hidden || repo.config.approval_rules.is_empty() || valid_approvers.is_empty() {
-            missing_rules.push(ApprovalMissingRule {
-                path_glob: match open {
-                    Some(f) => format!("no rule covers {}", f.path),
-                    None if hidden => "too many files to list: only a rule ** covers them".into(),
-                    None => "**".into(),
-                },
-                needed: 1,
-                have: valid_approvers.len() as u32,
-                missing_approvers: vec![],
-            });
+        let least = |path_glob| ApprovalMissingRule {
+            path_glob,
+            needed: 1,
+            have: valid_approvers.len() as u32,
+            missing_approvers: vec![],
+        };
+        if let Some(f) = open {
+            missing_rules.push(least(format!("no rule covers {}", f.path)));
+        } else if hidden {
+            missing_rules.push(least("too many files to list: only a rule ** covers them".into()));
+        } else if repo.config.approval_rules.is_empty() {
+            missing_rules.push(least("**".into()));
         }
 
         for rule in &repo.config.approval_rules {
@@ -933,6 +934,10 @@ impl AppState {
                     missing_approvers: missing_named,
                 });
             }
+        }
+
+        if missing_rules.is_empty() && valid_approvers.is_empty() {
+            missing_rules.push(least("**".into()));
         }
 
         Ok(ApprovalStatus {

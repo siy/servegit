@@ -247,6 +247,15 @@ enum PrCmd {
     View {
         number: i64,
     },
+    /// Change title or text, by its author or an admin; what is not named stays as it is
+    #[command(group(clap::ArgGroup::new("change").required(true).multiple(true).args(["title", "body"])))]
+    Edit {
+        number: i64,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        body: Option<String>,
+    },
     Close {
         number: i64,
     },
@@ -1323,6 +1332,12 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                         )
                     });
                 }
+                PrCmd::Edit { number, title, body } => {
+                    let change = UpdatePullRequest { title, body, state: None, merge_strategy: None, meta: None };
+                    let path = format!("/api/v1/repos/{org}/{name}/pulls/{number}");
+                    let pr: PullRequest = client.send(Method::PATCH, &path, Some(&change)).await?;
+                    print_output(cli.json, &pr, || format!("Changed PR #{}: {}", pr.number, one_line(&pr.title)));
+                }
                 PrCmd::Close { number } => {
                     let pr: PullRequest = client
                         .send(
@@ -1697,10 +1712,8 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                         )
                         .await?;
                     print_output(cli.json, &issue, || {
-                        format!(
-                            "Claimed issue #{} as {:?} until {:?}",
-                            issue.number, issue.assignee, issue.claim_expires_at
-                        )
+                        let until = issue.claim_expires_at.map(utc).unwrap_or_default();
+                        format!("Claimed issue #{} as {} until {until}", issue.number, issue.assignee.as_deref().unwrap_or_default())
                     });
                 }
                 IssueCmd::Release { number } => {

@@ -2871,3 +2871,57 @@ async fn a_job_that_no_builder_may_take_says_so_until_one_may() {
     assert!(code == 1 && said.matches(none).count() >= 1 && said.contains("Cancelled"), "{said}");
     assert!(!nobody().await, "it has ended");
 }
+
+#[tokio::test]
+async fn what_is_missing_for_a_pull_request_is_said_once_and_without_an_approval_nothing_is_enough() {
+    let site = Site::start("").await;
+    let reviewer = site.open_the_row().await;
+    site.commit("third");
+    ok(site.push("HEAD:refs/heads/topic"));
+    site.call(Method::POST, "/repos/default/app/pulls", new_pull("topic")).await;
+    let missing = async || {
+        let status = site.call(Method::GET, "/repos/default/app/pulls/1/approvals", json!({})).await;
+        assert_eq!(status["satisfied"] == true, status["missing_rules"] == json!([]), "{status}");
+        status["missing_rules"].as_array().unwrap().iter().map(|r| r["path_glob"].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(missing().await, ["**"]);
+    let rule = |glob: &str, count| json!({"approval_rules": [{"path_glob": glob, "required_count": count}]});
+    for (name, config, before, after) in [
+        ("one approval is the least", rule("**", 0), 1, 0),
+        ("no rule covers the file", rule("elsewhere/**", 1), 1, 1),
+        ("two are needed", rule("**", 2), 1, 1),
+        ("one is needed", rule("**", 1), 1, 0),
+    ] {
+        site.call(Method::PATCH, "/repos/default/app/config", config.clone()).await;
+        site.commit(name);
+        ok(site.push("HEAD:refs/heads/topic"));
+        assert_eq!(missing().await.len(), before, "{config}");
+        site.call_as(&reviewer, Method::POST, "/repos/default/app/pulls/1/approve", json!({})).await;
+        assert_eq!(missing().await.len(), after, "{config}");
+    }
+}
+
+#[tokio::test]
+async fn pr_edit_changes_title_and_text_and_a_claimed_issue_says_whose_it_is_and_until_when() {
+    let site = Site::start("").await;
+    let sg = |args: &[&str]| site.sg(&site.token, &[&["-R", "default/app"], args].concat());
+    ok(site.push("HEAD:refs/heads/topic"));
+    site.call(Method::POST, "/repos/default/app/pulls", new_pull("topic")).await;
+    let pull = async || {
+        let mut pull = site.call(Method::GET, "/repos/default/app/pulls/1", json!({})).await;
+        pull["updated_at"] = Value::Null;
+        pull
+    };
+    let mut before = pull().await;
+    for (option, field, value) in [("--title", "title", "Price stays 3"), ("--body", "body", "text"), ("--body", "body", "")] {
+        ok(sg(&["pr", "edit", "1", option, value]));
+        before[field] = json!(value);
+        assert_eq!(pull().await, before);
+    }
+    assert!(!sg(&["pr", "edit", "1"]).status.success(), "nothing is named to be changed");
+
+    ok(sg(&["issue", "create", "--title", "t"]));
+    let said = ok(sg(&["issue", "claim", "1"]));
+    let until = said.trim().strip_prefix("Claimed issue #1 as admin until 20").and_then(|s| s.strip_suffix(" UTC"));
+    assert_eq!(until.map(str::len), Some("26-12-31 23:59".len()), "{said}");
+}

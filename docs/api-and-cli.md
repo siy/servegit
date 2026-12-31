@@ -135,6 +135,7 @@ sg repo remove-member <principal>
 sg pr create --title "..." [--body "..."] [--head <b>] [--base main] [--strategy squash] [--depends-on <n>]
 sg pr list [--state open]
 sg pr view <n>
+sg pr edit <n> [--title "..."] [--body "..."]
 sg pr close <n> | reopen <n>
 sg pr approve <n> [--expected-head <oid>]
 sg pr approvals <n>

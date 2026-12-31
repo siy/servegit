@@ -1179,7 +1179,7 @@ pub fn evaluate_variant(variant: &JobVariant, report: &VariantReportInput) -> Ev
     } else if !report.compiler_errors.is_empty() {
         (false, Some("compiler_errors".to_string()))
     } else if !report.test_runner_completed {
-        (false, Some("test_runner_incomplete".to_string()))
+        (false, Some("build_failed".to_string())) // whether its tests ran to the end is not known
     } else if expected.is_empty() {
         if actual.is_empty() {
             (true, None)
@@ -1436,5 +1436,7 @@ mod tests {
             },
         );
         assert!(!incomplete.passed);
+        // It may have ended as it should: all that is known is that no list came.
+        assert_eq!(incomplete.failure_reason.as_deref(), Some("build_failed"));
     }
 }

@@ -231,14 +231,19 @@ pub fn remove(now: bool) -> Result<(), CliErr> {
             Cleared::Left(what) => left.push(what),
         }
     }
-    println!(
+    println!("{}", report(&removed, &left, name.as_deref()));
+    Ok(())
+}
+
+/// `sg server retire` shows this too, and ends the login after it.
+fn report(removed: &[String], left: &[String], name: Option<&str>) -> String {
+    format!(
         "Removed: {}\nLeft: {}; and what the runners wrote into the journal\n\
-        Its login is valid until sg server retire, or as an admin of the server: sg principal disable {}",
+        The login is ended at the server, not here: sg server retire does both; else, as an admin: sg principal disable {}",
         removed.join(", "),
         left.join("; "),
-        name.as_deref().unwrap_or("NAME")
-    );
-    Ok(())
+        name.unwrap_or("NAME")
+    )
 }
 
 fn at(what: &str, e: std::io::Error) -> CliErr {
@@ -663,6 +668,13 @@ mod tests {
             let _ = std::io::Write::write_all(&mut peer, format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n").as_bytes());
         });
         address
+    }
+
+    #[test]
+    fn the_report_of_remove_does_not_say_whether_the_login_is_valid() {
+        let said = report(&["a".into(), "b".into()], &["git".into()], Some("builder1"));
+        assert!(said.starts_with("Removed: a, b\nLeft: git;") && !said.contains("valid"), "{said}");
+        assert!(said.contains("sg server retire does both") && said.ends_with("sg principal disable builder1"), "{said}");
     }
 
     #[test]
