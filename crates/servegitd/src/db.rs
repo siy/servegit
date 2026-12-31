@@ -19,7 +19,8 @@ CREATE TABLE IF NOT EXISTS principals (
     name        TEXT NOT NULL UNIQUE,
     kind        TEXT NOT NULL CHECK(kind IN ('user', 'agent', 'service')),
     is_admin    INTEGER NOT NULL DEFAULT 0 CHECK(is_admin IN (0, 1)),
-    created_at  INTEGER NOT NULL
+    created_at  INTEGER NOT NULL,
+    disabled_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS ssh_keys (
@@ -332,6 +333,7 @@ impl Db {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000i64)?;
         conn.execute_batch(SCHEMA_SQL)?;
+        add_column(&conn, "principals", "disabled_at", "INTEGER")?;
         add_column(&conn, "api_tokens", "last_used_at", "INTEGER")?;
         add_column(&conn, "api_tokens", "kinds_json", "TEXT")?;
 

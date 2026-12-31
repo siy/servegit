@@ -146,6 +146,10 @@ enum PrincipalCmd {
         #[arg(long, value_delimiter = ',')]
         kinds: Option<Vec<String>>,
     },
+    /// Make all tokens and SSH keys of a principal void at once (admin).
+    Disable { name: String },
+    /// Make them valid again (admin).
+    Enable { name: String },
 }
 
 #[derive(Subcommand)]
@@ -738,6 +742,16 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                     format!("Added SSH key {} ({})", k.title, k.fingerprint)
                 });
             }
+            PrincipalCmd::Disable { name } => {
+                let path = format!("/api/v1/principals/{name}/disable");
+                let p: serde_json::Value = client.send(Method::POST, &path, None::<&()>).await?;
+                print_output(cli.json, &p, || format!("Tokens and SSH keys of '{name}' are void"));
+            }
+            PrincipalCmd::Enable { name } => {
+                let path = format!("/api/v1/principals/{name}/enable");
+                let p: serde_json::Value = client.send(Method::POST, &path, None::<&()>).await?;
+                print_output(cli.json, &p, || format!("Tokens and SSH keys of '{name}' are valid again"));
+            }
             PrincipalCmd::MintToken {
                 name,
                 token_name,
@@ -784,7 +798,8 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                         t.name,
                         scopes.join(","),
                         t.last_used_at.map_or("never".into(), ago),
-                        t.revoked_at.map_or(String::new(), |at| format!("\twithdrawn {}", ago(at))),
+                        t.revoked_at.map_or(String::new(), |at| format!("\twithdrawn {}", ago(at)))
+                            + if t.principal_disabled_at.is_some() { "\tprincipal disabled" } else { "" },
                     )
                 };
                 tokens.iter().map(line).collect::<Vec<_>>().join("\n")

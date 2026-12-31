@@ -26,6 +26,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/principals/me", get(whoami))
         .route("/api/v1/principals/{name}/ssh-keys", post(add_ssh_key))
         .route("/api/v1/principals/{name}/tokens", post(create_token))
+        .route("/api/v1/principals/{name}/disable", post(disable_principal))
+        .route("/api/v1/principals/{name}/enable", post(enable_principal))
         .route("/api/v1/tokens", get(list_tokens))
         .route("/api/v1/tokens/revoke", post(revoke_token))
         // Repos & Members
@@ -350,6 +352,26 @@ async fn create_token(
         state.create_api_token(Some(auth.principal.id), &name, req)
     })
     .await
+}
+
+async fn disable_principal(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> AppResult<Json<serde_json::Value>> {
+    let auth = extract_auth(&state, &headers)?;
+    auth.require_admin()?;
+    Ok(Json(state.set_principal_disabled(auth.principal.id, &name, true)?))
+}
+
+async fn enable_principal(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> AppResult<Json<serde_json::Value>> {
+    let auth = extract_auth(&state, &headers)?;
+    auth.require_admin()?;
+    Ok(Json(state.set_principal_disabled(auth.principal.id, &name, false)?))
 }
 
 async fn list_tokens(State(state): State<AppState>, headers: HeaderMap) -> AppResult<Json<Vec<ApiToken>>> {

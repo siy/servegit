@@ -40,8 +40,10 @@ All HTTP errors return:
 - `POST /api/v1/principals` *(admin)*
 - `POST /api/v1/principals/{name}/ssh-keys` *(admin)*
 - `POST /api/v1/principals/{name}/tokens` *(admin)* — `name`, `scopes`, optional `expires_in_secs` and `kinds`: the kinds of jobs the token may claim, whatever the claim asks for. Default: `trial` and `pr_check`. A runner for the merge queue needs `queue_stage`, given here by name; without it such a runner is told `204`, though a stage waits. Tokens from before this field, admin tokens too, have the default.
+- `POST /api/v1/principals/{name}/disable` *(admin)* — all tokens and SSH keys of the principal are void at once, also on a connection that is open and for a push that is under way. A job it had claimed goes back when its lease ends. Its branches, PRs and approvals stay, and an approved PR can still land. The last admin cannot be disabled. A server restored from an older backup knows the principal as valid again.
+- `POST /api/v1/principals/{name}/enable` *(admin)* — takes it back; a token withdrawn by itself stays withdrawn.
 - `GET  /api/v1/tokens` *(admin)* — name, principal, scopes, kinds, last use (right to the minute); never the token itself.
-- `POST /api/v1/tokens/revoke` *(admin)* — `{ "id": 7 }` or `{ "name": "..." }`. The token is refused from the next request on. A job it had claimed gets no more heartbeats and no verdict from it, so the job goes back when its lease ends. SSH keys of the principal stay. A server restored from an older backup knows the token as valid again: withdraw it once more.
+- `POST /api/v1/tokens/revoke` *(admin)* — `{ "id": 7 }` or `{ "name": "..." }`. The token is refused from the next request on. A job it had claimed gets no more heartbeats and no verdict from it, so the job goes back when its lease ends. SSH keys of the principal stay: `disable` ends both. A server restored from an older backup knows the token as valid again: withdraw it once more.
 - `POST /api/v1/repos` *(admin)*
 - `GET  /api/v1/repos/{org}/{repo}` *(read)*
 - `PATCH /api/v1/repos/{org}/{repo}/config` *(admin)*
@@ -95,7 +97,7 @@ All HTTP errors return:
 ### Durable Events
 - `GET /api/v1/events?since=<seq>&repo=<org/repo>&follow=<bool>&limit=<n>` *(read)*
 
-Key event types: `token.revoked` (admins only), `push.received`, `pr.created`, `pr.updated`, `pr.approved`, `approval.carried_over`, `approval.cancelled`, `pr.restacked`, `pr.restack_conflict`, `pr.merged`, `branch.landed`, `job.created`, `job.claimed`, `job.requeued`, `job.cancel_requested`, `job.finished`, `queue.enqueued`, `queue.dequeued`, `queue.batch_created`, `queue.stage_advanced`, `queue.provisional_drop`, `queue.provisional_restored`, `queue.flaky_retry`, `queue.bisecting`, `queue.batch_invalidated`, `queue.evicted`, `issue.created`, `issue.updated`, `issue.claimed`, `issue.released`, `issue.commented`, `issue.closed`, `issue.unblocked`.
+Key event types: `token.revoked`, `principal.disabled`, `principal.enabled` (admins only), `push.received`, `pr.created`, `pr.updated`, `pr.approved`, `approval.carried_over`, `approval.cancelled`, `pr.restacked`, `pr.restack_conflict`, `pr.merged`, `branch.landed`, `job.created`, `job.claimed`, `job.requeued`, `job.cancel_requested`, `job.finished`, `queue.enqueued`, `queue.dequeued`, `queue.batch_created`, `queue.stage_advanced`, `queue.provisional_drop`, `queue.provisional_restored`, `queue.flaky_retry`, `queue.bisecting`, `queue.batch_invalidated`, `queue.evicted`, `issue.created`, `issue.updated`, `issue.claimed`, `issue.released`, `issue.commented`, `issue.closed`, `issue.unblocked`.
 
 ---
 
@@ -111,6 +113,8 @@ sg principal create <name> --kind <user|agent|service> [--admin]
 sg principal add-key <name> --title <t> --file <pub>
 sg principal mint-token <name> --token-name <n> --scopes repo:write
 sg principal mint-token <name> --token-name <n> --scopes ci:worker [--kinds trial,pr_check,queue_stage]
+sg principal disable <name>
+sg principal enable <name>
 sg token list
 sg token revoke <id|name>
 

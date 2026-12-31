@@ -661,6 +661,73 @@ async fn a_withdrawn_token_is_refused_and_its_job_goes_to_another() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_disabled_principal_has_neither_tokens_nor_keys_nor_open_connections_until_it_is_enabled() {
+    let site = Site::start(QUICK).await;
+    let admin = |act: &str, who: &str| site.sg(&site.token, &["principal", act, who]);
+    site.call(Method::PATCH, "/repos/default/app/config", json!({"lease_timeout_secs": 12})).await;
+    let ann = site.worker_token("ann", json!({"scopes": ["ci:worker", "repo:read"]})).await;
+    let other = site.worker_token("other", json!({})).await;
+    site.call(Method::PUT, "/repos/default/app/members/ann", json!({"role": "admin"})).await;
+    let key = site.path("ann-key");
+    ok(Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(&key).output().unwrap());
+    let public = std::fs::read_to_string(site.path("ann-key.pub")).unwrap();
+    site.call(Method::POST, "/principals/ann/ssh-keys", json!({"title": "t", "public_key": public})).await;
+    let ssh = site.ssh_command().replace(site.path("key").to_str().unwrap(), key.to_str().unwrap());
+    let url = format!("ssh://git@127.0.0.1:{}/default/app.git", site.ssh_port);
+    let push = |ssh: &str, name: &str| {
+        let mut git = Command::new("git");
+        git.arg("-C").arg(site.path("work")).env("GIT_SSH_COMMAND", ssh);
+        git.args(["push", "-q", &url, &format!("HEAD:refs/heads/{name}")]).output().unwrap()
+    };
+    ok(push(&ssh, "before"));
+    let job = site.trial("topic", "true", &[]).await;
+    let claimed = site.call_as(&ann, Method::POST, "/jobs/claim", json!({"worker_id": "w"})).await;
+    assert_eq!(format!("/repos/default/app/jobs/{}", claimed["job"]["id"]), job);
+    let open = format!("{ssh} -S {}", site.path("open").display());
+    ok(Command::new("sh").arg("-c").arg(format!("{open} -M -N -f -p {} git@127.0.0.1", site.ssh_port)).stderr(Stdio::null()).output().unwrap());
+    ok(push(&open, "over-the-open-one"));
+
+    // Only an admin may, and one has to be left.
+    assert_eq!(site.sg(&ann, &["principal", "disable", "other"]).status.code(), Some(3));
+    assert_eq!(admin("disable", "nobody").status.code(), Some(4));
+    assert_eq!(admin("disable", "admin").status.code(), Some(5));
+
+    // git runs this after the server has let the push begin, before the commits are sent.
+    let hook = site.path("work/.git/hooks/pre-push");
+    let sg = common::sg_program();
+    let base = site.http.trim_end_matches("/api/v1");
+    let act = format!("#!/bin/sh\nexec {} --url {base} --token {} principal disable ann >&2\n", sg.display(), site.token);
+    std::fs::write(&hook, act).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let under_way = push(&ssh, "under-way");
+    let said = String::from_utf8_lossy(&under_way.stderr).to_string();
+    assert!(!under_way.status.success() && said.contains("are void") && said.contains("no access"), "{said}");
+    std::fs::remove_file(&hook).unwrap();
+    ok(admin("disable", "ann"));
+
+    assert_eq!(site.status_as(&ann, Method::GET, "/principals/me", json!({})).await, 401);
+    assert!(!push(&ssh, "with-the-key").status.success());
+    assert!(!push(&open, "still-over-the-open-one").status.success());
+    let refs = site.refs();
+    assert!(refs.contains("heads/over-the-open-one") && !refs.contains("under-way"), "{refs}");
+    assert!(!refs.contains("with-the-key") && !refs.contains("still-over"), "{refs}");
+    assert!(ok(site.sg(&site.token, &["token", "list"])).contains("principal disabled"));
+
+    assert_eq!(site.call(Method::GET, &job, json!({})).await["state"], "running");
+    site.wait_for_state(&job, &["queued"]).await;
+    let again = site.call_as(&other, Method::POST, "/jobs/claim", json!({"worker_id": "o"})).await;
+    assert_eq!(again["job"]["id"], claimed["job"]["id"]);
+
+    ok(admin("enable", "ann"));
+    assert_eq!(site.status_as(&ann, Method::GET, "/principals/me", json!({})).await, 200);
+    ok(push(&ssh, "after"));
+    let events = site.call(Method::GET, "/events?since=0&limit=500", json!({})).await;
+    let of_ann = events.as_array().unwrap().iter().filter(|e| e["payload"]["name"] == "ann");
+    let kinds: Vec<&str> = of_ann.map(|e| e["event_type"].as_str().unwrap()).filter(|k| k.ends_with("abled")).collect();
+    assert_eq!(kinds, ["principal.disabled", "principal.enabled"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_queue_stage_goes_only_to_a_token_that_an_admin_gave_the_kind() {
     let mut site = Site::start(QUICK).await;
     let reviewer = site.open_the_row().await;

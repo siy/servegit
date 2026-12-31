@@ -106,7 +106,7 @@ impl AppState {
             let row = conn
                 .query_row(
                     "SELECT p.id, p.name, p.kind, p.is_admin, p.created_at,
-                            t.scopes_json, t.expires_at, t.revoked_at, t.id, t.kinds_json
+                            t.scopes_json, t.expires_at, t.revoked_at, t.id, t.kinds_json, p.disabled_at
                      FROM api_tokens t
                      JOIN principals p ON p.id = t.principal_id
                      WHERE t.token_hash = ?1",
@@ -123,6 +123,7 @@ impl AppState {
                             r.get::<_, Option<i64>>(7)?,
                             r.get::<_, i64>(8)?,
                             r.get::<_, Option<String>>(9)?,
+                            r.get::<_, Option<i64>>(10)?,
                         ))
                     },
                 )
@@ -139,6 +140,7 @@ impl AppState {
                 revoked_at,
                 token_id,
                 kinds_json,
+                disabled_at,
             )) = row
             else {
                 return Err(AppError::unauthenticated("invalid bearer token"));
@@ -146,6 +148,9 @@ impl AppState {
 
             if revoked_at.is_some() {
                 return Err(AppError::unauthenticated("token has been revoked"));
+            }
+            if disabled_at.is_some() {
+                return Err(AppError::unauthenticated(format!("principal '{name}' is disabled")));
             }
             if let Some(exp) = expires_at {
                 if exp <= now {
@@ -178,7 +183,7 @@ impl AppState {
                     "SELECT p.id, p.name, p.kind, p.is_admin, p.created_at
                      FROM ssh_keys k
                      JOIN principals p ON p.id = k.principal_id
-                     WHERE k.key_type = ?1 AND k.key_blob = ?2",
+                     WHERE k.key_type = ?1 AND k.key_blob = ?2 AND p.disabled_at IS NULL",
                     params![key_type, key_blob],
                     |r| {
                         Ok((
@@ -209,7 +214,11 @@ impl AppState {
         })
     }
 
+    /// Asked by every SSH command and before a push is taken, so a disabled principal's open connection is void too.
     pub fn effective_repo_role(&self, principal: &Principal, repo_id: i64) -> AppResult<Option<RepoRole>> {
+        if self.db.with_conn(|conn| crate::tokens::is_disabled(conn, principal.id))? {
+            return Ok(None);
+        }
         if principal.is_admin {
             return Ok(Some(RepoRole::Admin));
         }
@@ -2572,7 +2581,8 @@ impl AppState {
     /// One that nobody pushed (the import brought it) and every tag is for admins only.
     pub async fn accept_push(&self, repo: &Repo, by: &str, updates: &[crate::hook::HookRefUpdate], commits: &[String]) -> AppResult<()> {
         let principal = self.get_principal_by_name(by)?;
-        let admin = self.effective_repo_role(&principal, repo.id)?.is_some_and(|r| r.is_admin());
+        let role = self.effective_repo_role(&principal, repo.id)?;
+        let admin = role.ok_or_else(|| AppError::forbidden("no access to repository"))?.is_admin();
         let mut branches = Vec::new();
         for u in updates {
             if u.ref_name.starts_with("refs/tags/") && !admin {

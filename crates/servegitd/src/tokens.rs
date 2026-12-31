@@ -1,4 +1,4 @@
-//! The list of API tokens, the kinds of jobs they may claim, and their withdrawal.
+//! The list of API tokens, the kinds of jobs they may claim, their withdrawal, and the end of a principal.
 //!
 //! A withdrawn token is refused from the next request on. A job it had claimed gets no more heartbeats
 //! and no verdict, so it goes back when its lease ends.
@@ -7,7 +7,7 @@ use crate::db::{insert_audit_tx, insert_event_tx, now_ms};
 use crate::error::{AppError, AppResult};
 use crate::service::AppState;
 use rusqlite::{Connection, params};
-use serde_json::json;
+use serde_json::{Value, json};
 use servegit_core::{ApiToken, JobKind, RevokeTokenRequest};
 
 /// The last use is written at most this often: every write is forced to the disk.
@@ -29,7 +29,8 @@ pub(crate) fn kinds_of(json: Option<String>) -> AppResult<Vec<JobKind>> {
 
 fn tokens(conn: &Connection) -> AppResult<Vec<ApiToken>> {
     let mut stmt = conn.prepare(
-        "SELECT t.id, p.name, t.name, t.scopes_json, t.created_at, t.expires_at, t.revoked_at, t.last_used_at, t.kinds_json
+        "SELECT t.id, p.name, t.name, t.scopes_json, t.created_at, t.expires_at, t.revoked_at, t.last_used_at, t.kinds_json,
+                p.disabled_at
          FROM api_tokens t JOIN principals p ON p.id = t.principal_id
          ORDER BY t.id",
     )?;
@@ -46,12 +47,44 @@ fn tokens(conn: &Connection) -> AppResult<Vec<ApiToken>> {
             revoked_at: r.get(6)?,
             last_used_at: r.get(7)?,
             kinds: kinds_of(r.get(8)?)?,
+            principal_disabled_at: r.get(9)?,
         });
     }
     Ok(out)
 }
 
+pub(crate) fn is_disabled(conn: &Connection, principal_id: i64) -> AppResult<bool> {
+    let sql = "SELECT disabled_at IS NOT NULL FROM principals WHERE id = ?1";
+    Ok(conn.prepare_cached(sql)?.query_row([principal_id], |r| r.get(0))?)
+}
+
 impl AppState {
+    /// All tokens and SSH keys of a principal are void from here on, or valid again.
+    /// What it did before stays: its branches, PRs and approvals.
+    pub fn set_principal_disabled(&self, actor_id: i64, name: &str, disabled: bool) -> AppResult<Value> {
+        let principal = self.get_principal_by_name(name)?;
+        let answer = self.db.with_immediate_tx(|tx| {
+            if is_disabled(tx, principal.id)? != disabled {
+                let at = disabled.then(now_ms);
+                tx.execute("UPDATE principals SET disabled_at = ?1 WHERE id = ?2", params![at, principal.id])?;
+                let admins = "SELECT COUNT(*) FROM principals WHERE is_admin = 1 AND disabled_at IS NULL";
+                if tx.query_row(admins, [], |r| r.get::<_, i64>(0))? == 0 {
+                    return Err(AppError::conflict("this is the last admin, nobody could enable it again"));
+                }
+                let (id, what) = (principal.id.to_string(), json!({ "name": name }));
+                let (act, event) = match disabled {
+                    true => ("principal.disable", "principal.disabled"),
+                    false => ("principal.enable", "principal.enabled"),
+                };
+                insert_audit_tx(tx, Some(actor_id), act, "principal", &id, &what)?;
+                insert_event_tx(tx, None, Some(actor_id), event, "principal", &id, &what)?;
+            }
+            Ok(json!({ "name": name, "disabled": disabled }))
+        })?;
+        self.notify_events();
+        Ok(answer)
+    }
+
     pub fn list_api_tokens(&self) -> AppResult<Vec<ApiToken>> {
         self.db.with_conn(tokens)
     }

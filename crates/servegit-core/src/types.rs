@@ -209,6 +209,8 @@ pub struct ApiToken {
     pub revoked_at: Option<i64>,
     /// Right to the minute.
     pub last_used_at: Option<i64>,
+    /// Set while its principal is disabled: the token is void, whatever the rest says.
+    pub principal_disabled_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
