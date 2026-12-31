@@ -34,7 +34,7 @@ OS="$(uname -s)"
 ARCH="$(uname -m)"
 
 case "$OS" in
-  Linux)  OS_TARGET="unknown-linux-gnu" ;;
+  Linux)  OS_TARGET="unknown-linux-musl" ;;
   Darwin) OS_TARGET="apple-darwin" ;;
   *)      err "unsupported OS: $OS (supported: Linux, Darwin)" ;;
 esac

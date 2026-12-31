@@ -39,7 +39,8 @@ process (`servegitd`), one SQLite database, plain bare Git repositories, and a c
 
 ### Prebuilt Binaries (Linux & macOS, `x86_64` / `arm64`)
 
-Install both `servegitd` and `sg` from the latest GitHub Release (with automatic SHA-256 verification):
+Install both `servegitd` and `sg` from the latest GitHub Release (with automatic SHA-256 verification). On Linux they are
+static programs, which run on any distribution:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/siy/servegit/main/install.sh | sh
