@@ -719,7 +719,7 @@ async fn trials_multivariant_expect_fail_quotas_capacity_supersede_and_idempoten
         .unwrap();
     assert_eq!(rep1.state, JobState::Cancelled);
 
-    // Now worker claims job #2, reports infra_error -> requeued on attempt 1!
+    // Now worker claims job #2, reports infra_error -> requeued, and the try does not count.
     let claimed2a: ClaimedJob = h
         .http
         .post(format!("{}/api/v1/jobs/claim", h.base_url))
@@ -760,7 +760,7 @@ async fn trials_multivariant_expect_fail_quotas_capacity_supersede_and_idempoten
         .unwrap();
     assert_eq!(requeued.state, JobState::Queued);
 
-    // Reclaim job #2 (attempt 2), verify stale lease_token fails, then pass exact expect_fail.
+    // Reclaim job #2 (attempt 1 again), verify stale lease_token fails, then pass exact expect_fail.
     let claimed2b: ClaimedJob = h
         .http
         .post(format!("{}/api/v1/jobs/claim", h.base_url))
@@ -777,7 +777,7 @@ async fn trials_multivariant_expect_fail_quotas_capacity_supersede_and_idempoten
         .json()
         .await
         .unwrap();
-    assert_eq!(claimed2b.job.attempt, 2);
+    assert_eq!(claimed2b.job.attempt, 1);
 
     let stale_rep = h
         .http
@@ -2035,9 +2035,27 @@ async fn the_prs_of_a_dead_group_go_on() {
     }
 }
 
-/// A machine that is always at fault costs a PR its place after three attempts; it does not hold the queue.
+/// What a runner says of itself tells nothing about the commit: the job waits, however often it happens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_broken_machine_does_not_hold_the_queue_for_ever() {
+async fn a_fault_of_the_runner_uses_up_no_try() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    let pr = h.ready_pr(&a, &b, "one").await;
+    for _ in 1..=5 {
+        let claimed = h.claim("demo", &runner).await;
+        assert_eq!(claimed.job.attempt, 1);
+        let fault = json!({ "worker_id": "w1", "lease_token": claimed.lease_token, "outcome": "infra_error", "first_error": "disk full" });
+        let job = h.ok("POST", &format!("jobs/{}/report", claimed.job.id), &runner, fault).await;
+        assert_eq!((&job["state"], &job["attempt"], &job["result"]["first_error"]), (&json!("queued"), &json!(0), &json!("disk full")));
+    }
+    h.build("demo", &runner, &[], &[]).await;
+    assert_eq!(h.pr(pr).state, PrState::Merged);
+}
+
+/// A build that never gives a verdict costs the PR its place after three tries; it does not hold the queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_without_a_verdict_does_not_hold_the_queue_for_ever() {
     let h = TestHarness::start().await;
     let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
     let runner = h.runner().await;
@@ -2045,8 +2063,10 @@ async fn a_broken_machine_does_not_hold_the_queue_for_ever() {
     for attempt in 1..=3 {
         let claimed = h.claim("demo", &runner).await;
         assert_eq!(claimed.job.attempt, attempt);
-        let fault = json!({ "worker_id": "w1", "lease_token": claimed.lease_token, "outcome": "infra_error", "first_error": "disk full" });
-        h.ok("POST", &format!("jobs/{}/report", claimed.job.id), &runner, fault).await;
+        // Without a tree: it may be that there was nothing to build.
+        let none = json!({ "worker_id": "w1", "lease_token": claimed.lease_token, "outcome": "completed", "first_error": "exit code 75", "variant_results": [{
+            "index": 0, "commit_oid": claimed.job.variants[0].commit_oid, "tree_oid": "", "test_runner_completed": false, "infra_error": true }] });
+        h.ok("POST", &format!("jobs/{}/report", claimed.job.id), &runner, none).await;
     }
     let status = h.queue_pass("demo").await;
     assert!(status.active_batches.is_empty() && status.entries.iter().all(|e| e.pr_number != pr), "{status:?}");

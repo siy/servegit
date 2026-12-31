@@ -434,10 +434,13 @@ async fn runner_reports_what_the_command_said() {
 
     let start = Instant::now();
     let fault = site.verdict(&site.trial("fault", "exit 75", &[]).await).await;
-    assert!(start.elapsed() > Duration::from_secs(25), "no time for another runner between the attempts");
+    assert!(start.elapsed() < Duration::from_secs(15), "the runner waits, though it is the build that says so");
     assert_eq!((&fault["state"], &fault["attempt"]), (&json!("failed"), &json!(3)), "{fault}");
     let why = fault["result"]["first_error"].as_str().unwrap();
-    assert!(why.starts_with("no verdict after 3 attempts"), "{why}");
+    assert!(why.starts_with("no verdict after 3 attempts: the build says"), "{why}");
+
+    let deleted = site.verdict(&site.trial("deleted", "rm $SERVEGIT_FAILED_TESTS", &[]).await).await;
+    assert_eq!((&deleted["state"], &deleted["attempt"]), (&json!("passed"), &json!(1)), "{deleted}");
 
     let slow = "setsid sleep 98764 & sleep 98764";
     let slow = site.verdict(&site.trial("slow", slow, &[]).await).await;
@@ -445,25 +448,40 @@ async fn runner_reports_what_the_command_said() {
     assert_eq!(processes("sleep 98764"), 0);
 }
 
-/// Three attempts cost a job its verdict, so a runner that cannot do its work must not take them all.
+/// Git answers, but not with the commit: no runner can build that, and the job must not wait for ever.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
+async fn a_commit_that_cannot_be_checked_out_uses_up_its_tries() {
+    let site = Site::start("").await;
+    let job = site.trial("job", "true", &[]).await;
+    let id = job.rsplit('/').next().unwrap();
+    ok(Command::new("git").arg("--git-dir").arg(site.repo()).args(["update-ref", "-d", &format!("refs/trials/{id}/v0")]).output().unwrap());
+    let _runner = site.runner("r1");
+    let end = site.verdict(&job).await;
+    assert_eq!((&end["state"], &end["attempt"]), (&json!("failed"), &json!(3)), "{end} {}", site.said("r1"));
+    assert!(end["result"]["first_error"].as_str().unwrap().contains("git fetch failed"), "{end}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
 async fn a_runner_that_git_refuses_takes_no_other_job_until_it_is_let_in() {
-    let site = Site::start("").await;
-    let job = site.trial("job", "true", &[]).await;
+    let site = Site::start(QUICK).await;
+    let reviewer = site.open_the_row().await;
+    let pull = site.send_into_row(&reviewer, "topic").await;
     let (key, public, right) = (site.path("key"), site.path("key.pub"), site.path("right"));
     std::fs::rename(&key, &right).unwrap();
     std::fs::rename(&public, right.with_extension("pub")).unwrap();
     ok(Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(&key).output().unwrap());
     let _runner = site.runner("r1");
-    tokio::time::sleep(Duration::from_secs(12)).await;
-    let now = site.call(Method::GET, &job, json!({})).await;
-    assert_eq!((&now["state"], &now["attempt"]), (&json!("queued"), &json!(1)), "{now} {}", site.said("r1"));
+    tokio::time::sleep(Duration::from_secs(14)).await;
+    let status = ok(site.sg(&site.token, &["-R", "default/app", "queue", "status"]));
+    let why = format!("  #{pull}: job 1 queued attempts=0/3, last without a verdict: git fetch failed");
+    assert!(status.contains(&why), "{status}\n{}", site.said("r1"));
+    assert_eq!(site.said("r1").matches("\njob 1: default/app").count(), 1, "{}", site.said("r1"));
 
     std::fs::rename(right.with_extension("pub"), &public).unwrap();
     std::fs::rename(&right, &key).unwrap();
-    let end = site.verdict(&job).await;
-    assert_eq!((&end["state"], &end["attempt"]), (&json!("passed"), &json!(2)), "{end}");
+    site.wait_until_merged(pull).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -523,6 +541,9 @@ async fn end_while_building(site: &Site, mut runner: Runner, build: &str, signal
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     let state = async |job: &str| site.call(Method::GET, job, json!({})).await["state"].as_str().unwrap().to_string();
+    if signal == Some(libc::SIGTERM) {
+        assert_eq!(site.call(Method::GET, &present, json!({})).await["attempt"], 0, "it was the runner that ended");
+    }
     (state(&present).await, state(&next).await, end.success())
 }
 

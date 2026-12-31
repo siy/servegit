@@ -2022,6 +2022,9 @@ impl AppState {
             let Some(v) = job.variants.iter().find(|v| v.index == rep.index) else {
                 continue;
             };
+            if rep.infra_error {
+                continue; // no word about any commit; maybe there was none to be had
+            }
             let tree =
                 crate::merge::rev_tree(&repo_path, &v.commit_oid, self.config.git_timeout_secs).await?;
             if rep.commit_oid != v.commit_oid || rep.tree_oid != tree {
@@ -2134,6 +2137,7 @@ impl AppState {
                     tx,
                     (job.repo_id, job_id, Some(auth.principal.id)),
                     (attempt, max_attempts),
+                    req.outcome == WorkerOutcome::InfraError,
                     "infra_error",
                     result_obj,
                 );
@@ -2439,6 +2443,7 @@ impl AppState {
                         tx,
                         (repo_id, job_id, None),
                         (attempt, max_attempts),
+                        false, // the build may have taken its machine down
                         "lease_expired",
                         result,
                     )?;
@@ -2823,16 +2828,18 @@ fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
     })
 }
 
-/// An attempt that says nothing about the commit: the machine was at fault or the runner is gone.
-/// The job waits for another runner; after its last attempt it is red, so that no group waits for ever.
+/// An attempt that says nothing about the commit. The job waits for another runner; after its last attempt it is red, so
+/// that no group waits for ever. If the runner says that the fault was its own, the attempt does not count.
 fn no_verdict_tx(
     tx: &rusqlite::Transaction<'_>,
     (repo_id, job_id, actor): (i64, i64, Option<i64>),
     (attempt, max_attempts): (u32, u32),
+    runners_own: bool,
     reason: &str,
     mut result: JobResult,
 ) -> AppResult<()> {
-    let last = attempt >= max_attempts;
+    let last = attempt >= max_attempts && !runners_own;
+    let attempt = if runners_own { attempt.saturating_sub(1) } else { attempt };
     if last {
         let error = result.first_error.as_deref().unwrap_or(reason);
         result.first_error = Some(format!("no verdict after {attempt} attempts: {error}"));
@@ -2840,9 +2847,9 @@ fn no_verdict_tx(
     let state = if last { "failed" } else { "queued" };
     tx.execute(
         "UPDATE jobs SET state = ?1, worker_id = NULL, lease_token = NULL, lease_expires_at = NULL,
-                         result_json = ?2, finished_at = ?3
+                         result_json = ?2, finished_at = ?3, attempt = ?5
          WHERE id = ?4",
-        params![state, serde_json::to_string(&result)?, last.then(now_ms), job_id],
+        params![state, serde_json::to_string(&result)?, last.then(now_ms), job_id, attempt],
     )?;
     insert_event_tx(
         tx,

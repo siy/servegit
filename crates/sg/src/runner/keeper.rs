@@ -267,7 +267,10 @@ impl Keepers {
         match code {
             Ok(code) => Ok(Some(code)),
             Err(_) if word == "limit" => Ok(None),
-            Err(_) if word.is_empty() => Err(Stop::Fault("the keeper of the build was killed".into())),
+            Err(_) if word.is_empty() => {
+                let why = "the keeper of the build was killed".into();
+                Err(if program.as_build_user { Stop::NoVerdict(why) } else { Stop::Fault(why) })
+            }
             Err(_) => Err(Stop::Fault(word)),
         }
     }

@@ -360,6 +360,11 @@ enum JobCmd {
     },
 }
 
+/// The words of a build, or of anybody, in one line and without control characters.
+fn one_line(text: &str) -> String {
+    text.split(char::is_control).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
 /// Of a job without a green verdict: the first error, and where the output of the build is.
 fn why(job: &Job) -> String {
     match job.result.as_ref().and_then(|r| r.first_error.as_ref()) {
@@ -1289,15 +1294,27 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                 path.push_str(&format!("?branch={b}"));
             }
             let st: QueueStatusResponse = client.send(Method::GET, &path, None::<&()>).await?;
-            print_output(cli.json, &st, || {
-                format!(
-                    "Queue {} paused={} active_batches={} entries={}",
-                    st.branch,
-                    st.paused,
-                    st.active_batches.len(),
-                    st.entries.len()
-                )
-            });
+            let mut text = format!(
+                "Queue {} paused={} active_batches={} entries={}",
+                st.branch,
+                st.paused,
+                st.active_batches.len(),
+                st.entries.len()
+            );
+            for group in st.active_batches.iter().filter(|_| !cli.json) {
+                let prs: Vec<String> = group.pr_specs.iter().map(|pr| format!("#{}", pr.number)).collect();
+                text += &format!("\n  {}: ", prs.join(" "));
+                text += &match group.job_id {
+                    Some(id) => {
+                        let job: Job = client.send(Method::GET, &format!("/api/v1/repos/{org}/{name}/jobs/{id}"), None::<&()>).await?;
+                        let last = job.result.and_then(|r| r.first_error).map(|e| format!(", last without a verdict: {}", one_line(&e)));
+                        let tries = format!("{}/{}", job.attempt, job.max_attempts);
+                        format!("job {id} {} attempts={tries}{}", job.state.as_str(), last.unwrap_or_default())
+                    }
+                    None => "no job yet".into(),
+                };
+            }
+            print_output(cli.json, &st, || text);
         }
 
         Commands::Flaky { cmd } => {

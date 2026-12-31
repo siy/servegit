@@ -8,6 +8,7 @@ use super::keeper::{Keepers, Program, adopt_orphans, become_user, kill_left_behi
 use crate::*;
 use nix::sys::signal::Signal;
 use nix::sys::stat::{Mode, umask};
+use nix::sys::statvfs::statvfs;
 use nix::unistd::{Gid, User, geteuid, getgrouplist, gethostname};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
@@ -40,8 +41,10 @@ static LAST_JOB: AtomicBool = AtomicBool::new(false);
 
 /// Why a build ends without a verdict.
 pub enum Stop {
-    /// Another runner should try.
+    /// Of this runner or its machine: the job waits, and none of its tries is used up.
     Fault(String),
+    /// A try that is over, for all we know because of the commit.
+    NoVerdict(String),
     Cancelled,
     /// The job is no longer ours.
     Lost(String),
@@ -223,20 +226,40 @@ impl Runner {
         }
     }
 
-    /// After a fault: a job has few attempts, and a machine that fails at once would use them all up while the others build.
+    /// After a fault: a machine that fails at once would take each job away from the others, again and again.
     fn recover(&self, repo: &str, pause: Duration) {
         let url = self.url(repo);
-        let answers = || {
+        println!("no new job for {} s, and until git can read {url}", pause.as_secs());
+        let start = Instant::now();
+        while self.goes_on() && (start.elapsed() < pause || !self.git_answers(&url)) {
+            sleep(POLL);
+        }
+    }
+
+    fn git_answers(&self, url: &str) -> bool {
+        let answer = || {
             let argv = words(&[&"git", &"ls-remote", &"-q", &url, &"HEAD"]);
             let env = self.with_key(self.git_alone()?);
             let program = Program { argv, cwd: &self.work, env, limit: ANSWER, as_build_user: false };
             self.keepers.run(program, &mut || if STOPPING.load(Relaxed) { fault("the runner was stopped") } else { Ok(()) })
         };
-        println!("no new job for {} s, and until git can read {url}", pause.as_secs());
-        let start = Instant::now();
-        while self.goes_on() && (start.elapsed() < pause || !matches!(answers(), Ok(Some(0)))) {
-            sleep(POLL);
+        matches!(answer(), Ok(Some(0)))
+    }
+
+    /// What git could not do is the fault of the commit if git can be reached and the disk is not full.
+    fn whose(&self, stop: Stop, url: &str) -> Stop {
+        match stop {
+            Stop::Fault(why) if !STOPPING.load(Relaxed) && !self.disk_full() && self.git_answers(url) => Stop::NoVerdict(why),
+            other => other,
         }
+    }
+
+    /// Now, or while the last step ran: git removes what it could not finish.
+    fn disk_full(&self) -> bool {
+        let log = self.log_tail().unwrap_or_default();
+        let step = log.rsplit("\n==> ").next().unwrap_or_default();
+        let said = step.lines().any(|l| l.ends_with(": No space left on device") || l.ends_with(": Disk quota exceeded"));
+        said || statvfs(&self.work).is_ok_and(|disk| disk.blocks_available() * disk.fragment_size() < 16 * 1024 * 1024)
     }
 
     fn url(&self, repo: &str) -> String {
@@ -270,6 +293,22 @@ impl Runner {
                 return true;
             }
             Err(Stop::Cancelled) => report.outcome = WorkerOutcome::Cancelled,
+            Err(Stop::NoVerdict(why)) => {
+                let none = |v: &JobVariant| VariantReportInput {
+                    index: v.index,
+                    commit_oid: v.commit_oid.clone(),
+                    tree_oid: String::new(),
+                    compiler_errors: vec![],
+                    test_runner_completed: false,
+                    failed_tests: vec![],
+                    infra_error: true,
+                    first_error: None,
+                    summary: None,
+                    log_url: None,
+                };
+                report.variant_results = job.variants.iter().map(none).collect();
+                report.first_error = Some(why);
+            }
             Err(Stop::Fault(why)) => {
                 report.outcome = WorkerOutcome::InfraError;
                 report.first_error = Some(why);
@@ -325,9 +364,14 @@ impl Runner {
         let url = self.url(&job.repo);
         let fetch = words(&[&"git", &"-C", &bare, &"fetch", &"-q", &"--no-tags", &url, &format!("+{}:refs/job", variant.target_ref)]);
         let ours: Vec<_> = std::env::vars_os().collect();
-        step("git fetch", fetch, &self.work, self.with_key(alone.clone()), false)?;
+        let mut fetch = || step("git fetch", fetch.clone(), &self.work, self.with_key(alone.clone()), false).map_err(|e| self.whose(e, &url));
+        match fetch() {
+            Err(Stop::NoVerdict(_)) => fetch()?, // git answers again
+            end => end?,
+        }
         let tree = format!("{commit}^{{tree}}");
-        let tree = output(Command::new("git").arg("-C").arg(&bare).args(["rev-parse", "--verify", &tree]).envs(alone.clone()))?;
+        let tree = output(Command::new("git").arg("-C").arg(&bare).args(["rev-parse", "--verify", &tree]).envs(alone.clone()));
+        let tree = tree.map_err(|e| self.whose(e, &url))?;
 
         // Working copy and home folder are new for each build, so no hook or setting of an earlier one is in them.
         let (copy, home, failed_file) = (self.work.join("copy"), self.work.join("home"), self.work.join("failed-tests"));
@@ -361,7 +405,7 @@ impl Runner {
         }
         let script = r#"git init -q . && echo "$1" > .git/objects/info/alternates && git checkout -q --detach "$2""#;
         let argv = words(&[&"sh", &"-c", &script, &"sh", &bare.join("objects"), commit]);
-        step("git checkout", argv, &copy, [env.clone(), alone].concat(), true)?;
+        step("git checkout", argv, &copy, [env.clone(), alone].concat(), true).map_err(|e| self.whose(e, &url))?;
 
         let start = Instant::now();
         let program = Program { argv: self.command.clone(), cwd: &copy, env, limit: self.time_limit, as_build_user: true };
@@ -375,10 +419,13 @@ impl Runner {
             return fault("the runner was stopped"); // and maybe the build by the same signal
         }
         if code == Some(MACHINE_FAULT) {
-            return fault("the build says that the machine is at fault");
+            return Err(Stop::NoVerdict("the build says that the machine is at fault".into()));
         }
         let mut failed = vec![];
-        File::open(&failed_file)?.take(LOG_BYTES).read_to_end(&mut failed)?;
+        match File::open(&failed_file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // a container may have deleted it
+            file => _ = file?.take(LOG_BYTES).read_to_end(&mut failed)?,
+        }
         let failed = String::from_utf8_lossy(&failed);
         let failed: Vec<String> = failed.lines().map(str::trim).filter(|name| !name.is_empty()).map(String::from).collect();
         Ok(VariantReportInput {
@@ -413,6 +460,7 @@ impl Runner {
             ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
             ("GIT_CONFIG_SYSTEM".into(), "/dev/null".into()),
             ("GIT_ATTR_NOSYSTEM".into(), "1".into()),
+            ("LC_ALL".into(), "C".into()), // `disk_full` reads what it says
             ("GIT_CONFIG_COUNT".into(), settings.len().to_string().into()),
         ];
         for (i, (name, value)) in settings.into_iter().enumerate() {
