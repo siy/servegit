@@ -54,7 +54,9 @@ fn close_group_tx(
              WHERE id = (SELECT job_id FROM queue_batches WHERE id = ?2) AND state IN ('pending_ref', 'queued', 'running')",
             params![now, id],
         )?;
-        insert_event_tx(tx, Some(repo_id), None, "queue.group_closed", "queue_batch", &id.to_string(),
+        let halved = id == batch_id && red && culprit.is_none();
+        let event = if halved { "queue.bisecting" } else { "queue.batch_invalidated" };
+        insert_event_tx(tx, Some(repo_id), None, event, "queue_batch", &id.to_string(),
             &json!({ "batch_id": id, "state": to, "reason": why }))?;
     }
     free_entries_tx(tx, repo_id)?;
@@ -92,6 +94,12 @@ fn evict_tx(tx: &Transaction<'_>, repo_id: i64, pr_number: i64, reason: &str, de
     )?;
     insert_event_tx(tx, Some(repo_id), None, "queue.evicted", "pull_request", &pr_number.to_string(),
         &json!({ "pr_number": pr_number, "reason": reason, "details": details }))?;
+    Ok(())
+}
+
+fn job_created_tx(tx: &Transaction<'_>, repo: &Repo, job_id: i64, batch_id: i64) -> AppResult<()> {
+    insert_event_tx(tx, Some(repo.id), None, "job.created", "job", &job_id.to_string(),
+        &json!({ "job_id": job_id, "kind": "queue_stage", "batch_id": batch_id, "profile": repo.config.queue.profile }))?;
     Ok(())
 }
 
@@ -277,6 +285,7 @@ impl AppState {
             for id in excused {
                 tx.execute("UPDATE flaky_tests SET hit_count = hit_count + 1 WHERE id = ?1", params![id])?;
             }
+            job_created_tx(tx, repo, second, group.id)?;
             insert_event_tx(tx, Some(repo.id), None, "queue.flaky_retry", "queue_batch", &group.id.to_string(),
                 &json!({ "batch_id": group.id, "job_id": second }))?;
             Ok(true)
@@ -467,8 +476,10 @@ impl AppState {
                     params![batch_id, now, id],
                 )?;
             }
-            insert_event_tx(tx, Some(repo.id), None, "queue.group_started", "queue_batch", &batch_id.to_string(),
-                &json!({ "batch_id": batch_id, "job_id": job_id, "on": parent, "head_oid": head, "prs": specs.iter().map(|s| s.number).collect::<Vec<_>>() }))?;
+            job_created_tx(tx, repo, job_id, batch_id)?;
+            insert_event_tx(tx, Some(repo.id), None, "queue.batch_created", "queue_batch", &batch_id.to_string(),
+                &json!({ "batch_id": batch_id, "branch": branch, "parent_batch_id": parent, "prs": specs.iter().map(|s| s.number).collect::<Vec<_>>(),
+                         "target_ref": target_ref, "head_oid": head, "job_id": job_id }))?;
             Ok(())
         })?;
         self.notify_events();

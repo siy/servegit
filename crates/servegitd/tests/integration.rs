@@ -298,12 +298,15 @@ async fn e2e_ssh_push_pr_queue_isolation_and_events() {
     assert!(git_in(&local, &["remote", "add", "origin", &url], None).status.success());
 
     // 1. Direct SSH push to protected `main` AND case-variant `MAIN` MUST be rejected.
+    assert!(git_in(&local, &["commit", "--allow-empty", "-m", "not through the queue"], None).status.success());
     let push_main = git_in(&local, &["push", "origin", "HEAD:refs/heads/main"], Some(&key_path));
     assert!(!push_main.status.success(), "push to protected main should fail");
     let push_upper = git_in(&local, &["push", "origin", "HEAD:refs/heads/MAIN"], Some(&key_path));
     assert!(!push_upper.status.success(), "case-folded push to MAIN should fail");
     let push_pull = git_in(&local, &["push", "origin", "HEAD:refs/pull/1/head"], Some(&key_path));
     assert!(!push_pull.status.success(), "push to refs/pull/* should fail");
+
+    assert!(git_in(&local, &["reset", "--hard", "HEAD^"], None).status.success());
 
     // 2. No role moves `main` over HTTP: the operation does not exist.
     let (land, _) = h

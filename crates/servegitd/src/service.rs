@@ -1238,6 +1238,12 @@ impl AppState {
                             "ref_op_id": ref_op_id,
                         }),
                     )?;
+                    let (title, body): (String, String) = tx.query_row(
+                        "SELECT title, body FROM pull_requests WHERE repo_id = ?1 AND number = ?2",
+                        params![repo_id, spec.number],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    crate::issues::auto_close_issues_for_pr_tx(tx, repo_id, actor_id, spec.number, &title, &body)?;
                 }
             }
 
