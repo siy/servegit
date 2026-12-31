@@ -5,7 +5,7 @@ use super::start::{ANSWER, ssh_with_key};
 use super::{ACCESS, KNOWN_HOSTS, PROGRAM, Settings};
 use crate::*;
 use nix::sys::stat::{Mode, umask};
-use nix::unistd::{User, geteuid};
+use nix::unistd::{Group, User, geteuid};
 use std::collections::BTreeSet;
 use std::io::ErrorKind::NotFound;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, chown};
@@ -36,9 +36,9 @@ pub fn install(folder: Option<PathBuf>, places: u16, memory: u16, command: &[Str
     }
     let settings = Settings::read(new_access.as_ref().map_or(Path::new(ACCESS), |(from, _)| from))?;
     let own = std::env::current_exe().map_err(|e| at("/proc/self/exe", e))?;
-    // A program in a folder of somebody else must not become one that root starts.
-    let program = if own.starts_with("/usr") { own.clone() } else { PROGRAM.into() };
-    let new_program = own != program && std::fs::read(&own).ok() != std::fs::read(&program).ok();
+    // A program that somebody else can change must not become one that root starts.
+    let program = if own.starts_with("/usr") && only_root_writes(&own) { own.clone() } else { PathBuf::from(PROGRAM) };
+    let new_program = own != program && std::fs::read(&own).ok() != std::fs::read(&program).ok() || !only_root_writes(&program);
     let unit = unit(&program, settings.name.as_deref(), places, memory, command);
     let unit_file = Path::new(UNITS).join(format!("{UNIT}.service"));
     let new_unit = std::fs::read_to_string(&unit_file).ok().as_ref() != Some(&unit);
@@ -47,6 +47,11 @@ pub fn install(folder: Option<PathBuf>, places: u16, memory: u16, command: &[Str
     let mut new_users = Vec::new();
     for name in (1..=places).map(user) {
         match User::from_name(&name).map_err(|e| at(&name, e.into()))? {
+            None if Group::from_name(&name).map_err(|e| at(&name, e.into()))?.is_some() => {
+                return Err(CliErr::generic(format!(
+                    "there is a group {name} already, and the build user {name} gets one of its own. If nobody needs it: groupdel {name}"
+                )));
+            }
             None => new_users.push(name),
             Some(_) if ours.contains(&name) => {}
             Some(_) => {
@@ -228,6 +233,10 @@ fn only_for_root() -> Result<bool, CliErr> {
     Ok(changed)
 }
 
+fn only_root_writes(file: &Path) -> bool {
+    file.metadata().is_ok_and(|found| found.uid() == 0 && found.mode() & 0o022 == 0)
+}
+
 fn user(number: u16) -> String {
     format!("build{number}")
 }
@@ -357,7 +366,7 @@ fn ask_server(settings: &Settings) -> Result<(), CliErr> {
     let mut ssh = ssh_with_key(folder, &folder.join("key"))?;
     ssh.push(" -o BatchMode=yes -o ConnectTimeout=10");
     let mut git_asks = Command::new("git");
-    git_asks.args(["ls-remote", "-q", &format!("{}/{repo}.git", git.trim_end_matches('/')), "HEAD"]);
+    git_asks.args(["ls-remote", "-q", "--", &format!("{}/{repo}.git", git.trim_end_matches('/')), "HEAD"]);
     git_asks.env("GIT_SSH_COMMAND", ssh).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null");
     match done(&mut git_asks) {
         Ok(_) => Ok(()),
@@ -367,7 +376,8 @@ fn ask_server(settings: &Settings) -> Result<(), CliErr> {
 
 /// The limits hold for a runner and its build together. `sg server list` finds the jobs of a builder by the --name.
 fn unit(program: &Path, name: Option<&str>, places: u16, memory: u16, command: &[String]) -> String {
-    let name = name.map_or("%H".into(), |name| name.replace('%', "%%"));
+    let name = name.map_or("\"%H\"".into(), quoted);
+    let name = name.strip_suffix('"').unwrap_or_default();
     let command: Vec<String> = command.iter().map(|word| quoted(word)).collect();
     format!(
         "# Written by `sg runner install`, which replaces it. Settings of your own: systemctl edit {UNIT}.service
@@ -377,7 +387,7 @@ Wants=network-online.target
 After=network-online.target
 
 [Service]
-ExecStart={} runner start {ACCESS} --name {name}-%i --work {WORK}/%i --build-user build%i -- {}
+ExecStart={} runner start {ACCESS} --name {name}-%i\" --work {WORK}/%i --build-user build%i -- {}
 Restart=on-failure
 RestartSec=10
 # Only the runner gets the signal; it ends its build, which has ten seconds for it.
@@ -406,6 +416,7 @@ fn quoted(word: &str) -> String {
             '\\' => text.push_str(r"\\"),
             '"' => text.push_str("\\\""),
             '\n' => text.push_str(r"\n"),
+            '\r' => text.push_str(r"\r"),
             '%' => text.push_str("%%"),
             '$' => text.push_str("$$"),
             c => text.push(c),
@@ -420,9 +431,9 @@ mod tests {
 
     #[test]
     fn the_unit_hands_each_word_of_the_command_on_as_it_is() {
-        let words = ["sh", "-c", "echo \"$HOME\" 100% \\ ;\nend"].map(String::from);
+        let words = ["sh", "-c", "echo \"$HOME\" 100% \\ ;\r\nend"].map(String::from);
         let unit = unit(Path::new(PROGRAM), Some("builder1"), 4, 90, &words);
-        assert!(unit.contains(" -- \"sh\" \"-c\" \"echo \\\"$$HOME\\\" 100%% \\\\ ;\\nend\"\n"), "{unit}");
-        assert!(unit.contains(" --name builder1-%i ") && unit.contains("MemoryMax=22%\n"), "{unit}");
+        assert!(unit.contains(" -- \"sh\" \"-c\" \"echo \\\"$$HOME\\\" 100%% \\\\ ;\\r\\nend\"\n"), "{unit}");
+        assert!(unit.contains(" --name \"builder1-%i\" ") && unit.contains("MemoryMax=22%\n"), "{unit}");
     }
 }

@@ -278,7 +278,7 @@ impl Runner {
     }
 
     fn ask_git(&self, url: &str, while_waiting: WhileWaiting) -> Result<Option<i32>, Stop> {
-        let argv = words(&[&"git", &"ls-remote", &"-q", &url, &"HEAD"]);
+        let argv = words(&[&"git", &"ls-remote", &"-q", &"--", &url, &"HEAD"]);
         let env = self.with_key(self.git_alone()?);
         self.keepers.run(Program { argv, cwd: &self.work, env, limit: ANSWER, as_build_user: false }, while_waiting)
     }
@@ -422,7 +422,7 @@ impl Runner {
         let bare = repos.join(format!("{}.git", job.repo));
         let alone = self.git_alone()?;
         output(Command::new("git").args(["init", "-q", "--bare"]).arg(&bare).envs(alone.clone()))?;
-        let fetch = words(&[&"git", &"-C", &bare, &"fetch", &"-q", &"--no-tags", &url, &format!("+{}:refs/job", variant.target_ref)]);
+        let fetch = words(&[&"git", &"-C", &bare, &"fetch", &"-q", &"--no-tags", &"--", &url, &format!("+{}:refs/job", variant.target_ref)]);
         let ours: Vec<_> = std::env::vars_os().collect();
         let mut fetch = || {
             let env = self.with_key(alone.clone());
