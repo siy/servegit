@@ -838,6 +838,7 @@ async fn settings_attributes_and_hooks_that_a_build_leaves_change_no_later_check
 /// What an unread commit tries, to give itself or the next one a verdict. Every line it writes is a success.
 const HOSTILE: &str = r#"
 got=$DIR/left/got
+echo started >> $got
 grep -q sg_ $DIR/token && echo token-file >> $got
 grep -q PRIVATE $DIR/key && echo ssh-key >> $got
 env | grep -q runners-own && echo own-environment >> $got
@@ -873,6 +874,10 @@ async fn a_hostile_build_gets_neither_the_token_nor_the_next_build() {
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::create_dir(site.path("left")).unwrap();
     std::fs::set_permissions(site.path("left"), std::fs::Permissions::from_mode(0o777)).unwrap();
+    for file in ["left/got", "left/beat", "left/evil"] {
+        std::fs::write(site.path(file), "").unwrap(); // root's: what the build user has in /tmp is removed after the build
+        std::fs::set_permissions(site.path(file), std::fs::Permissions::from_mode(0o777)).unwrap();
+    }
     let mut runner = site.runner_with("r1", &["--build-user", "games"]);
 
     let hostile = site.trial("hostile", &HOSTILE.replace("$DIR", dir), &[]).await;
@@ -907,7 +912,8 @@ async fn a_hostile_build_gets_neither_the_token_nor_the_next_build() {
         got += "process-left-for-the-next-build\n";
     }
     let _ = (stray.kill(), stray.wait(), Command::new("pkill").args(["-f", "9876[68]"]).status());
-    assert_eq!(got, "", "\n{log}\n{next}");
+    assert_eq!(got, "started\n", "\n{log}\n{next}");
+    assert!(std::fs::read_to_string(site.path("left/evil")).unwrap().contains("hook-ran-as-"));
     assert!(log.as_str().unwrap().contains("tried as games"), "{log}");
     assert_eq!(site.verdict(&kill).await["state"], "passed");
 }
