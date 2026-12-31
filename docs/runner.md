@@ -26,7 +26,8 @@ gets both this way, because whoever runs unlanded code must not hold a token who
 
 The runner is started by root, the builds are not. If the server gets another SSH key, put the one that
 `GET /api/v1/ssh-host-key` says into `known_hosts`, after the word `servegit`. To check the server in another way delete
-that file: then the `known_hosts` of root has to know it, or `$GIT_SSH_COMMAND` says how. The runner's own git reads no settings, neither those of the machine nor root's.
+that file: then the `known_hosts` of root has to know it, or `$GIT_SSH_COMMAND` says how. The runner's own git
+reads no settings, neither those of the machine nor root's.
 
 ## Under systemd
 
