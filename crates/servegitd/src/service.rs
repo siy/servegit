@@ -2276,53 +2276,13 @@ impl AppState {
             let result_json = serde_json::to_string(&result_obj)?;
 
             if any_infra {
-                if attempt < max_attempts {
-                    // Requeue preserving original created_at & priority!
-                    tx.execute(
-                        "UPDATE jobs
-                         SET state = 'queued', worker_id = NULL, lease_token = NULL,
-                             lease_expires_at = NULL, result_json = ?1
-                         WHERE id = ?2",
-                        params![result_json, job_id],
-                    )?;
-                    insert_event_tx(
-                        tx,
-                        Some(job.repo_id),
-                        Some(auth.principal.id),
-                        "job.requeued",
-                        "job",
-                        &job_id.to_string(),
-                        &json!({
-                            "job_id": job_id,
-                            "reason": "infra_error",
-                            "attempt": attempt,
-                            "max_attempts": max_attempts,
-                        }),
-                    )?;
-                    return Ok(());
-                } else {
-                    tx.execute(
-                        "UPDATE jobs
-                         SET state = 'infra_error', worker_id = NULL, lease_token = NULL,
-                             lease_expires_at = NULL, result_json = ?1, finished_at = ?2
-                         WHERE id = ?3",
-                        params![result_json, now, job_id],
-                    )?;
-                    insert_event_tx(
-                        tx,
-                        Some(job.repo_id),
-                        Some(auth.principal.id),
-                        "job.finished",
-                        "job",
-                        &job_id.to_string(),
-                        &json!({
-                            "job_id": job_id,
-                            "state": "infra_error",
-                            "first_error": first_error,
-                        }),
-                    )?;
-                    return Ok(());
-                }
+                return no_verdict_tx(
+                    tx,
+                    (job.repo_id, job_id, Some(auth.principal.id)),
+                    (attempt, max_attempts),
+                    "infra_error",
+                    result_obj,
+                );
             }
 
             let all_passed = !result_obj.variant_results.is_empty()
@@ -2590,37 +2550,18 @@ impl AppState {
                         &job_id.to_string(),
                         &json!({ "job_id": job_id, "state": "cancelled", "reason": "lease_expired" }),
                     )?;
-                } else if attempt < max_attempts {
-                    tx.execute(
-                        "UPDATE jobs SET state = 'queued', worker_id = NULL, lease_token = NULL,
-                                         lease_expires_at = NULL
-                         WHERE id = ?1",
-                        params![job_id],
-                    )?;
-                    insert_event_tx(
-                        tx,
-                        Some(repo_id),
-                        None,
-                        "job.requeued",
-                        "job",
-                        &job_id.to_string(),
-                        &json!({ "job_id": job_id, "reason": "lease_expired", "attempt": attempt }),
-                    )?;
                 } else {
-                    tx.execute(
-                        "UPDATE jobs SET state = 'infra_error', worker_id = NULL, lease_token = NULL,
-                                         lease_expires_at = NULL, finished_at = ?1
-                         WHERE id = ?2",
-                        params![now, job_id],
-                    )?;
-                    insert_event_tx(
+                    let result = JobResult {
+                        summary: None,
+                        first_error: Some("the runner was lost".to_string()),
+                        variant_results: Vec::new(),
+                    };
+                    no_verdict_tx(
                         tx,
-                        Some(repo_id),
-                        None,
-                        "job.finished",
-                        "job",
-                        &job_id.to_string(),
-                        &json!({ "job_id": job_id, "state": "infra_error", "reason": "lease_expired" }),
+                        (repo_id, job_id, None),
+                        (attempt, max_attempts),
+                        "lease_expired",
+                        result,
                     )?;
                 }
             }
@@ -2934,4 +2875,40 @@ fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         started_at: r.get(20)?,
         finished_at: r.get(21)?,
     })
+}
+
+/// An attempt that says nothing about the commit: the machine was at fault or the runner is gone.
+/// The job waits for another runner; after its last attempt it is red, so that no group waits for ever.
+fn no_verdict_tx(
+    tx: &rusqlite::Transaction<'_>,
+    (repo_id, job_id, actor): (i64, i64, Option<i64>),
+    (attempt, max_attempts): (u32, u32),
+    reason: &str,
+    mut result: JobResult,
+) -> AppResult<()> {
+    let last = attempt >= max_attempts;
+    if last {
+        let error = result.first_error.as_deref().unwrap_or(reason);
+        result.first_error = Some(format!("no verdict after {attempt} attempts: {error}"));
+    }
+    let state = if last { "failed" } else { "queued" };
+    tx.execute(
+        "UPDATE jobs SET state = ?1, worker_id = NULL, lease_token = NULL, lease_expires_at = NULL,
+                         result_json = ?2, finished_at = ?3
+         WHERE id = ?4",
+        params![state, serde_json::to_string(&result)?, last.then(now_ms), job_id],
+    )?;
+    insert_event_tx(
+        tx,
+        Some(repo_id),
+        actor,
+        if last { "job.finished" } else { "job.requeued" },
+        "job",
+        &job_id.to_string(),
+        &json!({
+            "job_id": job_id, "state": state, "reason": reason, "attempt": attempt,
+            "max_attempts": max_attempts, "first_error": result.first_error,
+        }),
+    )?;
+    Ok(())
 }

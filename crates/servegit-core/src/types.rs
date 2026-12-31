@@ -331,7 +331,7 @@ fn default_lease_timeout_secs() -> u64 {
     120
 }
 fn default_max_attempts() -> u32 {
-    2
+    3
 }
 fn default_trial_ref_retention_secs() -> u64 {
     86_400

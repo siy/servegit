@@ -367,7 +367,9 @@ async fn runner_reports_what_the_command_said() {
     assert_eq!(site.verdict(&site.trial("planted2", planted, &["Suite#other"]).await).await["state"], "failed");
 
     let fault = site.verdict(&site.trial("fault", "exit 75", &[]).await).await;
-    assert_eq!((&fault["state"], &fault["attempt"]), (&json!("infra_error"), &json!(2)));
+    assert_eq!((&fault["state"], &fault["attempt"]), (&json!("failed"), &json!(3)), "{fault}");
+    let why = fault["result"]["first_error"].as_str().unwrap();
+    assert!(why.starts_with("no verdict after 3 attempts"), "{why}");
 
     let slow = "setsid sleep 98764 & sleep 98764";
     let slow = site.verdict(&site.trial("slow", slow, &[]).await).await;
@@ -380,7 +382,7 @@ async fn killed_runner_leaves_no_process_and_its_job_goes_to_another() {
     let site = Site::start("reconcile_interval_secs = 1\n").await;
     site.call(
         Method::PATCH,
-        "/repos/default/app",
+        "/repos/default/app/config",
         json!({"lease_timeout_secs": 12}),
     )
     .await;
