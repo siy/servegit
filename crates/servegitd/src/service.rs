@@ -1624,7 +1624,7 @@ impl AppState {
         for ((idx, v), cf) in variant_inputs
             .into_iter()
             .enumerate()
-            .zip(computed_changes.into_iter())
+            .zip(computed_changes)
         {
             let target_ref = format!("refs/trials/{job_id}/v{idx}");
             ref_updates.push(RefUpdate {

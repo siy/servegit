@@ -138,13 +138,8 @@ fn parse_git_exec_command(raw: &str) -> Result<GitCommand, String> {
         .ok_or_else(|| "invalid git command".to_string())?;
     let arg = rest.trim();
 
-    let unquoted = if arg.starts_with('\'') && arg.ends_with('\'') && arg.len() >= 2 {
-        &arg[1..arg.len() - 1]
-    } else if arg.starts_with('"') && arg.ends_with('"') && arg.len() >= 2 {
-        &arg[1..arg.len() - 1]
-    } else {
-        arg
-    };
+    let quoted = arg.len() >= 2 && ['\'', '"'].iter().any(|q| arg.starts_with(*q) && arg.ends_with(*q));
+    let unquoted = if quoted { &arg[1..arg.len() - 1] } else { arg };
 
     if unquoted
         .bytes()

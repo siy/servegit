@@ -527,7 +527,7 @@ pub fn merge_unique_lines(base: &str, ours: &str, theirs: &str) -> Option<String
 
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     let mut out: Vec<&str> = Vec::new();
-    for line in ours_vec.into_iter().chain(theirs_vec.into_iter()) {
+    for line in ours_vec.into_iter().chain(theirs_vec) {
         if deleted.contains(line) {
             continue;
         }

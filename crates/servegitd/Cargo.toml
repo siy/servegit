@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 servegit-core.workspace = true
 serde.workspace = true
@@ -24,7 +27,6 @@ tracing-subscriber.workspace = true
 libc.workspace = true
 bytes.workspace = true
 futures-core.workspace = true
-tokio-stream.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]

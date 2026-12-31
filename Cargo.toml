@@ -11,6 +11,13 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
+[workspace.lints.clippy]
+# Matters of style only.
+collapsible_if = "allow"
+field_reassign_with_default = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+
 [workspace.dependencies]
 servegit-core = { path = "crates/servegit-core" }
 serde = { version = "1", features = ["derive"] }
