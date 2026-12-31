@@ -770,6 +770,14 @@ async fn a_runner_whose_builds_could_reach_its_token_does_not_start() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     refused("r2", &["--build-user", "mail"], "another runner").await;
     assert!(first.0.try_wait().unwrap().is_none());
+
+    // Killed, it leaves a build that clings to its ten seconds: so long the build user belongs to that one.
+    site.trial("clings", "trap '' TERM; sleep 98763; sleep 98763", &[]).await;
+    while processes("sleep 98763") == 0 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    first.0.kill().unwrap();
+    refused("r2", &["--build-user", "mail"], "another runner").await;
 }
 
 // ---- tokens ----------------------------------------------------------------------------------
