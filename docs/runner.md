@@ -17,16 +17,70 @@ ssh-keyscan -p 2222 127.0.0.1 >> ~/.ssh/known_hosts      # compare it with the s
 sg runner start /etc/servegit-runner --work /var/lib/servegit-runner/1 --build-user build1 -- sh ci/build.sh
 ```
 
-`sg runner add` makes a login with the role `ci_worker` in that one repository, a key and a token, and writes them
-into a new folder that only you can read. The token is shown nowhere. Beside them lies `runner.toml` with the name, the
+`sg runner add` makes a login with the role `ci_worker` in that one repository, a key and a token, and writes them into
+a new folder that only you can read. The token is shown nowhere. Beside them lies `runner.toml` with the name, the
 repository, the address of the server and the one of git: `ssh://git@HOST:2222` with the host of the server, or what
-`--git` says. The runner reads it at its start, and an option of `sg runner start` wins over it. So the folder can be made
-anywhere and moved to the build machine; the two addresses have to be right from there. `--for trials` lets it claim `trial` and
-`pr_check`, `--for queue` only `queue_stage`; no runner gets both this way, because whoever runs unlanded code must not
-hold a token whose word lets a change land.
+`--git` says. The runner reads it at its start; an option of `sg runner start` wins over it, and so does `SERVEGIT_REPO`
+in the environment. `--for trials` lets it claim `trial` and `pr_check`, `--for queue` only `queue_stage`; no runner
+gets both this way, because whoever runs unlanded code must not hold a token whose word lets a change land.
 
 The runner is started by root, the builds are not. Root's `known_hosts` has to know the server, or `$GIT_SSH_COMMAND`
-says how to check it. On the server, `ssh-keygen -lf <data_dir>/ssh_host_ed25519_key` prints its key.
+says how to check it. On the server, `ssh-keygen -lf <data_dir>/ssh_host_ed25519_key` prints its key. The runner's own
+git reads no settings, neither those of the machine nor root's.
+
+## Under systemd
+
+`/etc/systemd/system/servegit-runner@.service`; the word after the `@` is the number of the runner on this machine:
+
+```ini
+[Unit]
+Description=servegit runner %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/sg runner start /etc/servegit-runner --name %H-%i \
+    --work /var/lib/servegit-runner/%i --build-user build%i -- sh ci/build.sh
+Restart=on-failure
+RestartSec=10
+# Only the runner gets the signal; it ends its build, which has ten seconds for it.
+KillMode=mixed
+TimeoutStopSec=30
+MemoryMax=8G
+TasksMax=4000
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+systemctl daemon-reload
+systemctl enable --now servegit-runner@1
+journalctl -u servegit-runner@1
+```
+
+The limits hold for the runner and its build together; 8G and 4000 are examples. If the machine has a container engine,
+add its service to `After=`. For a second runner make the user `build2` and enable `servegit-runner@2`.
+
+## On a second machine
+
+The server listens on `127.0.0.1` only, until its `servegit.toml` says otherwise. With `git.example.org` for the server:
+
+1. On the server set `ssh_addr = "0.0.0.0:2222"`, which is encrypted, and start it again. HTTP is not encrypted and
+   carries the tokens: leave `http_addr` on `127.0.0.1:8080` with a proxy with TLS in front, or set it to the server's
+   address in a private network, `10.0.0.1:8080` say.
+2. Make the runner with an address of the server that is right from the build machine. Without `--url` it is the one you
+   are logged in at. The one of git gets the same host, if `--git` does not say another:
+
+   ```sh
+   sg --url https://git.example.org runner add builder2 ./builder2 --for trials -R default/demo
+   ```
+
+   The option `--url` is for this one command; the token is still the one of your login. Look into `runner.toml`: no
+   `127.0.0.1` may be left in it.
+3. Move the folder to `/etc/servegit-runner` on the build machine, for example with `scp -rp`, and delete it here. It
+   holds the token and the key.
+4. There go on as above from `ssh-keyscan`, with `git.example.org` for `127.0.0.1`.
 
 ## What a build can do, and what it cannot
 
@@ -35,8 +89,8 @@ A build runs code that nobody may have read. With `--build-user` it runs as that
 
 - read the token or the SSH key, or report a verdict of its own;
 - read the environment or the memory of the runner, or stop it;
-- change the runner's copy of the repository, or leave a hook or a git setting for the next build: each build gets a new
-  working copy;
+- change the runner's copy of the repository, or the next checkout: each build gets a new working copy, and the git that
+  makes it reads no settings, attributes or hooks from the home folder;
 - leave a process behind. Every process of the build user is killed before and after each build.
 
 The runner looks at its start and does not run if the build user can read the token or the key, can change the `--work`
@@ -48,16 +102,21 @@ What stays open:
 
 - **A pull request decides its own result.** The command and the tests are in the commit, so it can always say "green".
   Against that stands the approval, by somebody who has read it.
-- **The home folder, `/tmp` and caches of the build user outlive a build.** One build can put something there for the
-  next. So the builds of the merge queue need a runner with a build user and a token of their own.
-- **A build can read every repository this runner has fetched.** Give a runner with `--repo` only what its builds may see.
+- **A build can change what the next build does.** The home folder of the build user stays, because the caches are in
+  it, and so does what it writes to `/tmp`. A build can put a changed library into a cache, a setting into
+  `~/.gitconfig` or `~/.cargo/config.toml`, a program into `~/.local/bin`; the next build of the same build user uses
+  it, and its verdict is worth no more than that. So the builds of the merge queue need a runner with a build user and a
+  token of their own, and where one trial must not touch another, use a container for each build without a shared cache.
+- **A build can read every repository this runner has fetched.** Give a runner with `--repo` only what its builds may
+  see.
 - **The network is open to a build,** and with it all that answers there without a password, like the metadata service
   of a cloud machine.
-- Memory, disk and the number of processes are not limited here. Set limits for the build user or the service.
+- Memory, disk and the number of processes are not limited by the runner. The unit above limits memory and processes;
+  for the disk use a quota.
 
 `--command-isolates` is your word that the command itself keeps the build away, and nothing is checked. If the word is
-wrong, or if the build itself may use a container engine, it can read the credentials of the machine. The token of such a
-runner must never carry `queue_stage`.
+wrong, or if the build itself may use a container engine, it can read the credentials of the machine. The token of such
+a runner must never carry `queue_stage`.
 
 ## A container for each build
 
@@ -112,13 +171,13 @@ even of the very same commit, does not stand in for it.
 | `--until 2030-01-31T18:00` | ends with its verdict | 0 |
 
 None of them takes a new job. The time is local unless it names its zone (`...T18:00+00:00`). The signal is for the
-runner alone and would end a build that gets it, so under systemd:
+runner alone and would end a build that gets it, so with the unit above:
 
 ```sh
 systemctl kill --kill-whom=main --signal=USR1 servegit-runner@1
 ```
 
-with `Restart=on-failure`, or systemd starts it again. A runner that is killed (`SIGKILL`, power) leaves no process
-behind, and its job goes to another one when its lease ends.
+systemd does not start it again after that, because of `Restart=on-failure`. A runner that is killed (`SIGKILL`, power)
+leaves no process behind, and its job goes to another one when its lease ends.
 
 To take a machine away for good: `sg principal disable builder1`. Its tokens and its key are void at once.
