@@ -148,8 +148,9 @@ and completes or drops the landing that was under way, by looking where the bran
 
 - **It refuses to start while a git process still works on its repositories.** Those end by themselves in moments. Let
   the service manager start it again (`Restart=always` above).
-- **A call without an answer** may have been carried out or not. Repeat it with the same `Idempotency-Key`
-  (`sg --idempotency-key`), and it is not done twice. Repeating a push or an enqueue does no harm in any case.
+- **A call without an answer.** After a kill it may have been done: look before you repeat it. An `Idempotency-Key`
+  (`sg --idempotency-key`) keeps a call from being done twice while the server runs, not across a kill: the work and
+  its answer are written one after the other. Repeating a push or an enqueue does no harm in any case.
 - A runner goes on with its build and reports when the server is back. A lease that ended meanwhile gives the job to
   another runner.
 
