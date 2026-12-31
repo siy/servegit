@@ -5,6 +5,7 @@ macro_rules! println {
 
 mod runner;
 mod server;
+mod watch;
 
 use clap::{Parser, Subcommand};
 use reqwest::Method;
@@ -110,6 +111,19 @@ enum Commands {
     Backup {
         #[arg(long)]
         output: PathBuf,
+    },
+    /// Run on, and print one short line for each event about your own pull requests and jobs
+    ///
+    /// Lines hold only numbers, words of servegit and commit ids: `<seq> PR <n> <event> ...` or `<seq> job <id> <event> ...`.
+    /// It connects again by itself and goes on after the last event it has seen; after 30 minutes in vain it ends with 7.
+    /// A queue build is yours if one of your pull requests is in it.
+    Watch {
+        /// Has to be there: only what is about you
+        #[arg(long, required = true)]
+        mine: bool,
+        /// Go on after this event instead of from now on
+        #[arg(long)]
+        since: Option<i64>,
     },
     Events {
         #[arg(long, default_value_t = 0)]
@@ -264,6 +278,16 @@ enum PrCmd {
     Dequeue {
         number: i64,
     },
+    /// Wait until a PR is merged, or somebody has to do something about it
+    ///
+    /// Prints one line and ends with 0 when it is merged, with 1 when it was evicted from the queue, is in conflict, was
+    /// closed, or needs a reviewer, its author or an admin. A PR that was never put in the queue is waited for too.
+    /// It looks when an event of the PR comes, and by itself every 30 s: no event tells that somebody is needed.
+    /// There is no time limit, and a restart of the server does not end it; after 30 minutes
+    /// without the event stream it ends with 7.
+    Wait {
+        number: i64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -308,6 +332,23 @@ enum IssueCmd {
     },
     View {
         number: i64,
+    },
+    /// Change an issue; what is not named stays as it is
+    #[command(group(clap::ArgGroup::new("change").required(true).multiple(true).args(["title", "body", "labels", "blocked_by", "reopen"])))]
+    Edit {
+        number: i64,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        body: Option<String>,
+        /// All the labels it has from now on; alone, without a value: none
+        #[arg(long = "label", num_args = 0..=1)]
+        labels: Option<Vec<String>>,
+        /// All the issues it waits for from now on; alone, without a value: none
+        #[arg(long = "blocked-by", num_args = 0..=1)]
+        blocked_by: Option<Vec<i64>>,
+        #[arg(long)]
+        reopen: bool,
     },
     Close {
         number: i64,
@@ -373,6 +414,34 @@ enum JobCmd {
 /// The words of a build, or of anybody, in one line and without control characters.
 fn one_line(text: &str) -> String {
     text.split(char::is_control).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// What somebody has written, each line moved in, so that none of it looks like a line of `sg` itself.
+fn moved_in(text: &str) -> String {
+    let line = |line: &str| format!("\n  {}", line.replace(|c: char| c.is_control() && c != '\t', ""));
+    text.lines().map(line).collect()
+}
+
+/// Milliseconds since 1970 as `2026-01-31 18:05 UTC`.
+fn utc(ms: i64) -> String {
+    let (days, minutes) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000) / 60_000);
+    // Counted in years which begin in March, so that the day of a leap year is the last one.
+    let day = days + 719_468;
+    let of_era = day.rem_euclid(146_097);
+    let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year + year / 4 - year / 100);
+    let month = (5 * of_year + 2) / 153;
+    let (date, month) = (of_year - (153 * month + 2) / 5 + 1, if month < 10 { month + 3 } else { month - 9 });
+    let year = year + day.div_euclid(146_097) * 400 + i64::from(month <= 2);
+    format!("{year}-{month:02}-{date:02} {:02}:{:02} UTC", minutes / 60, minutes % 60)
+}
+
+/// An issue as `issue view` gives it.
+#[derive(Serialize)]
+struct IssueWithComments {
+    #[serde(flatten)]
+    issue: Issue,
+    comments: Vec<IssueComment>,
 }
 
 /// Of a job without a green verdict: the first error, and where the output of the build is.
@@ -606,6 +675,8 @@ struct CliErr {
     exit_code: i32,
     message: String,
     envelope: Option<ApiErrorEnvelope>,
+    /// No answer, or one which a later try may change: the server restarts, or a proxy does not reach it.
+    passing: bool,
 }
 
 impl CliErr {
@@ -614,7 +685,12 @@ impl CliErr {
             exit_code: 2,
             message: msg.into(),
             envelope: None,
+            passing: false,
         }
+    }
+
+    fn no_answer(msg: impl Into<String>) -> Self {
+        Self { passing: true, ..Self::generic(msg) }
     }
 
     fn generic(msg: impl Into<String>) -> Self {
@@ -622,6 +698,7 @@ impl CliErr {
             exit_code: 1,
             message: msg.into(),
             envelope: None,
+            passing: false,
         }
     }
 }
@@ -667,25 +744,30 @@ impl Client {
         let resp = req
             .send()
             .await
-            .map_err(|e| CliErr::generic(format!("request failed: {e}")))?;
+            .map_err(|e| CliErr::no_answer(format!("request failed: {e}")))?;
         let status = resp.status();
         let text = resp
             .text()
             .await
-            .map_err(|e| CliErr::generic(format!("failed reading response: {e}")))?;
+            .map_err(|e| CliErr::no_answer(format!("failed reading response: {e}")))?;
 
         if !status.is_success() {
-            if let Ok(env) = serde_json::from_str::<ApiErrorEnvelope>(&text) {
-                return Err(CliErr {
-                    exit_code: env.error.code.cli_exit_code(),
-                    message: env.error.message.clone(),
-                    envelope: Some(env),
-                });
-            }
-            return Err(CliErr::generic(format!("HTTP {}: {}", status.as_u16(), text)));
+            return Err(parse_error_response(status, &text));
         }
 
         Ok(text)
+    }
+
+    /// An answer whose body is still to come.
+    async fn answer(&self, path: &str) -> Result<reqwest::Response, CliErr> {
+        let url = format!("{}{path}", self.base_url.trim_end_matches('/'));
+        let sent = self.http.get(&url).bearer_auth(&self.token).send().await;
+        let resp = sent.map_err(|e| CliErr::no_answer(format!("request failed: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(parse_error_response(status, &resp.text().await.unwrap_or_default()));
+        }
+        Ok(resp)
     }
 
     async fn send<T: serde::de::DeserializeOwned>(
@@ -760,6 +842,7 @@ impl Client {
                     exit_code: env.error.code.cli_exit_code(),
                     message: env.error.message.clone(),
                     envelope: Some(env),
+                    passing: false,
                 });
             }
             return Err(CliErr::generic(format!("HTTP {}: {}", status.as_u16(), text)));
@@ -813,10 +896,14 @@ fn parse_error_response(status: reqwest::StatusCode, text: &str) -> CliErr {
         return CliErr {
             exit_code: env.error.code.cli_exit_code(),
             message: env.error.message.clone(),
+            passing: matches!(env.error.code, ErrorCode::Internal | ErrorCode::RequestTimeout),
             envelope: Some(env),
         };
     }
-    CliErr::generic(format!("HTTP {}: {}", status.as_u16(), text))
+    // Not in servegit's form: from a proxy, from another server, or from one that is stopping.
+    let text = one_line(text).chars().take(200).collect::<String>();
+    let passing = status.is_server_error() || matches!(status.as_u16(), 408 | 429);
+    CliErr { passing, ..CliErr::generic(format!("HTTP {}: {text}", status.as_u16())) }
 }
 
 fn detect_git_repo() -> Option<(String, String)> {
@@ -1206,6 +1293,7 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                             .join("\n")
                     });
                 }
+                PrCmd::Wait { number } => watch::pr_wait(&client, (org, name), number, cli.json).await?,
                 PrCmd::View { number } => {
                     let pr: PullRequest = client
                         .send(
@@ -1542,19 +1630,33 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                     });
                 }
                 IssueCmd::View { number } => {
-                    let issue: Issue = client
-                        .send(
-                            Method::GET,
-                            &format!("/api/v1/repos/{org}/{name}/issues/{number}"),
-                            None::<&()>,
-                        )
-                        .await?;
-                    print_output(cli.json, &issue, || {
+                    let path = format!("/api/v1/repos/{org}/{name}/issues/{number}");
+                    let issue: Issue = client.send(Method::GET, &path, None::<&()>).await?;
+                    let comments = client.send(Method::GET, &format!("{path}/comments"), None::<&()>).await?;
+                    let all = IssueWithComments { issue, comments };
+                    print_output(cli.json, &all, || {
+                        let issue = &all.issue;
+                        let comment =
+                            |c: &IssueComment| format!("\n\n{}, {}:{}", c.author, utc(c.created_at), moved_in(&c.body));
                         format!(
-                            "Issue #{} [{:?}] {}\nAssignee: {:?} | Labels: {:?} | Blocked by: {:?}",
-                            issue.number, issue.state, issue.title, issue.assignee, issue.labels, issue.blocked_by
+                            "Issue #{} [{:?}] {}\nAssignee: {:?} | Labels: {:?} | Blocked by: {:?}{}{}",
+                            issue.number,
+                            issue.state,
+                            one_line(&issue.title),
+                            issue.assignee,
+                            issue.labels,
+                            issue.blocked_by,
+                            moved_in(&issue.body),
+                            all.comments.iter().map(comment).collect::<String>()
                         )
                     });
+                }
+                IssueCmd::Edit { number, title, body, labels, blocked_by, reopen } => {
+                    let state = reopen.then_some(IssueState::Open);
+                    let change = UpdateIssueRequest { title, body, state, labels, blocked_by, meta: None };
+                    let path = format!("/api/v1/repos/{org}/{name}/issues/{number}");
+                    let issue: Issue = client.send(Method::PATCH, &path, Some(&change)).await?;
+                    print_output(cli.json, &issue, || format!("Changed issue #{}: {}", issue.number, issue.title));
                 }
                 IssueCmd::Close { number } => {
                     let issue: Issue = client
@@ -1834,6 +1936,11 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
             }
         },
 
+        Commands::Watch { mine: _, since } => {
+            let repo = resolve_repo(cli.repo.as_deref())?;
+            watch::watch(&client, repo, since, cli.json).await?;
+        }
+
         Commands::Events {
             since,
             follow,
@@ -1908,4 +2015,25 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::utc;
+
+    #[test]
+    fn a_time_is_the_right_day_at_the_edges_of_months_and_leap_years() {
+        for (seconds, text) in [
+            (0, "1970-01-01 00:00 UTC"),
+            (951_782_399, "2000-02-28 23:59 UTC"),
+            (951_782_400, "2000-02-29 00:00 UTC"),
+            (951_868_800, "2000-03-01 00:00 UTC"),
+            (1_798_761_599, "2026-12-31 23:59 UTC"),
+            (1_798_761_600, "2027-01-01 00:00 UTC"),
+            (1_835_395_200, "2028-02-29 00:00 UTC"),
+            (4_107_542_400, "2100-03-01 00:00 UTC"),
+        ] {
+            assert_eq!(utc(seconds * 1000), text);
+        }
+    }
 }

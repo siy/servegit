@@ -2185,6 +2185,14 @@ impl AppState {
     // Events (SQLite tailing with strict repo authz)
     // -----------------------------------------------------------------------
 
+    /// The number of the newest event of the server. One that was deleted with its repository counts too.
+    pub(crate) fn newest_event(&self) -> AppResult<i64> {
+        self.db.with_conn(|conn| {
+            let seq = conn.query_row("SELECT seq FROM sqlite_sequence WHERE name = 'events'", [], |r| r.get(0)).optional()?;
+            Ok(seq.unwrap_or(0))
+        })
+    }
+
     pub fn list_events(
         &self,
         auth: &AuthContext,

@@ -3,6 +3,37 @@
 A protected branch (default: `main`) moves in one way: the queue lands a group of approved pull requests whose build was
 green. Nobody can push to it, an admin neither. The first content comes with [`servegitd import`](operation.md#first-content).
 
+## Why a queue
+
+Two changes can each be green and break `main` together: pull request 1 gives a function a new name, 2 adds a call with
+the old name. Each was built on a `main` without the other. So the queue builds what `main` will be, with everything that
+lands before, and only then moves it. One build for several PRs saves time; a red one is taken apart.
+
+An example: 1 and 2 as above, and 3 changes a text. All three are approved and in the queue.
+
+| build | verdict | what follows |
+|---|---|---|
+| `main` + 1 + 2 + 3 | red | one of them is at fault, or two together: try fewer |
+| `main` + 1 + 2 | red | fewer still |
+| `main` + 1 | green | **1 is merged** |
+| `main` + 1 + 2 | red | 1 is in `main` by now, so it is 2: **2 leaves the queue**, `check_failed` |
+| `main` + 1 + 3 | green | **3 is merged** |
+
+What the queue builds ahead in the meantime and throws away again is left out here.
+
+The author of 2 merges `main`, puts the call right, pushes, gets a new approval and calls `sg pr enqueue 2` again. Nobody
+had to do anything for 1 and 3.
+
+**My PR does not move. What do I look at?**
+
+1. `sg pr wait <n>` ends at once if it is merged, has left the queue or needs somebody, and says why. If it goes on
+   waiting, stop it and look further.
+2. `sg --json queue status`: is the PR in `entries`? If not, it was never put in: `sg pr enqueue <n>`. If it is, its
+   `waiting_reason` is explained under [Every state and reason](#every-state-and-reason).
+3. `sg queue status`: `paused=true` means that no new build starts. A group whose job stays `queued` has no free runner that takes such
+   jobs. `attempts=2/3` means that a build ended without a verdict and is tried again.
+4. It was red: `sg job list --kind queue_stage --state failed`, then `sg job view <id>` shows the end of the log.
+
 ## The way of a pull request
 
 ```sh
@@ -125,5 +156,30 @@ job is red too: it may be the commit that finds no room anywhere. More: [runner.
 To follow all of it: `sg events --since 0 --follow`. The queue writes `queue.enqueued`,
 `queue.batch_created`, `queue.stage_advanced`, `queue.flaky_retry`, `queue.bisecting`, `queue.batch_invalidated`,
 `queue.evicted` and `queue.dequeued`; a landing writes `branch.landed` and `pr.merged`.
+
+## Waiting without asking again and again
+
+An agent starts one of two commands in the background and is woken by what it prints. `sg pr wait <n>` ends with one line:
+exit code 0 for `merged`, 1 for `evicted`, `conflict`, `closed` and `needs_action` (of the `reviewer`, the `author` or an
+`admin`; within half a minute, because no event tells it). What was so before the call ends it at once. So while a review is
+awaited it is no help, but `sg watch --mine` is: it runs on, with a line for each event about your own PRs and jobs in this
+repository, `pr.approved` too. A build of the queue is yours if one of your PRs is in it. Neither has a time limit. Both
+connect again when the server was away, and go on after the last event seen; only the first call has to reach it. A
+connection on which nothing at all comes for 90 s, not even the server's sign of life, is made anew. When the event stream
+has brought nothing for 30 minutes in spite of that, they end with exit code 7. When the answer is one that waiting does not
+change, such as a 401 or 404 of a proxy, they end at once, with the exit code of that fault. Both faults stand on stderr,
+and no line is printed. If the server was restored from a backup and is behind the last event seen, `watch` says so and goes
+on from now. If it has already come past that number again, nothing tells it, and the events up to there are missing. The
+lines hold only numbers, words of servegit and commit ids, never a title, a branch name, a comment or a log.
+
+```
+$ sg pr enqueue 7 && sg pr wait 7
+PR 7 evicted check_failed
+$ sg watch --mine
+412 PR 7 queue.enqueued
+415 job 31 job.created
+419 job 31 job.finished failed
+421 PR 7 queue.evicted check_failed
+```
 
 All settings with their defaults: [operation.md](operation.md#settings). Setting up a runner: [runner.md](runner.md).

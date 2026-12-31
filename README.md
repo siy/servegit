@@ -115,8 +115,10 @@ git switch main && git pull
 
 ## Documentation
 
+- [SKILL.md](SKILL.md): the steps of daily work, for an agent or a person in a hurry
 - [Operation](docs/operation.md): all settings with their defaults, backup and restore, mirror, repack, after a crash
 - [The merge queue](docs/queue.md): approval, stages, unreliable tests, stacks, every state and reason
+- [Issues](docs/issues.md): find work, claim it, finish it by a pull request
 - [The runner](docs/runner.md): set-up, and what a build can do and cannot
 - [API and client](docs/api-and-cli.md): endpoints, roles, exit codes, events
 - [Architecture](docs/architecture.md): how it works inside

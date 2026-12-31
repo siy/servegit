@@ -82,7 +82,7 @@ events = set(re.findall(rf'"((?:{subjects})\.[a-z_]+)"', re.sub(r"insert_audit_t
 events -= {"principal.disable", "principal.enable"}  # actions of the audit log
 compare("event", events, set(re.findall(r"`([a-z]+\.[a-z_]+)`", re.search(r"^Key event types:.*", api, re.M)[0])))
 
-pages = ["README.md", *(f"docs/{n}.md" for n in ("api-and-cli", "operation", "queue", "runner"))]
+pages = ["README.md", "SKILL.md", *(f"docs/{n}.md" for n in ("api-and-cli", "issues", "operation", "queue", "runner"))]
 # "keep" is what the runner calls, "reach" what `sg server add` calls and "hook" what git calls, not a person.
 check_commands("sg", re.sub(r"\n    (Keep \{.*?\n    \}|Reach \{.*?\}),", "", read("crates/sg/src/main.rs"), flags=re.S), pages, "docs/api-and-cli.md")
 check_commands("servegitd", re.sub(r"\n    Hook \{.*?\n    \},", "", read("crates/servegitd/src/main.rs"), flags=re.S), pages, "docs/operation.md")
