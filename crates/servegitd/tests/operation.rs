@@ -2529,7 +2529,7 @@ async fn two_watchers_and_a_pr_wait_outlive_a_killed_server_and_each_sees_all_of
     let behind = site.waiting(&me, &["watch", "--mine", "--since", "99999"]).await;
     let last = trial(&site, &me).await;
     behind.until(&format!("job {last} job.finished passed")).await;
-    let gone = format!("{newest} the server has no event 99999 any more: some may be missing here, going on from now\n");
+    let gone = format!("{newest} event 99999 is not on the server any more, as after a restore from a backup: some may be missing here, going on from now\n");
     assert!(behind.said().starts_with(&gone), "{}", behind.said());
 }
 
@@ -2754,4 +2754,82 @@ async fn a_restored_server_gives_numbers_again_and_a_running_watch_tells_what_is
     let mine = site.strange_pull(&me, "mine", &first, &[("f", "")], None).await;
     assert_eq!(mine, theirs);
     watcher.until(&format!(" PR {mine} pr.created")).await;
+}
+
+/// The numbers alone would not show it: PRs, jobs and events all have come past those that were seen.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_server_that_is_past_the_last_event_seen_is_noticed_by_all_who_wait_and_a_restart_by_none() {
+    let mut site = Site::start("").await;
+    let reviewer = site.open_the_row().await;
+    let first = ok(site.git(&["rev-parse", "HEAD~1"]));
+    let me = site.token.clone();
+    let trial = async |site: &Site| {
+        let commit = json!({"commit_oid": ok(site.git(&["rev-parse", "HEAD"]))});
+        site.call(Method::POST, "/repos/default/app/trials", commit).await["id"].as_i64().unwrap()
+    };
+    let newest = async |site: &Site| {
+        let events = site.call(Method::GET, "/events?since=0&limit=500", json!({})).await;
+        events.as_array().unwrap().last().unwrap()["seq"].as_i64().unwrap()
+    };
+    let kept = site.strange_pull(&me, "kept", &first, &[("kept", "")], None).await;
+    site.call_as(&reviewer, Method::POST, &format!("/repos/default/app/pulls/{kept}/approve"), json!({})).await;
+    let archive = site.path("archive");
+    site.save(&archive).await;
+    let mut restored = site.started_on(&archive, "").await;
+
+    site.call(Method::POST, &format!("/repos/default/app/pulls/{kept}/enqueue"), json!({"priority": 0})).await;
+    let mine = site.strange_pull(&me, "mine", &first, &[("mine", "")], None).await;
+    let job = trial(&site).await;
+    let watcher = site.waiting(&me, &["watch", "--mine"]).await;
+    let follower = site.waiting(&me, &["events", "--follow"]).await;
+    let mut waits = Vec::new();
+    for what in [["pr", "wait", &kept.to_string()], ["pr", "wait", &mine.to_string()], ["job", "wait", &job.to_string()]] {
+        waits.push(site.waiting(&me, &what).await);
+    }
+
+    site.signal(libc::SIGKILL);
+    site.daemon.wait().unwrap();
+    site.daemon = Site::spawn(site.dir.path());
+    site.wait_until_up().await;
+    tokio::time::sleep(Duration::from_secs(5)).await; // all have connected again
+    let seen = format!("job {} job.created", trial(&site).await);
+    watcher.until(&seen).await;
+    let last = newest(&site).await;
+    follower.until(&format!("{{\"seq\":{last},")).await;
+    for wait in waits.iter().chain([&watcher, &follower]) {
+        assert!(!wait.said().contains("any more"), "{}: {}", wait.what, wait.said());
+    }
+
+    let theirs = restored.strange_pull(&reviewer, "theirs", &first, &[("theirs", "")], None).await;
+    let mut passed = 0;
+    while passed < job || newest(&restored).await <= last {
+        passed = trial(&restored).await;
+        restored.call(Method::POST, &format!("/repos/default/app/jobs/{passed}/cancel"), json!({})).await;
+    }
+    for server in [&mut restored, &mut site] {
+        server.signal(libc::SIGKILL);
+        server.daemon.wait().unwrap();
+    }
+    std::fs::remove_dir_all(site.path("data")).unwrap();
+    std::fs::rename(restored.path("data"), site.path("data")).unwrap();
+    site.daemon = Site::spawn(site.dir.path());
+    site.wait_until_up().await;
+
+    let gone = format!("event {last} is not on the server any more, as after a restore from a backup");
+    let other = "is another one now: the server was restored from a backup, and yours is not there any more\n";
+    assert_eq!(theirs, mine);
+    let (code, said) = waits[0].end().await;
+    assert!(code == 1 && said.contains(&gone) && said.ends_with(&format!("\nPR {kept} needs_action author\n")), "{code} {said}");
+    for (wait, what) in waits[1..].iter_mut().zip([format!("PR {mine} {other}"), format!("job {job} {other}")]) {
+        let (code, said) = wait.end().await;
+        assert!(code == 1 && said.ends_with(&what), "{code} {said}");
+    }
+    watcher.until(&gone).await;
+    follower.until(&gone).await;
+    let next = site.strange_pull(&me, "next", &first, &[("next", "")], None).await;
+    watcher.until(&format!(" PR {next} pr.created")).await;
+    follower.until(&format!("\"entity_id\":\"{next}\"")).await;
+    for said in [watcher.said(), follower.said()] {
+        assert_eq!(said.matches("any more").count(), 1, "{said}");
+    }
 }

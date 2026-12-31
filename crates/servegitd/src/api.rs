@@ -7,7 +7,7 @@ use axum::{
     extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
     http::{HeaderMap, Method, StatusCode, Uri, header},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{AppendHeaders, IntoResponse, Response},
     routing::{get, patch, post, put},
 };
 use serde::{Deserialize, Serialize};
@@ -1141,10 +1141,12 @@ async fn events_handler(
     };
 
     // Looked up before the events are: what comes in between is sent, and has a higher number.
-    let newest = (NEWEST_EVENT, state.newest_event()?.to_string());
+    let newest = state.newest_event()?;
+    let time = state.event_time(q.since.min(newest))?.map(|time| (EVENT_TIME, time.to_string()));
+    let marks = AppendHeaders([(NEWEST_EVENT, newest.to_string())].into_iter().chain(time));
     if !q.follow {
         let events = state.list_events(&auth, q.since, repo_id_filter, q.limit.unwrap_or(100))?;
-        return Ok((StatusCode::OK, [newest], Json(events)).into_response());
+        return Ok((marks, Json(events)).into_response());
     }
 
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
@@ -1201,12 +1203,6 @@ async fn events_handler(
     });
 
     let body = Body::from_stream(ReceiverStream { rx });
-    let resp = Response::builder()
-        .status(StatusCode::OK)
-        .header(newest.0, newest.1)
-        .header(header::CONTENT_TYPE, "application/x-ndjson")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .body(body)
-        .map_err(|e| AppError::internal(format!("failed building event stream: {e}")))?;
-    Ok(resp)
+    let kind = [(header::CONTENT_TYPE, "application/x-ndjson"), (header::CACHE_CONTROL, "no-cache")];
+    Ok((marks, kind, body).into_response())
 }

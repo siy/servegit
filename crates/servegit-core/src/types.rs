@@ -1317,6 +1317,10 @@ pub struct ReportJobRequest {
 /// Header of every answer of `/api/v1/events`: the number of the server's newest event. After a restore from a backup it
 /// can be lower than the one a client has seen last.
 pub const NEWEST_EVENT: &str = "servegit-newest-event";
+/// Beside it: when the event that the client asks from was made (ms), or the newest one if that is older. A restored
+/// server gives the same numbers again, but not at the same time: so a client sees that its last event is not there any
+/// more, however the data came back, and though the server is past that number. Not there if there is no such event.
+pub const EVENT_TIME: &str = "servegit-event-time";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {

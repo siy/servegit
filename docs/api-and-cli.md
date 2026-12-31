@@ -100,7 +100,7 @@ No call and no push moves a protected branch: only the merge queue does. The fir
 With `follow=true` there is one event to a line. An empty line comes at once and then every 20 s while there is no event: a
 stream that is silent for longer is broken, or something on the way holds it back.
 
-Every answer has the header `servegit-newest-event`: the number of the server's newest event. If it is lower than the one you ask from, the server was restored from a backup.
+Every answer has the header `servegit-newest-event`: the number of the server's newest event. If it is lower than the one you ask from, the server was restored from a backup. It was too if `servegit-event-time` is not the `created_at` of the event you ask from: another event has its number now. (That header is not there if there is no such event; if you ask from beyond the newest, it is about the newest.)
 
 Key event types: `token.revoked`, `principal.disabled`, `principal.enabled`, `principal.key_removed` (admins only), `repo.member_removed`, `push.received`, `pr.created`, `pr.updated`, `pr.approved`, `approval.carried_over`, `approval.cancelled`, `pr.restacked`, `pr.restack_conflict`, `pr.merged`, `branch.landed`, `job.created`, `job.claimed`, `job.requeued`, `job.cancel_requested`, `job.finished`, `queue.enqueued`, `queue.dequeued`, `queue.batch_created`, `queue.stage_advanced`, `queue.flaky_retry`, `queue.bisecting`, `queue.batch_invalidated`, `queue.evicted`, `issue.created`, `issue.updated`, `issue.claimed`, `issue.released`, `issue.commented`, `issue.closed`, `issue.unblocked`.
 

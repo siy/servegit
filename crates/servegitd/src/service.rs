@@ -2193,6 +2193,12 @@ impl AppState {
         })
     }
 
+    pub(crate) fn event_time(&self, seq: i64) -> AppResult<Option<i64>> {
+        self.db.with_conn(|conn| {
+            Ok(conn.query_row("SELECT created_at FROM events WHERE seq = ?1", [seq], |r| r.get(0)).optional()?)
+        })
+    }
+
     pub fn list_events(
         &self,
         auth: &AuthContext,
