@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 const SILENCE: Duration = Duration::from_secs(30);
 /// Before the next try, when the server does not answer.
 const PAUSE: Duration = Duration::from_secs(2);
+/// So long without an answer, and the command ends with a fault: nobody may wait for a server that does not come back.
+const AWAY: Duration = Duration::from_secs(30 * 60);
 
 /// The events of a repository, across restarts of the server.
 struct Tail {
@@ -27,7 +29,7 @@ struct Tail {
     buf: Vec<u8>,
     /// The server has answered once. Before that a fault ends the command: the address may be wrong.
     met: bool,
-    away: bool,
+    away: Option<Instant>,
 }
 
 enum Next {
@@ -48,7 +50,7 @@ impl Tail {
             .map_err(|e| CliErr::generic(e.to_string()))?;
         let client = Client { http, base_url: client.base_url.clone(), token: client.token.clone(), idem_key: None };
         let repo = format!("{org}/{name}");
-        let mut tail = Tail { client, repo, seq: 0, stream: None, buf: Vec::new(), met: false, away: false };
+        let mut tail = Tail { client, repo, seq: 0, stream: None, buf: Vec::new(), met: false, away: None };
         tail.seq = match since {
             Some(seq) => seq,
             None => newest(&tail.events(i64::MAX, false).await?)?,
@@ -79,18 +81,16 @@ impl Tail {
 
     /// None after a pause, if the server is away or has a fault of its own: ask again.
     async fn settled<T>(&mut self, answer: Result<T, CliErr>) -> Option<Result<T, CliErr>> {
-        if let Err(e) = &answer
-            && self.met
-            && e.envelope.as_ref().is_none_or(|e| matches!(e.error.code, ErrorCode::Internal | ErrorCode::RequestTimeout))
-        {
-            if !self.away {
+        if self.met && answer.as_ref().is_err_and(|e| e.passing) {
+            if self.away.is_none() {
                 eprintln!("the server does not answer, trying again");
             }
-            self.away = true;
-            tokio::time::sleep(PAUSE).await;
-            return None;
+            if self.away.get_or_insert_with(Instant::now).elapsed() < AWAY {
+                tokio::time::sleep(PAUSE).await;
+                return None;
+            }
         }
-        self.away = false;
+        self.away = None;
         self.met = true;
         Some(answer)
     }
@@ -272,4 +272,58 @@ fn more(e: &Event) -> String {
     let reason = text("reason").filter(|_| e.event_type.starts_with("queue."));
     let oid = text("merged_commit_oid").or_else(|| text("head_oid"));
     [text("state").map(word), reason.map(word), oid.map(commit)].into_iter().flatten().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A server that knows the events, and the address of it. To each later request it gives the next of `answers`, and
+    /// the last one again and again.
+    async fn server(answers: &[(&str, &str)]) -> Client {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let events = (format!("200 OK\r\n{NEWEST_EVENT}: 1"), "");
+        let later = answers.iter().map(|(status, body)| (status.to_string(), *body));
+        let whole = |(status, body): (String, &str)| {
+            format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+        };
+        let answers: Vec<String> = std::iter::once(events).chain(later).map(whole).collect();
+        tokio::spawn(async move {
+            for n in 0..1000 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = stream.read(&mut [0; 4096]).await;
+                stream.write_all(answers[n.min(answers.len() - 1)].as_bytes()).await.unwrap();
+            }
+        });
+        Client { http: reqwest::Client::new(), base_url, token: "t".into(), idem_key: None }
+    }
+
+    async fn wait_ends_with(answers: &[(&str, &str)]) -> String {
+        let client = server(answers).await;
+        let wait = pr_wait(&client, ("o".into(), "r".into()), 7, false);
+        let end = tokio::time::timeout(Duration::from_secs(20), wait).await;
+        end.expect("it waits on").expect_err("no fault").message
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_does_not_pass_ends_the_wait_though_it_is_not_in_the_form_of_servegit() {
+        assert_eq!(wait_ends_with(&[("404 Not Found", "<p>\n\u{1b}no</p>")]).await, "HTTP 404: <p> no</p>");
+        assert_eq!(wait_ends_with(&[("401 Unauthorized", "")]).await, "HTTP 401: ");
+        assert_eq!(wait_ends_with(&[("403 Forbidden", "")]).await, "HTTP 403: ");
+        assert!(wait_ends_with(&[("200 OK", "<p>log in</p>")]).await.starts_with("failed parsing JSON"));
+    }
+
+    #[tokio::test]
+    async fn a_proxy_without_its_server_is_asked_again_but_not_for_ever() {
+        let answers = ["502 Bad Gateway", "503 Service Unavailable", "429 Too Many Requests", "404 Not Found"].map(|a| (a, ""));
+        assert_eq!(wait_ends_with(&answers).await, "HTTP 404: ");
+
+        let client = server(&[("502 Bad Gateway", "")]).await;
+        let mut tail = Tail::start(&client, ("o".into(), "r".into()), None).await.ok().unwrap();
+        tail.away = Instant::now().checked_sub(AWAY);
+        let end = tokio::time::timeout(Duration::from_secs(1), tail.ask::<Value>("pulls/7")).await;
+        assert_eq!(end.expect("it waits on").expect_err("no fault").message, "HTTP 502: ");
+    }
 }

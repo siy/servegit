@@ -110,7 +110,7 @@ enum Commands {
     /// Run on, and print one short line for each event about your own pull requests and jobs
     ///
     /// Lines hold only numbers, words of servegit and commit ids: `<seq> PR <n> <event> ...` or `<seq> job <id> <event> ...`.
-    /// It connects again by itself and goes on after the last event it has seen. A queue build is yours if one of your
+    /// It connects again by itself, for up to 30 minutes, and goes on after the last event it has seen. A queue build is yours if one of your
     /// pull requests is in it.
     Watch {
         /// Has to be there: only what is about you
@@ -278,7 +278,7 @@ enum PrCmd {
     /// Prints one line and ends with 0 when it is merged, with 1 when it was evicted from the queue, is in conflict, was
     /// closed, or needs a reviewer, its author or an admin. A PR that was never put in the queue is waited for too.
     /// It looks when an event of the PR comes, and by itself every 30 s: no event tells that somebody is needed.
-    /// There is no time limit, and a restart of the server does not end it.
+    /// There is no time limit, and a restart of the server does not end it; only 30 minutes without an answer do.
     Wait {
         number: i64,
     },
@@ -600,6 +600,8 @@ struct CliErr {
     exit_code: i32,
     message: String,
     envelope: Option<ApiErrorEnvelope>,
+    /// No answer, or one which a later try may change: the server restarts, or a proxy does not reach it.
+    passing: bool,
 }
 
 impl CliErr {
@@ -608,7 +610,12 @@ impl CliErr {
             exit_code: 2,
             message: msg.into(),
             envelope: None,
+            passing: false,
         }
+    }
+
+    fn no_answer(msg: impl Into<String>) -> Self {
+        Self { passing: true, ..Self::generic(msg) }
     }
 
     fn generic(msg: impl Into<String>) -> Self {
@@ -616,6 +623,7 @@ impl CliErr {
             exit_code: 1,
             message: msg.into(),
             envelope: None,
+            passing: false,
         }
     }
 }
@@ -661,22 +669,15 @@ impl Client {
         let resp = req
             .send()
             .await
-            .map_err(|e| CliErr::generic(format!("request failed: {e}")))?;
+            .map_err(|e| CliErr::no_answer(format!("request failed: {e}")))?;
         let status = resp.status();
         let text = resp
             .text()
             .await
-            .map_err(|e| CliErr::generic(format!("failed reading response: {e}")))?;
+            .map_err(|e| CliErr::no_answer(format!("failed reading response: {e}")))?;
 
         if !status.is_success() {
-            if let Ok(env) = serde_json::from_str::<ApiErrorEnvelope>(&text) {
-                return Err(CliErr {
-                    exit_code: env.error.code.cli_exit_code(),
-                    message: env.error.message.clone(),
-                    envelope: Some(env),
-                });
-            }
-            return Err(CliErr::generic(format!("HTTP {}: {}", status.as_u16(), text)));
+            return Err(parse_error_response(status, &text));
         }
 
         Ok(text)
@@ -686,7 +687,7 @@ impl Client {
     async fn answer(&self, path: &str) -> Result<reqwest::Response, CliErr> {
         let url = format!("{}{path}", self.base_url.trim_end_matches('/'));
         let sent = self.http.get(&url).bearer_auth(&self.token).send().await;
-        let resp = sent.map_err(|e| CliErr::generic(format!("request failed: {e}")))?;
+        let resp = sent.map_err(|e| CliErr::no_answer(format!("request failed: {e}")))?;
         let status = resp.status();
         if !status.is_success() {
             return Err(parse_error_response(status, &resp.text().await.unwrap_or_default()));
@@ -766,6 +767,7 @@ impl Client {
                     exit_code: env.error.code.cli_exit_code(),
                     message: env.error.message.clone(),
                     envelope: Some(env),
+                    passing: false,
                 });
             }
             return Err(CliErr::generic(format!("HTTP {}: {}", status.as_u16(), text)));
@@ -819,10 +821,14 @@ fn parse_error_response(status: reqwest::StatusCode, text: &str) -> CliErr {
         return CliErr {
             exit_code: env.error.code.cli_exit_code(),
             message: env.error.message.clone(),
+            passing: matches!(env.error.code, ErrorCode::Internal | ErrorCode::RequestTimeout),
             envelope: Some(env),
         };
     }
-    CliErr::generic(format!("HTTP {}: {}", status.as_u16(), text))
+    // Not in servegit's form: from a proxy, from another server, or from one that is stopping.
+    let text = one_line(text).chars().take(200).collect::<String>();
+    let passing = status.is_server_error() || matches!(status.as_u16(), 408 | 429);
+    CliErr { passing, ..CliErr::generic(format!("HTTP {}: {text}", status.as_u16())) }
 }
 
 fn detect_git_repo() -> Option<(String, String)> {
