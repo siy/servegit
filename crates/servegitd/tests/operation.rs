@@ -874,22 +874,26 @@ async fn a_hostile_build_gets_neither_the_token_nor_the_next_build() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root: cargo test --test operation -- --ignored"]
-async fn each_build_gets_an_empty_home_folder_and_only_the_cache_stays() {
+async fn each_build_gets_empty_folders_and_only_the_cache_stays() {
     let site = Site::start("").await;
     std::fs::set_permissions(site.dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     let cache = site.path("cache");
     let _runner = site.runner_with("r1", &["--build-user", "backup", "--cache", cache.to_str().unwrap()]);
-    let build = "echo \"home: $(ls -A ~ | wc -l) $(stat -c %U ~) cache: $(ls -A $SERVEGIT_CACHE)\"; mkdir -p ~/.config/git; touch $SERVEGIT_CACHE/kept";
+    let build = "echo \"home: $(ls -A ~ | wc -l) $(stat -c %U ~) cache: $(ls -A $SERVEGIT_CACHE)\"
+echo \"temp: $(ls -A $TMPDIR | wc -l) $(ls -d /tmp/of-a-build /var/tmp/of-a-build /dev/shm/of-a-build 2>/dev/null | wc -l)\"
+mkdir -p ~/.config/git; touch $SERVEGIT_CACHE/kept $(mktemp); mkdir /tmp/of-a-build /var/tmp/of-a-build
+touch /tmp/of-a-build/file /dev/shm/of-a-build";
     for cached in ["", "kept"] {
         let job = site.trial(&format!("home{cached}"), build, &[]).await;
         let end = site.verdict(&job).await;
         let log = site.call(Method::GET, &format!("{job}/log"), json!({})).await;
         assert_eq!(end["state"], "passed", "{log}");
-        assert!(log.as_str().unwrap().contains(&format!("home: 0 backup cache: {cached}\n")), "{log}");
+        assert!(log.as_str().unwrap().contains(&format!("home: 0 backup cache: {cached}\ntemp: 0 0\n")), "{log}");
     }
     let start = Instant::now();
-    while site.path("r1/home").exists() {
-        assert!(start.elapsed() < Duration::from_secs(5), "the home folder of the last build is still there");
+    let left = ["r1/home", "r1/copy", "/tmp/of-a-build", "/var/tmp/of-a-build", "/dev/shm/of-a-build"];
+    while let Some(folder) = left.iter().find(|folder| site.path(folder).exists()) {
+        assert!(start.elapsed() < Duration::from_secs(5), "{folder} of the last build is still there");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }

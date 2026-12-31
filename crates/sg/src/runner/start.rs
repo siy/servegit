@@ -333,7 +333,12 @@ impl Runner {
                 report.variant_results = job.variants.iter().map(none).collect();
                 report.first_error = Some(why);
             }
-            Err(Stop::Fault(why)) => {
+            Err(Stop::Fault(mut why)) => {
+                if self.disk_full() {
+                    why = format!("the disk of {} is full: {why}", self.work.display());
+                }
+                println!("job {}: {why}", job.id);
+                let _ = self.write(why.clone()); // it may be the log that has no room
                 report.outcome = WorkerOutcome::InfraError;
                 report.first_error = Some(why);
             }
@@ -343,7 +348,21 @@ impl Runner {
         if let Err(Stop::Fault(why)) = output(Command::new("rm").arg("-rf").args([self.work.join("home"), self.work.join("copy")])) {
             println!("the folders of the last build stay until the next one: {why}");
         }
+        self.empty_shared_folders();
         report.outcome != WorkerOutcome::InfraError
+    }
+
+    /// Removes what the build user has left in the folders that all users share, and no file of anybody else.
+    fn empty_shared_folders(&self) {
+        let Some(user) = &self.keepers.user else { return };
+        let mut find = Command::new("find");
+        find.args(["/tmp", "/var/tmp", "/dev/shm"].iter().filter(|folder| Path::new(folder).exists()));
+        find.args(["-xdev", "-user", &user.name]);
+        if let Some(cache) = &self.cache {
+            let cache = cache.to_string_lossy().replace(['\\', '*', '?', '['], "?"); // a pattern
+            find.args(["!", "-path", &cache, "!", "-path", &format!("{cache}/*")]);
+        }
+        let _ = find.arg("-delete").stderr(std::process::Stdio::null()).status(); // a folder with a file of others stays
     }
 
     fn build(&self, job: &Job, who: &HeartbeatRequest, variant: &JobVariant) -> Result<VariantReportInput, Stop> {
@@ -378,6 +397,7 @@ impl Runner {
         let commit = &variant.commit_oid;
         self.write(format!("{}: {commit}", variant.name))?;
         kill_left_behind(user.map(|u| u.uid));
+        self.empty_shared_folders();
 
         // Our own copy of the repository. No build can write to it, and only here the runner's keys are used.
         let repos = self.work.join("repos");
@@ -414,6 +434,9 @@ impl Runner {
         ]
         .map(|(name, value)| (name.into(), value))
         .into();
+        if user.is_some() {
+            env.push(("TMPDIR".into(), home.clone().into()));
+        }
         env.extend(self.cache.iter().map(|path| ("SERVEGIT_CACHE".into(), path.into())));
         step("removing the last working copy", words(&[&"rm", &"-rf", &copy, &home, &failed_file]), &self.work, ours, false)?;
         std::fs::create_dir(&copy)?;

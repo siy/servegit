@@ -96,8 +96,9 @@ A build runs code that nobody may have read. With `--build-user` it runs as that
   makes it reads no settings, attributes or hooks from a home folder;
 - be told the token by taking the server's place while that is away. The runner does not start if the server is at an
   `http://` address of this same machine with a port that a user may open (1024 and up): use a lower one, or https;
-- find what an earlier build has left in its home folder: each build gets an empty one beside its working copy, deleted
-  afterwards;
+- find what an earlier build has left: each build gets an empty home folder beside its working copy, which is its
+  `$TMPDIR` too. Both are deleted afterwards, and so are the files of the build user in `/tmp`, `/var/tmp` and
+  `/dev/shm`;
 - leave a process behind. Every process of the build user is killed before and after each build.
 
 The runner looks at its start and does not run if the build user can read the token or the key, can change the `--work`
@@ -109,8 +110,8 @@ What stays open:
 
 - **A pull request decides its own result.** The command and the tests are in the commit, so it can always say "green".
   Against that stands the approval, by somebody who has read it.
-- **A build can change what the next build does,** through what it writes to `/tmp` and, with `--cache FOLDER`, to that
-  folder. By default there is no cache. With it `$SERVEGIT_CACHE` stays from build to build, and the command says what
+- **A build can change what the next build does** with `--cache FOLDER`, through what it writes to that folder. By
+  default there is no cache. With it `$SERVEGIT_CACHE` stays from build to build, and the command says what
   goes there (`export CARGO_HOME=$SERVEGIT_CACHE/cargo`). Whoever writes into the cache decides about every later build:
   a build can put a changed library there, the next one uses it, and its verdict is worth no more than that. So never
   give the builds of the merge queue the cache or the build user of the trials.

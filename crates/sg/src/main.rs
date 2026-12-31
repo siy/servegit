@@ -395,7 +395,7 @@ enum RunnerCmd {
     ///   other  red, and so is a build that passes the time limit
     /// Its environment is PATH, HOME, LANG, SERVEGIT_JOB, SERVEGIT_KIND, SERVEGIT_PROFILE, SERVEGIT_BASE, SERVEGIT_COMMIT,
     /// SERVEGIT_FAILED_TESTS and with --cache SERVEGIT_CACHE, nothing else. With --build-user HOME is an empty folder, new
-    /// for each build. For jobs with an expected failure it writes the failed tests, one name
+    /// for each build, and TMPDIR the same. For jobs with an expected failure it writes the failed tests, one name
     /// per line, into the file $SERVEGIT_FAILED_TESTS, which is there already and cannot be replaced.
     ///
     /// A build is code that nobody may have read, and the token of the runner can report any verdict. So either
