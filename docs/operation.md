@@ -1,7 +1,7 @@
 # Running the server
 
 One process, `servegitd`, and one folder with everything in it: `data_dir`. It needs git 2.45 or newer, `ps` and `tar`.
-Put the folder on a local disk with ext4 or XFS.
+Put the folder on a local disk with ext4 or XFS, and let NTP keep the machine's clock: leases and tokens end by it.
 
 ```sh
 export SERVEGIT_DATA_DIR=/var/lib/servegit
