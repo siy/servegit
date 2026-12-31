@@ -13,7 +13,7 @@ process (`servegitd`), one SQLite database, plain bare Git repositories, and a c
 - **Approvals hold for the content.** A clean merge of `main` keeps them, a changed byte ends them. Rules by path; neither
   the author nor anybody who pushed one of the commits can approve.
 - **Trial builds** of any commit without a pull request, also with several variants and with tests that must fail.
-- **A runner** that needs `sg` and git, nothing else: [docs/runner.md](docs/runner.md).
+- **A runner** that needs `sg` and git, nothing else, and [one line to make a machine a builder](docs/runner.md#add-a-builder).
 - **Issues** with labels, claims that expire, and `blocked_by`; a merged `Closes #12` closes them.
 - **Events** in one numbered stream, to read again from any number on: `sg events --since 0 --follow`.
 - **Merge drivers** for `pom.xml` and for files of unique lines, installed on the server, not taken from the repository.

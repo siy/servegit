@@ -1,71 +1,71 @@
 # The runner
 
-The runner claims a job, checks its commit out, runs one command on it and reports the verdict. It is a part of `sg`: a
-build machine needs Linux, that one file and git 2.32 or newer with ssh. An older git works, but does read the settings
-of the machine. It was tried on Debian 11 to 13, Ubuntu 26.04 and Alpine 3. The runner builds one job at a time: start as
-many as the machine can bear, each with a `--work` of its own. `sg runner start --help` has every option and what the
-command is told.
+The runner claims a job, checks its commit out, runs one command on it and reports the verdict. It is a part of `sg`.
 
-## Set-up
+## Add a builder
 
-For a machine that builds trials and checks of pull requests. As root, logged in to the server as an admin
-(`sg auth login`):
+A builder is a machine with Linux, systemd, git and ssh; no compiler and no container engine is needed for the runner.
+It has to reach the server: [the addresses](#the-addresses-of-the-server). First, wherever you are logged in to the server
+as an admin (`sg auth login`):
+
+```sh
+sg runner add builder1 ./builder1 --for trials -R default/demo
+scp -rp sg builder1 root@BUILDER: && rm -r builder1
+```
+
+`sg` is the program for Linux. The folder holds the token and the key of this builder, so no copy stays here. Then on the
+builder, as root, with the number of builds it can bear at the same moment:
+
+```sh
+./sg runner install ./builder1 --places 4
+```
+
+That takes seconds, says what it has changed, and ends with `Server and git let them in: they take jobs of default/demo`.
+Each build runs `sh ci/build.sh` of its commit; another command goes to the end of the line, `-- make test`. `sg job list`
+shows the jobs, `journalctl -fu 'servegit-runner@*'` on the builder what its runners do. **The same line again** repairs
+or updates; running builds end first if something has to change.
+
+| It says | Do this, then type the line again |
+|---|---|
+| `the server does not answer`, `git cannot read` | the addresses in `/etc/servegit-runner/runner.toml` have to be right from the builder: no `127.0.0.1` if the server is another machine |
+| `does not stay up:` and a reason | the reason is a way for a build to reach the token. Mostly: use `https`, or a port below 1024 |
+| `git is not installed` | install git and the client of ssh |
+
+**Retire it:** on the builder `sg runner remove`. It waits for the running builds; with `--now` they are stopped and
+their jobs go to another builder. Then, as an admin, `sg principal disable builder1`: token and key are void.
+
+## What the installation is
+
+- The folder of `sg runner add`, moved to `/etc/servegit-runner`, for root only. `runner.toml` in it has the name, the
+  repository, the address of the server and the one of git: `ssh://git@HOST:2222` with the host of the server, or what
+  `--git` says. `known_hosts` has the server's SSH key, as the server itself has told it.
+- The program at `/usr/local/bin/sg`, unless it was started from below `/usr`. `sg runner remove` leaves it there.
+- For each place a user, `build1` and so on, and a service, `servegit-runner@1` and so on, with its files in
+  `/var/lib/servegit-runner/1`. The runner is started by root, the builds are not.
+- The unit `/etc/systemd/system/servegit-runner@.service`. A runner and its build together get 4000 processes and an equal
+  share of nine tenths of the memory at most. Other limits, or other options of `sg runner start`:
+  `systemctl edit servegit-runner@.service`, then `systemctl restart 'servegit-runner@*'`, which stops running builds.
+
+`--for trials` lets a runner claim `trial` and `pr_check`, `--for queue` only `queue_stage`; no runner gets both this way,
+because whoever runs unlanded code must not hold a token whose word lets a change land.
+
+If the server gets another SSH key, put the one that `GET /api/v1/ssh-host-key` says into `known_hosts`, after the word
+`servegit`. To check the server in another way delete that file and start the runner again: then the `known_hosts` of root
+has to know it, or `$GIT_SSH_COMMAND` says how. The runner's own git reads no settings, neither those of the machine nor
+root's.
+
+## Without systemd
+
+A machine needs Linux, `sg` and git 2.32 or newer with ssh. An older git works, but does read the settings of the machine.
+It was tried on Debian 11 to 13, Ubuntu 26.04 and Alpine 3. As root, for each place with a user and a `--work` of its own:
 
 ```sh
 useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin build1
-sg runner add builder1 /etc/servegit-runner --for trials -R default/demo
-
 sg runner start /etc/servegit-runner --work /var/lib/servegit-runner/1 --build-user build1 -- sh ci/build.sh
 ```
 
-`sg runner add` makes a login with the role `ci_worker` in that one repository, a key and a token, and writes them into
-a new folder that only you can read. The token is shown nowhere. Beside them lie `known_hosts` with the server's SSH
-key, as the server itself has told it, and `runner.toml` with the name, the repository, the address of the server and
-the one of git: `ssh://git@HOST:2222` with the host of the server, or what `--git` says. The runner reads it at its start; an option of `sg runner start` wins over it, and so does `SERVEGIT_REPO`
-in the environment. `--for trials` lets it claim `trial` and `pr_check`, `--for queue` only `queue_stage`; no runner
-gets both this way, because whoever runs unlanded code must not hold a token whose word lets a change land.
-
-The runner is started by root, the builds are not. If the server gets another SSH key, put the one that
-`GET /api/v1/ssh-host-key` says into `known_hosts`, after the word `servegit`. To check the server in another way delete
-that file and start the runner again: then the `known_hosts` of root has to know it, or `$GIT_SSH_COMMAND` says how. The
-runner's own git reads no settings, neither those of the machine nor root's.
-
-## Under systemd
-
-`/etc/systemd/system/servegit-runner@.service`; the word after the `@` is the number of the runner on this machine:
-
-```ini
-[Unit]
-Description=servegit runner %i
-Wants=network-online.target
-After=network-online.target
-
-[Service]
-ExecStart=/usr/local/bin/sg runner start /etc/servegit-runner --name %H-%i \
-    --work /var/lib/servegit-runner/%i --build-user build%i -- sh ci/build.sh
-Restart=on-failure
-RestartSec=10
-# Only the runner gets the signal; it ends its build, which has ten seconds for it.
-KillMode=mixed
-TimeoutStopSec=30
-PrivateTmp=yes
-MemoryMax=8G
-# A build that takes all the memory ends alone, and not the runner with it.
-OOMPolicy=continue
-TasksMax=4000
-
-[Install]
-WantedBy=multi-user.target
-```
-
-```sh
-systemctl daemon-reload
-systemctl enable --now servegit-runner@1
-journalctl -u servegit-runner@1
-```
-
-The limits hold for the runner and its build together; 8G and 4000 are examples. If the machine has a container engine,
-add its service to `After=`. For a second runner make the user `build2` and enable `servegit-runner@2`.
+`sg runner start --help` has every option and what the command is told. An option wins over `runner.toml`, and so does
+`SERVEGIT_REPO` in the environment.
 
 If the runner itself is in a container, start that one with an init process (`docker run --init`). Without it nobody
 removes the processes that a killed runner leaves dead, and thousands of them slow the machine down. Docker also opens
@@ -76,7 +76,7 @@ runner does not start:
 docker run --init --sysctl net.ipv4.ip_unprivileged_port_start=1024 ...
 ```
 
-## On a second machine
+## The addresses of the server
 
 The server listens on `127.0.0.1` only, until its `servegit.toml` says otherwise. With `git.example.org` for the server:
 
@@ -93,9 +93,6 @@ The server listens on `127.0.0.1` only, until its `servegit.toml` says otherwise
 
    The option `--url` is for this one command; the token is still the one of your login. Look into `runner.toml`: no
    `127.0.0.1` may be left in it.
-3. Move the folder to `/etc/servegit-runner` on the build machine, for example with `scp -rp`, and delete it here. It
-   holds the token and the key.
-4. There install `sg` and git, make the user of the builds with `useradd`, then go on as above from `sg runner start`.
 
 ## What a build can do, and what it cannot
 
@@ -133,7 +130,8 @@ What stays open:
   see.
 - **The network is open to a build,** and with it all that answers there without a password, like the metadata service
   of a cloud machine.
-- Memory, disk and the number of processes are not limited by the runner. The unit above limits memory and processes.
+- Memory, disk and the number of processes are not limited by the runner. The unit of `sg runner install` limits memory
+  and processes.
   A build that fills the disk of the work folder holds up the queue: give the builds a quota, or a container each with a
   limit.
 
@@ -183,10 +181,9 @@ The runner of the queue is one of its own, with its own build user:
 sg runner add queue1 /etc/servegit-queue --for queue -R default/demo
 ```
 
-To build on a machine of its own, go through [the four steps](#on-a-second-machine) with `--for queue`, a new name, the
-folder `/etc/servegit-queue` and the user `build-queue`, and make the service `servegit-queue` there as in
-[step 4 of the set-up](operation.md#from-the-programs-to-the-first-landed-change). If the server has a runner of the
-queue itself, end that one first: `systemctl disable --now servegit-queue`.
+To build on a machine of its own, [add a builder](#add-a-builder) with `--for queue` and a new name. It must be one that
+has never built unlanded code. If the server has a runner of the queue itself, end that one first:
+`systemctl disable --now servegit-queue`.
 
 The server holds to this whatever the runner asks for, and only the build of a queue stage moves `main`: a green trial,
 even of the very same commit, does not stand in for it.
@@ -225,7 +222,7 @@ asks once a minute, without end.
 | `--until 2030-01-31T18:00` | ends with its verdict | 0 |
 
 None of them takes a new job. The time is local unless it names its zone (`...T18:00+00:00`). The signal is for the
-runner alone and would end a build that gets it, so with the unit above:
+runner alone and would end a build that gets it, so under systemd:
 
 ```sh
 systemctl kill --kill-whom=main --signal=USR1 servegit-runner@1
@@ -236,4 +233,4 @@ leaves no process behind, and its job goes to another one when its lease ends; t
 process is killed at the same moment, and there is no systemd to end the rest, the build runs on. Then the next runner
 does not start and says that the build user has running processes: end them by hand, `pkill -KILL -u build1`.
 
-To take a machine away for good: `sg principal disable builder1`. Its tokens and its key are void at once.
+To take a machine away for good: [retire it](#add-a-builder).
