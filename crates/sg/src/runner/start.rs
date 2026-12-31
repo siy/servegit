@@ -29,6 +29,8 @@ const GIT_LIMIT: Duration = Duration::from_secs(1800);
 /// After a fault; twice as long after each more in a row.
 const PAUSE: Duration = Duration::from_secs(10);
 const LONGEST_PAUSE: Duration = Duration::from_secs(300);
+/// Between two questions while the server does not take the token.
+const SHUT_OUT: Duration = Duration::from_secs(60);
 const REPORT_FOR: Duration = Duration::from_secs(600);
 const LOG_BYTES: u64 = 8 * 1024 * 1024;
 const MACHINE_FAULT: i32 = 75;
@@ -202,11 +204,12 @@ impl Runner {
 
     fn serve(&self) {
         let claim = ClaimJobRequest { worker_id: self.name.clone(), repo: self.repo.clone(), kinds: None, profiles: None };
-        let mut pause = PAUSE;
+        let (mut pause, mut let_in) = (PAUSE, true);
         while self.goes_on() {
             match self.server.post("claim", &claim, ANSWER) {
                 Ok((200, text)) => match serde_json::from_str::<ClaimedJob>(&text) {
                     Ok(claimed) => {
+                        let_in = true;
                         let repo = claimed.job.repo.clone();
                         if self.do_job(claimed) {
                             pause = PAUSE;
@@ -218,10 +221,25 @@ impl Runner {
                     }
                     Err(e) => println!("claim not understood: {e}"),
                 },
-                Ok((204, _)) => {}
+                Ok((401, text)) => {
+                    if let_in {
+                        println!("the server does not let this runner in, asking once a minute: 401 {text}");
+                    }
+                    let_in = false;
+                    self.wait(SHUT_OUT);
+                    continue;
+                }
+                Ok((204, _)) => let_in = true,
                 Ok((status, text)) => println!("claim refused: {status} {text}"),
                 Err(e) => println!("server not reached: {e}"),
             }
+            sleep(POLL);
+        }
+    }
+
+    fn wait(&self, time: Duration) {
+        let start = Instant::now();
+        while self.goes_on() && start.elapsed() < time {
             sleep(POLL);
         }
     }
@@ -230,8 +248,8 @@ impl Runner {
     fn recover(&self, repo: &str, pause: Duration) {
         let url = self.url(repo);
         println!("no new job for {} s, and until git can read {url}", pause.as_secs());
-        let start = Instant::now();
-        while self.goes_on() && (start.elapsed() < pause || !self.git_answers(&url)) {
+        self.wait(pause);
+        while self.goes_on() && !self.git_answers(&url) {
             sleep(POLL);
         }
     }

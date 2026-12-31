@@ -486,6 +486,23 @@ async fn a_runner_that_git_refuses_takes_no_other_job_until_it_is_let_in() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
+async fn a_disabled_runner_says_so_once_and_works_again_when_it_is_enabled() {
+    let site = Site::start("").await;
+    let runner = |what: &str| ok(site.sg(&site.token, &["principal", what, "runner"]));
+    runner("disable");
+    let _runner = site.runner("r1");
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    assert_eq!(site.said("r1").matches("401").count(), 1, "{}", site.said("r1"));
+    assert!(site.said("r1").contains("is disabled"), "{}", site.said("r1"));
+    runner("enable");
+    let job = site.trial("job", "true", &[]).await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(site.verdict(&job).await["state"], "passed", "{}", site.said("r1"));
+    assert_eq!(site.said("r1").matches("401").count(), 1, "{}", site.said("r1"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
 async fn killed_runner_leaves_no_process_and_its_job_goes_to_another() {
     let site = Site::start("reconcile_interval_secs = 1\n").await;
     site.call(
