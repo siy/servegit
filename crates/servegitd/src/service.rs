@@ -634,9 +634,7 @@ impl AppState {
         repo: &Repo,
         req: CreatePullRequest,
     ) -> AppResult<PullRequest> {
-        if req.title.trim().is_empty() || req.title.len() > 256 {
-            return Err(AppError::invalid("PR title must be 1..=256 characters"));
-        }
+        validate_title(&req.title)?;
         let base_branch = req
             .base_branch
             .unwrap_or_else(|| repo.default_branch.clone());
@@ -923,11 +921,14 @@ impl AppState {
                 }
             }
         }
-
-        let new_title = req.title.unwrap_or(existing.title);
-        if new_title.trim().is_empty() || new_title.len() > 256 {
-            return Err(AppError::invalid("PR title must be 1..=256 characters"));
+        if (reopening || closing) && existing.depends_on_pr.is_none() {
+            new_parent_base = None;
         }
+
+        if let Some(title) = &req.title {
+            validate_title(title)?;
+        }
+        let new_title = req.title.unwrap_or(existing.title);
         let new_body = req.body.unwrap_or(existing.body);
         let new_state = req.state.unwrap_or(existing.state);
         let new_strategy = req.merge_strategy.unwrap_or(existing.merge_strategy);
@@ -1113,7 +1114,7 @@ impl AppState {
                         pr.parent_base_oid.clone()
                     }
                 } else {
-                    pr.parent_base_oid.clone()
+                    None // also for a restacked PR: with a new head all its commits count again
                 };
 
                 self.db.with_immediate_tx(|tx| {
@@ -1292,11 +1293,8 @@ impl AppState {
         })
     }
 
-    /// What follows a landing and may be repeated: PRs that stood on a merged one move onto the branch.
+    /// The refs of what landed go. PRs that stood on a merged one are moved by the queue's pass.
     pub(crate) async fn after_land_locked(&self, repo: &Repo, landed: &LandBranchResponse) {
-        if let Err(e) = self.restack_dependents_after_land_locked(repo, &landed.merged_prs, &landed.new_oid).await {
-            tracing::warn!("moving the PRs above onto '{}' failed: {e}", landed.branch);
-        }
         for &n in &landed.merged_prs {
             self.delete_restacked_ref_locked(repo, n).await;
         }
@@ -2641,6 +2639,14 @@ impl AppState {
 pub enum IdempotencyCheck {
     Proceed,
     Replay { status_code: u16, response_body: String },
+}
+
+/// A title becomes the first line of a commit.
+fn validate_title(title: &str) -> AppResult<()> {
+    if title.trim().is_empty() || title.len() > 256 || title.chars().any(char::is_control) {
+        return Err(AppError::invalid("PR title must be 1..=256 characters on one line, without control characters"));
+    }
+    Ok(())
 }
 
 fn validate_repo_config(cfg: &RepoConfig) -> AppResult<()> {

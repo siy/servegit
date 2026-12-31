@@ -1,7 +1,8 @@
 //! The merge queue. A group of approved PRs becomes one commit per PR on top of each other; only the last commit is built.
 //! Green: the branch moves over the whole group. Red: every member's group limit is halved, so the halves are built next
-//! (beside each other when two groups may be in flight), until the culprit is alone and leaves the queue. A PR that a
-//! compiler error names leaves at once; a group red only in tests known as unreliable is built once more.
+//! (beside each other when two groups may be in flight), until the culprit is alone and leaves the queue. When compiler
+//! errors name the file of one PR only, that PR is built alone and the others together: it leaves only if it is red alone,
+//! for another PR may have broken what its file uses. A group red only in tests known as unreliable is built once more.
 //! What a group is and what its PRs are changes in ONE transaction, always (`close_group_tx`, `finalize_land_op_committed`).
 
 use crate::db::{insert_event_tx, now_ms};
@@ -18,26 +19,41 @@ use std::collections::{HashMap, HashSet};
 const ENTRY: &str = "id, repo_id, branch, pr_number, priority, original_enqueued_at, state, waiting_reason, action_required_by,
     eviction_reason, eviction_details_json, batch_id, created_at, updated_at, group_max";
 
+/// What a red build means for the PRs of the group.
+enum Verdict<'a> {
+    NoneYet,
+    /// Every member's group limit is halved.
+    Halve,
+    /// This one's next group is itself, the others stay together.
+    Alone(i64),
+    Leaves(i64, &'a Value),
+}
+
 /// Ends a group: it takes `state`, its PRs and those of every group built on it go back to their places in the row, the
-/// builds of all of them are called off. `red`: the members' group limit is halved. `culprit` leaves the queue instead.
+/// builds of all of them are called off.
 fn close_group_tx(
     tx: &Transaction<'_>,
     repo_id: i64,
     batch_id: i64,
     state: &str,
     reason: &str,
-    red: bool,
-    culprit: Option<(i64, &Value)>,
+    verdict: Verdict<'_>,
 ) -> AppResult<()> {
     let now = now_ms();
-    if let Some((pr_number, details)) = culprit {
-        evict_tx(tx, repo_id, pr_number, reason, details)?;
-    } else if red {
-        tx.execute(
-            "UPDATE queue_entries SET group_max = (SELECT MAX(1, (COUNT(*) + 1) / 2) FROM queue_entries WHERE batch_id = ?1)
-             WHERE batch_id = ?1",
-            params![batch_id],
-        )?;
+    let again = matches!(verdict, Verdict::Halve | Verdict::Alone(_));
+    match verdict {
+        Verdict::NoneYet => {}
+        Verdict::Halve => {
+            tx.execute(
+                "UPDATE queue_entries SET group_max = (SELECT MAX(1, (COUNT(*) + 1) / 2) FROM queue_entries WHERE batch_id = ?1)
+                 WHERE batch_id = ?1",
+                params![batch_id],
+            )?;
+        }
+        Verdict::Alone(pr_number) => {
+            tx.execute("UPDATE queue_entries SET group_max = 1 WHERE batch_id = ?1 AND pr_number = ?2", params![batch_id, pr_number])?;
+        }
+        Verdict::Leaves(pr_number, details) => evict_tx(tx, repo_id, pr_number, reason, details)?,
     }
     let mut stmt = tx.prepare(
         "WITH RECURSIVE g(id) AS (SELECT ?1 UNION SELECT b.id FROM queue_batches b JOIN g ON b.parent_batch_id = g.id
@@ -54,8 +70,7 @@ fn close_group_tx(
              WHERE id = (SELECT job_id FROM queue_batches WHERE id = ?2) AND state IN ('pending_ref', 'queued', 'running')",
             params![now, id],
         )?;
-        let halved = id == batch_id && red && culprit.is_none();
-        let event = if halved { "queue.bisecting" } else { "queue.batch_invalidated" };
+        let event = if id == batch_id && again { "queue.bisecting" } else { "queue.batch_invalidated" };
         insert_event_tx(tx, Some(repo_id), None, event, "queue_batch", &id.to_string(),
             &json!({ "batch_id": id, "state": to, "reason": why }))?;
     }
@@ -63,7 +78,8 @@ fn close_group_tx(
     Ok(())
 }
 
-/// Every entry whose group is not under test goes back in the row; what waited for a conflict to go away is tried again.
+/// Every entry whose group is not under test goes back in the row; what waited for a conflict or a fault to go away is
+/// tried again.
 fn free_entries_tx(tx: &Transaction<'_>, repo_id: i64) -> AppResult<usize> {
     let freed = tx.execute(
         "UPDATE queue_entries SET state = 'queued', batch_id = NULL, waiting_reason = NULL, action_required_by = 'none', updated_at = ?1
@@ -78,7 +94,7 @@ fn free_entries_tx(tx: &Transaction<'_>, repo_id: i64) -> AppResult<usize> {
 pub(crate) fn wake_conflicts_tx(tx: &Transaction<'_>, repo_id: i64) -> AppResult<()> {
     tx.execute(
         "UPDATE queue_entries SET state = 'queued', waiting_reason = NULL, action_required_by = 'none', updated_at = ?1
-         WHERE repo_id = ?2 AND state = 'waiting' AND waiting_reason = 'conflict_with_upstream'",
+         WHERE repo_id = ?2 AND state = 'waiting' AND (waiting_reason = 'conflict_with_upstream' OR waiting_reason LIKE 'error: %')",
         params![now_ms(), repo_id],
     )?;
     Ok(())
@@ -173,7 +189,7 @@ impl AppState {
                 tx.execute("UPDATE queue_entries SET group_max = NULL WHERE id = ?1", params![id])?;
             }
             if let Some(group) = group {
-                close_group_tx(tx, repo.id, group, "invalidated", reason, false, None)?;
+                close_group_tx(tx, repo.id, group, "invalidated", reason, Verdict::NoneYet)?;
             }
             Ok(())
         })?;
@@ -212,6 +228,7 @@ impl AppState {
         if !repo.config.queue.enabled {
             return Ok(());
         }
+        self.reconcile_pending_ref_ops_for_repo_locked(&repo).await?;
         let healed = self.db.with_immediate_tx(|tx| free_entries_tx(tx, repo.id))?;
         if healed > 0 {
             tracing::warn!(healed, "entries of a dead group went back in the row");
@@ -229,12 +246,12 @@ impl AppState {
         let groups = self.list_active_batches(repo.id, branch)?;
         if let Some(root) = groups.iter().find(|b| b.parent_batch_id.is_none()) {
             if root.base_oid != live {
-                self.close_group(repo, root.id, "invalidated", "the branch moved", false, None)?;
+                self.close_group(repo, root.id, "invalidated", "the branch moved", Verdict::NoneYet)?;
                 return Ok(true);
             }
             let job = root.job_id.map(|id| self.get_job(id)).transpose()?;
             match job.as_ref().map(|j| j.state) {
-                Some(JobState::Passed) => return self.land_group_locked(repo, root).await.map(|()| true),
+                Some(JobState::Passed) => return self.land_group_locked(repo, root).await,
                 Some(JobState::Failed) => {
                     let result = job.and_then(|j| j.result);
                     if let (Some(job_id), Some(r)) = (root.job_id, &result) {
@@ -244,19 +261,24 @@ impl AppState {
                             }
                         }
                     }
-                    let alone = (root.pr_specs.len() == 1).then(|| root.pr_specs[0].number);
-                    let suspect = alone.or_else(|| compile_suspect(root, result.as_ref()?));
+                    let suspect = result.as_ref().and_then(|r| compile_suspect(root, r));
                     let details = result.and_then(|r| serde_json::to_value(r).ok()).unwrap_or_default();
-                    self.close_group(repo, root.id, "failed", "check_failed", true, suspect.map(|n| (n, &details)))?;
+                    let verdict = match (&root.pr_specs[..], suspect) {
+                        ([only], _) => Verdict::Leaves(only.number, &details),
+                        (_, Some(named)) => Verdict::Alone(named),
+                        _ => Verdict::Halve,
+                    };
+                    self.close_group(repo, root.id, "failed", "check_failed", verdict)?;
                     return Ok(true);
                 }
                 None | Some(JobState::InfraError | JobState::Cancelled) => {
-                    self.close_group(repo, root.id, "invalidated", "the build gave no verdict", false, None)?;
+                    self.close_group(repo, root.id, "invalidated", "the build gave no verdict", Verdict::NoneYet)?;
                     return Ok(true);
                 }
                 _ => {}
             }
         }
+        self.restack_children_of_merged_locked(repo, branch, &live).await?;
         if repo.config.queue.paused || groups.len() >= repo.config.queue.max_speculative_batches.max(1) as usize {
             return Ok(false);
         }
@@ -294,8 +316,8 @@ impl AppState {
         Ok(again)
     }
 
-    fn close_group(&self, repo: &Repo, id: i64, state: &str, reason: &str, red: bool, culprit: Option<(i64, &Value)>) -> AppResult<()> {
-        self.db.with_immediate_tx(|tx| close_group_tx(tx, repo.id, id, state, reason, red, culprit))?;
+    fn close_group(&self, repo: &Repo, id: i64, state: &str, reason: &str, verdict: Verdict<'_>) -> AppResult<()> {
+        self.db.with_immediate_tx(|tx| close_group_tx(tx, repo.id, id, state, reason, verdict))?;
         self.notify_events();
         Ok(())
     }
@@ -305,13 +327,20 @@ impl AppState {
         let all = self.entries(repo.id, branch, "'waiting', 'queued', 'in_batch'")?;
         let there: HashSet<i64> = all.iter().map(|e| e.pr_number).collect();
         for e in all.iter().filter(|e| e.state != QueueEntryState::InBatch) {
-            if e.waiting_reason.as_deref() == Some("conflict_with_upstream") {
-                continue; // tried again when a group ends or lands
+            if e.waiting_reason.as_deref().is_some_and(|why| why == "conflict_with_upstream" || why.starts_with("error: ")) {
+                continue; // tried again by the next pass, and when a group ends or lands
             }
             let pr = self.get_pr_row(repo.id, e.pr_number)?;
+            let approved = match self.get_pr_approval_status(repo, pr.number).await {
+                Ok(status) => status.satisfied,
+                Err(fault) => {
+                    self.set_aside(e, &fault)?;
+                    continue;
+                }
+            };
             let (state, why, by) = if pr.state != PrState::Open || pr.base_branch != branch {
                 ("dequeued", None, "none")
-            } else if !self.get_pr_approval_status(repo, pr.number).await?.satisfied {
+            } else if !approved {
                 ("waiting", Some("approval_required"), "reviewer")
             } else if pr.depends_on_pr.is_some_and(|p| !there.contains(&p)) {
                 ("waiting", Some("dependency_not_merged"), "author")
@@ -331,14 +360,35 @@ impl AppState {
         Ok(())
     }
 
+    /// What git or the database cannot do for one PR is that PR's matter: it waits and says why, the others go on.
+    fn set_aside(&self, e: &QueueEntry, fault: &AppError) -> AppResult<()> {
+        tracing::warn!(pr = e.pr_number, "set aside in the queue: {fault}");
+        self.db.with_immediate_tx(|tx| {
+            tx.execute(
+                "UPDATE queue_entries SET state = 'waiting', waiting_reason = ?1, action_required_by = 'admin', updated_at = ?2 WHERE id = ?3",
+                params![format!("error: {}", self.without_paths(fault)), now_ms(), e.id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The message of an error for everybody: where the server keeps its files is not in it.
+    pub(crate) fn without_paths(&self, e: &AppError) -> String {
+        let dir = &self.config.data_dir;
+        let real = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        e.message.replace(&*real.to_string_lossy(), "").replace(&*dir.to_string_lossy(), "").chars().take(500).collect()
+    }
+
     /// Moves the branch to the group's commit, if the gate says yes: intent, compare-and-swap, completion.
-    async fn land_group_locked(&self, repo: &Repo, root: &QueueBatch) -> AppResult<()> {
+    /// False: git could not move it, and this pass is over; the next one comes in its time and tries again.
+    async fn land_group_locked(&self, repo: &Repo, root: &QueueBatch) -> AppResult<bool> {
         self.reconcile_repo_prs_locked(repo, None).await?;
         if !self.list_active_batches(repo.id, &root.branch)?.iter().any(|b| b.id == root.id) {
-            return Ok(()); // a head had moved: that ended the group
+            return Ok(true); // a head had moved: that ended the group
         }
         if let Some(why) = self.may_become_main(repo, root).await? {
-            return self.close_group(repo, root.id, "invalidated", &why, false, None);
+            self.close_group(repo, root.id, "invalidated", &why, Verdict::NoneYet)?;
+            return Ok(true);
         }
         let merged: Vec<LandPrSpec> = root
             .pr_specs
@@ -360,14 +410,14 @@ impl AppState {
         )
         .await;
         if let Err(e) = moved {
-            // Whether the ref moved is read from the ref, not from the error: the next pass settles the intent.
+            // Whether the ref moved is read from the ref, not from the error.
             tracing::warn!("moving '{}' failed: {e}", root.branch);
             self.reconcile_pending_ref_ops_for_repo_locked(repo).await?;
-            return Ok(());
+            return Ok(!self.list_active_batches(repo.id, &root.branch)?.iter().any(|b| b.id == root.id));
         }
         let landed = self.finalize_land_op_committed(op)?;
         self.after_land_locked(repo, &landed).await;
-        Ok(())
+        Ok(true)
     }
 
     /// The PR's change on top of `onto`, as a tree.
@@ -390,6 +440,23 @@ impl AppState {
         }
     }
 
+    /// The PR as one commit on top of `head`; or the files and the message of its conflict there.
+    async fn commit_onto(&self, repo: &Repo, pr: &PullRequest, head: &str) -> AppResult<Result<BatchPrSpec, (Vec<String>, String)>> {
+        let tree_oid = match self.merge_onto(repo, pr, head).await? {
+            MergeOutcome::Clean { tree_oid } => tree_oid,
+            MergeOutcome::Conflict { files, message } => return Ok(Err((files, message))),
+        };
+        let pr_head = pr.restacked_oid.as_deref().unwrap_or(&pr.head_oid);
+        let parents = match pr.merge_strategy {
+            MergeStrategy::Merge => vec![head, pr_head],
+            _ => vec![head],
+        };
+        let commit_oid = merge::commit_tree(&self.repo_path(&repo.org, &repo.name), &tree_oid, &parents, &format!("{} (#{})", pr.title, pr.number),
+            &pr.author, &format!("{}@servegit.local", pr.author), self.config.git_timeout_secs).await?;
+        let changed_files = self.pr_facts(repo, pr).await?.changed.clone();
+        Ok(Ok(BatchPrSpec { number: pr.number, expected_head_oid: pr_head.to_string(), commit_oid, changed_files }))
+    }
+
     /// Puts the next group together and starts its build. False: nothing in the row fits now.
     async fn start_group_locked(&self, repo: &Repo, branch: &str, parent: Option<i64>, base: &str) -> AppResult<bool> {
         let queued = self.entries(repo.id, branch, "'queued'")?;
@@ -406,25 +473,21 @@ impl AppState {
                 left_out.insert(pr.number);
                 continue;
             }
-            match self.merge_onto(repo, &pr, &head).await? {
-                MergeOutcome::Clean { tree_oid } => {
-                    let pr_head = pr.restacked_oid.clone().unwrap_or_else(|| pr.head_oid.clone());
-                    let parents: Vec<&str> = match pr.merge_strategy {
-                        MergeStrategy::Merge => vec![&head, &pr_head],
-                        _ => vec![&head],
-                    };
-                    let commit = merge::commit_tree(&path, &tree_oid, &parents, &format!("{} (#{})", pr.title, pr.number), &pr.author,
-                        &format!("{}@servegit.local", pr.author), secs).await?;
-                    head = commit.clone();
-                    let changed_files = self.pr_facts(repo, &pr).await?.changed.clone();
-                    specs.push(BatchPrSpec { number: pr.number, expected_head_oid: pr_head, commit_oid: commit, changed_files });
+            match self.commit_onto(repo, &pr, &head).await {
+                Err(fault) => {
+                    left_out.insert(pr.number);
+                    self.set_aside(&e, &fault)?;
+                }
+                Ok(Ok(spec)) => {
+                    head = spec.commit_oid.clone();
+                    specs.push(spec);
                     entry_ids.push(e.id);
                 }
-                MergeOutcome::Conflict { files, message } => {
+                Ok(Err((files, message))) => {
                     left_out.insert(pr.number);
                     // A conflict with the branch itself is the author's; one with the groups in flight may go away.
                     let live = git::resolve_ref(&path, &format!("refs/heads/{branch}"), secs).await?.unwrap_or_default();
-                    let own = head == live || (pr.depends_on_pr.is_none() && matches!(self.merge_onto(repo, &pr, &live).await?, MergeOutcome::Conflict { .. }));
+                    let own = head == live || (pr.depends_on_pr.is_none() && matches!(self.merge_onto(repo, &pr, &live).await, Ok(MergeOutcome::Conflict { .. })));
                     self.db.with_immediate_tx(|tx| {
                         if own {
                             return evict_tx(tx, repo.id, pr.number, "merge_conflict", &json!({ "files": files, "message": message }));

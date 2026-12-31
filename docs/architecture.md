@@ -96,7 +96,7 @@ One `jobs` table backs both standalone trials (`kind = 'trial'`) and merge-queue
 - **Speculative batched merge queue**:
   - Groups PRs (up to `max_batch_size`, placing approved stacks `[A, B, C]` in topological order) with up to `max_speculative_batches` (e.g. Group 1 on `main` + Group 2 speculatively on Group 1).
   - Runs configurable stages (default `quick_compile` -> `full_build`) on `refs/merge-queue/batches/<batch_id>` (flat ref name, cleaned up on terminal state).
-  - **Provisional suspect drop**: On Stage 1 compile failure pointing to a unique PR's changed file (path-boundary matched), drops that suspect provisionally and only finalizes eviction once the remaining group compiles cleanly; otherwise restores the suspect at its original queue position and bisects.
+  - **Compile suspects**: When the compiler errors of a red batch name files of exactly one PR (path-boundary matched), that PR is built alone next, at its original queue position, and the others stay together. It leaves the queue only if it is red alone.
   - **Flaky-test registry**: Retries the batch without evicting anyone if every failing test matches an unexpired flaky entry whose `associated_paths` is untouched by any PR in the batch (failing closed on truncated diffs).
   - **Pre-land re-verification**: Before fast-forwarding `main` to `batch.head_oid`, re-verifies live refs, `PrState::Open`, `expected_head_oid`, and `approval_rules` for every PR in the batch.
   - **Innocent displacement**: Any PR invalidated by an upstream failure, base branch move, `infra_error`, or flaky retry keeps its `original_enqueued_at` queue position.

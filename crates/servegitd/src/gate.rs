@@ -11,6 +11,7 @@ impl AppState {
     /// The answer comes from the refs, the PRs, the approvals and the build as they are now, never from what the group
     /// was when it was put together.
     pub(crate) async fn may_become_main(&self, repo: &Repo, group: &QueueBatch) -> AppResult<Option<String>> {
+        let repo = &self.get_repo_by_id(repo.id)?; // the rules of now, not those the pass began with
         let path = self.repo_path(&repo.org, &repo.name);
         let secs = self.config.git_timeout_secs;
 
@@ -50,8 +51,11 @@ impl AppState {
             if pr.restacked_oid.as_deref().unwrap_or(&pr.head_oid) != spec.expected_head_oid {
                 return Ok(Some(format!("PR #{} has another head now", spec.number)));
             }
-            if !self.get_pr_approval_status(repo, spec.number).await?.satisfied {
-                return Ok(Some(format!("PR #{} is not approved", spec.number)));
+            match self.get_pr_approval_status(repo, spec.number).await {
+                Ok(status) if status.satisfied => {}
+                Ok(_) => return Ok(Some(format!("PR #{} is not approved", spec.number))),
+                // The group ends, and the next pass sets this PR aside.
+                Err(e) => return Ok(Some(format!("the approval of PR #{} cannot be read: {}", spec.number, self.without_paths(&e)))),
             }
         }
         Ok(None)

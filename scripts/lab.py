@@ -21,10 +21,8 @@ class Lab:
         self.start()
         self.api('POST', 'repos', dict(name='mono', config=config or {}))
         self.stop()
-        self.repo = run('sh', '-c', f'ls -d {self.data}/repos/org/mono.git {self.data}/*/org/mono.git 2>/dev/null | head -1')
-        # every ref of the mirror, the old pull refs out of the way of our own
-        run('git', 'fetch', '-q', '--no-tags', mirror, '+refs/heads/*:refs/heads/*', '+refs/tags/*:refs/tags/*', '+refs/pull/*:refs/archive/pull/*', cwd=self.repo)
-        run('git', 'pack-refs', '--all', cwd=self.repo)
+        run(self.bin, '--config', self.conf, 'import', 'org/mono', mirror)
+        self.repo = f'{self.data}/repos/org/mono.git'
         self.start()
 
     def start(self):
@@ -74,6 +72,30 @@ class Lab:
             run('git', 'update-index', '--add', '--cacheinfo', f'100644,{run("git", "hash-object", "-w", "--stdin", cwd=c, data=text)},{p}', cwd=c, env=idx)
         tree = run('git', 'write-tree', cwd=c, env=idx); os.unlink(idx['GIT_INDEX_FILE'])
         return run('git', 'commit-tree', tree, '-p', parent, '-m', msg, cwd=c)
+
+    # --- a runner
+    def runner(self, name='runner'):
+        self.api('POST', 'principals', dict(name=name, kind='service', is_admin=False))
+        self.api('PUT', f'repos/org/mono/members/{name}', dict(role='ci_worker'))
+        return self.api('POST', f'principals/{name}/tokens', dict(name='lab', scopes=['ci:worker']))['token']
+
+    def claim(self, tok): return self.api('POST', 'jobs/claim', dict(worker_id='lab', repo='org/mono', kinds=['queue_stage']), tok)
+
+    def report(self, tok, claimed, failed=(), errors=(), ok=True):
+        job = claimed['job']; commit = job['variants'][0]['commit_oid']
+        tree = run('git', 'rev-parse', commit + '^{tree}', cwd=self.repo)
+        return self.api('POST', f'jobs/{job["id"]}/report', dict(worker_id='lab', lease_token=claimed['lease_token'], outcome='completed', variant_results=[
+            dict(index=0, commit_oid=commit, tree_oid=tree, compiler_errors=list(errors), test_runner_completed=not errors, failed_tests=list(failed))]), tok, ok=ok)
+
+    def main(self): return run('git', 'rev-parse', 'refs/heads/main', cwd=self.repo)
+
+def until(f, what, secs=60, step=.02):
+    t = time.time()
+    while time.time() - t < secs:
+        r = f()
+        if r: return r
+        time.sleep(step)
+    raise RuntimeError(f'not within {secs} s: {what}')
 
 def timed(f, *a, **k):
     t = time.time(); r = f(*a, **k); return time.time() - t, r

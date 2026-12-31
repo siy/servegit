@@ -7,6 +7,7 @@ use servegitd::config::ServerConfig;
 use servegitd::{RunningServer, start_server};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 use tempfile::TempDir;
 
 struct TestHarness {
@@ -1604,11 +1605,11 @@ async fn m3_and_m4_speculative_queue_flaky_compile_suspect_and_issues() {
     assert!(qst.active_batches[0].parent_batch_id.is_none());
     assert_eq!(qst.active_batches[1].parent_batch_id, Some(qst.active_batches[0].id));
 
-    // A compiler error in a file only PR #2 changes: PR #2 falls out at once, PR #1 and PR #3 are built next.
+    // A compiler error in a file only PR #2 changes: PR #1 and PR #3 are built next, PR #2 alone.
     h.build("qrepo", &worker_tok, &["bad_mod.rs:1: syntax error"], &[]).await;
     let q = h.queue_pass("qrepo").await;
-    assert_eq!(q.entries.iter().map(|e| e.pr_number).collect::<Vec<_>>(), vec![1, 3]);
-    assert_eq!(q.active_batches[0].pr_specs.iter().map(|p| p.number).collect::<Vec<_>>(), vec![1, 3]);
+    let groups: Vec<Vec<i64>> = q.active_batches.iter().map(|b| b.pr_specs.iter().map(|p| p.number).collect()).collect();
+    assert_eq!(groups, [vec![1, 3], vec![2]]);
 
     // Red only in the known flaky test, whose code no PR here changes: the same commit is built once more.
     let first = h.build("qrepo", &worker_tok, &[], &["FlakyNet#timeout"]).await;
@@ -1625,6 +1626,10 @@ async fn m3_and_m4_speculative_queue_flaky_compile_suspect_and_issues() {
         .await
         .unwrap();
     assert_eq!(flk_list[0].hit_count, 1);
+
+    // PR #2 is red alone, which is its own matter once the group below it is settled.
+    h.build("qrepo", &worker_tok, &["bad_mod.rs:1: syntax error"], &[]).await;
+    assert_eq!(h.queue_pass("qrepo").await.entries.len(), 3);
 
     // The second build is green -> PR #1 lands on `main`,
     // Issue #1 AUTO-CLOSES (`Closes #1`), and Issue #2 becomes UNBLOCKED!
@@ -1666,6 +1671,9 @@ async fn m3_and_m4_speculative_queue_flaky_compile_suspect_and_issues() {
         .await
         .unwrap();
     assert_eq!(claim_i2.status(), StatusCode::OK);
+
+    // Then PR #2 leaves.
+    assert!(h.queue_pass("qrepo").await.entries.is_empty());
 
     // Verify `issue.unblocked` and `queue.evicted` (for PR #2) events were emitted!
     let events: Vec<Event> = h
@@ -1973,4 +1981,236 @@ async fn a_broken_machine_does_not_hold_the_queue_for_ever() {
     }
     let status = h.queue_pass("demo").await;
     assert!(status.active_batches.is_empty() && status.entries.iter().all(|e| e.pr_number != pr), "{status:?}");
+}
+
+impl TestHarness {
+    async fn configure(&self, change: impl FnOnce(&mut RepoConfig)) {
+        let mut config = self.server.state.get_repo("default", "demo").unwrap().config;
+        change(&mut config);
+        self.ok("PATCH", "repos/default/demo/config", &self.admin_token, serde_json::to_value(&config).unwrap()).await;
+    }
+
+    fn pr(&self, number: i64) -> PullRequest {
+        let repo = self.server.state.get_repo("default", "demo").unwrap();
+        self.server.state.get_pr_row(repo.id, number).unwrap()
+    }
+
+    /// `parent` by `a` and `child` by `b` on top of it, each approved by the other.
+    async fn stack(&self, a: &Writer, b: &Writer) -> (i64, i64) {
+        a.branch("parent", "parent.txt", "parent\n");
+        let parent = self.open_pr(a, "parent").await;
+        assert!(b.git(&["fetch", "-q", "origin"]) && b.git(&["checkout", "-q", "-b", "child", "origin/parent"]));
+        b.commit("child.txt", "child\n");
+        assert!(b.git(&["push", "-q", "origin", "child"]));
+        let child = json!({ "title": "child", "head_branch": "child", "base_branch": "main", "depends_on_pr": parent });
+        let child = self.ok("POST", "repos/default/demo/pulls", &b.token, child).await["number"].as_i64().unwrap();
+        assert_eq!(self.approve(b, parent).await, StatusCode::OK);
+        assert_eq!(self.approve(a, child).await, StatusCode::OK);
+        (parent, child)
+    }
+
+    /// Builds what the queue asks for until it asks for nothing: `verdict` gets the PRs of a group and says compiler errors
+    /// and failed tests. Returns the groups in the order of their builds.
+    async fn build_all(&self, runner: &str, verdict: impl Fn(&[i64]) -> (Vec<&'static str>, Vec<&'static str>)) -> Vec<Vec<i64>> {
+        let mut built = Vec::new();
+        while !self.queue_pass("demo").await.active_batches.is_empty() {
+            assert!(built.len() < 30, "no end: {built:?}");
+            let claimed = self.claim("demo", runner).await;
+            let prs: Vec<i64> = serde_json::from_value(claimed.job.meta["prs"].clone()).unwrap();
+            let (errors, tests) = verdict(&prs);
+            self.report("demo", runner, claimed, &errors, &tests).await;
+            built.push(prs);
+        }
+        built
+    }
+}
+
+/// The daemon ends, or git fails, after a parent landed and before its child moved onto the branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_whose_parent_landed_is_moved_by_a_later_pass() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    let (parent, child) = h.stack(&a, &b).await;
+    let lock = h.server.state.repo_path("default", "demo").join(format!("refs/pull/{child}/restacked.lock"));
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::write(&lock, "").unwrap();
+    h.enqueue(&a, parent).await;
+    h.build("demo", &runner, &[], &[]).await;
+    assert_eq!(h.pr(parent).state, PrState::Merged);
+    assert_eq!(h.pr(child).depends_on_pr, Some(parent), "the lock stood in the way");
+
+    std::fs::remove_file(&lock).unwrap();
+    h.enqueue(&b, child).await;
+    h.build("demo", &runner, &[], &[]).await;
+    assert_eq!(h.pr(child).state, PrState::Merged);
+}
+
+/// Two people and a stack: the parent's commits are not the child's, before and after the parent landed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_by_the_parents_author_outlives_the_landing() {
+    let h = TestHarness::start().await;
+    let [a, b, c] = h.demo(one_approval(), ["a", "b", "c"]).await;
+    let runner = h.runner().await;
+    let (parent, child) = h.stack(&a, &b).await;
+    h.enqueue(&a, parent).await;
+    h.build("demo", &runner, &[], &[]).await;
+    assert_eq!(h.pr(parent).state, PrState::Merged);
+    assert!(h.pr(child).restacked_oid.is_some());
+    assert!(h.approved(&a, child).await);
+    assert_eq!(h.approve(&a, child).await, StatusCode::OK);
+
+    // The commit the server made of `b`'s work is `b`'s work.
+    assert!(c.git(&["fetch", "-q", "origin", &format!("refs/pull/{child}/restacked")]) && c.git(&["checkout", "-q", "-b", "above", "FETCH_HEAD"]));
+    c.commit("above.txt", "above\n");
+    assert!(c.git(&["push", "-q", "origin", "above"]));
+    let above = h.open_pr(&c, "above").await;
+    assert_eq!(h.approve(&b, above).await, StatusCode::FORBIDDEN);
+    assert_eq!(h.approve(&a, above).await, StatusCode::OK);
+
+    // With a new head the child is no longer what the server made of it: every commit counts again.
+    b.commit("child.txt", "changed\n");
+    assert!(b.git(&["push", "-q", "origin", "child"]));
+    h.ok("GET", &format!("repos/default/demo/pulls/{child}"), &b.token, json!(null)).await;
+    h.server.state.reconcile_repo_prs(&h.server.state.get_repo("default", "demo").unwrap(), None).await.unwrap();
+    assert!(!h.approved(&a, child).await);
+    assert_eq!(h.approve(&a, child).await, StatusCode::FORBIDDEN);
+    assert_eq!(h.approve(&c, child).await, StatusCode::OK);
+}
+
+/// A child built on top of its parent's group keeps its green build when the parent lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_in_the_second_group_is_built_once() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    h.configure(|c| (c.queue.max_batch_size, c.queue.max_speculative_batches) = (1, 2)).await;
+    let (parent, child) = h.stack(&a, &b).await;
+    h.enqueue(&a, parent).await;
+    h.enqueue(&b, child).await;
+    assert_eq!(h.build_all(&runner, |_| (vec![], vec![])).await, [[parent], [child]]);
+    assert_eq!(h.pr(child).state, PrState::Merged);
+}
+
+/// Git cannot move the branch: the pass ends instead of trying for ever, and a later one lands the group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_branch_that_cannot_be_moved_does_not_hold_the_server() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    let pr = h.ready_pr(&a, &b, "one").await;
+    let build = h.claim("demo", &runner).await;
+    let lock = h.server.state.repo_path("default", "demo").join("refs/heads/main.lock");
+    std::fs::write(&lock, "").unwrap();
+    tokio::time::timeout(Duration::from_secs(20), h.report("demo", &runner, build, &[], &[])).await.expect("the pass ends");
+    assert_eq!(h.pr(pr).state, PrState::Open);
+
+    std::fs::remove_file(&lock).unwrap();
+    h.queue_pass("demo").await;
+    assert_eq!(h.pr(pr).state, PrState::Merged);
+}
+
+/// The branch moved and the record of it is missing, the daemon lives: the next pass completes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_landing_without_its_record_is_completed_by_the_next_pass() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    let pr = h.ready_pr(&a, &b, "one").await;
+    let job = h.claim("demo", &runner).await.job;
+    let prs = json!([{ "number": pr, "expected_head_oid": h.pr(pr).head_oid, "commit_oid": job.head_oid }]);
+    h.sql(&format!(
+        "INSERT INTO ref_ops (repo_id, branch, expected_old_oid, target_oid, domain_payload_json, state, created_at)
+         SELECT repo_id, 'main', base_oid, head_oid, json_object('batch_id', id, 'merged_prs', json('{prs}')), 'pending', 0 FROM queue_batches"
+    ));
+    let bare = h.server.state.repo_path("default", "demo");
+    assert!(git_in(&bare, &["update-ref", "refs/heads/main", &job.head_oid], None).status.success());
+    h.queue_pass("demo").await;
+    assert_eq!(h.pr(pr).state, PrState::Merged);
+    assert_eq!(rev(&bare, "refs/heads/main"), job.head_oid);
+}
+
+/// `culprit` removes what a file of `innocent` uses: the compiler names the file of the innocent one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pr_that_a_compiler_error_names_is_built_alone_before_it_is_judged() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    h.configure(|c| c.queue.paused = true).await;
+    let culprit = h.ready_pr(&a, &b, "culprit").await;
+    let innocent = h.ready_pr(&a, &b, "innocent").await;
+    let other = h.ready_pr(&a, &b, "other").await;
+    h.configure(|c| c.queue.paused = false).await;
+    let error = |prs: &[i64]| if prs.contains(&culprit) { (vec!["innocent.txt:1: no such function"], vec![]) } else { (vec![], vec![]) };
+    let built = h.build_all(&runner, error).await;
+    assert_eq!(built[0], [culprit, innocent, other]);
+    assert_eq!((h.pr(innocent).state, h.pr(other).state, h.pr(culprit).state), (PrState::Merged, PrState::Merged, PrState::Open), "{built:?}");
+}
+
+/// What cannot be put together because of one PR is that PR's matter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_pr_that_git_cannot_take_does_not_stop_the_others() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    h.configure(|c| c.queue.paused = true).await;
+    let bad = h.ready_pr(&a, &b, "bad").await;
+    let good = h.ready_pr(&a, &b, "good").await;
+    let title = json!({ "title": "a\u{0}b" });
+    assert_eq!(h.call("PATCH", &format!("repos/default/demo/pulls/{bad}"), &a.token, title).await.0, StatusCode::BAD_REQUEST);
+    h.sql(&format!("UPDATE pull_requests SET title = 'a' || char(0) || 'b' WHERE number = {bad}"));
+    h.configure(|c| c.queue.paused = false).await;
+    assert_eq!(h.build_all(&runner, |_| (vec![], vec![])).await, [[good]]);
+    assert_eq!(h.pr(good).state, PrState::Merged);
+    let waiting = h.queue_pass("demo").await.entries.remove(0);
+    let why = waiting.waiting_reason.unwrap_or_default();
+    assert!(waiting.pr_number == bad && why.starts_with("error: ") && why.len() > 12, "{why}");
+
+    h.sql(&format!("UPDATE pull_requests SET title = 'fine' WHERE number = {bad}"));
+    assert_eq!(h.build_all(&runner, |_| (vec![], vec![])).await, [[bad]]);
+}
+
+/// What was answered outlives a power cut only if it was forced to the disk: the database, the objects and the refs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn database_objects_and_refs_are_forced_to_the_disk() {
+    let h = TestHarness::start().await;
+    h.demo(one_approval(), ["a"]).await;
+    let full: i64 = h.server.state.db.with_conn(|c| Ok(c.query_row("PRAGMA synchronous", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(full, 2);
+
+    let bare = h.server.state.repo_path("default", "demo");
+    let trace = bare.join("trace");
+    let main = rev(&bare, "refs/heads/main");
+    for args in [vec!["update-ref", "refs/heads/forced", &main], vec!["commit-tree", "-m", "forced", &format!("{main}^{{tree}}")]] {
+        let _ = std::fs::remove_file(&trace);
+        let done = Command::new("git").current_dir(&bare).args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]).args(&args)
+            .env("GIT_TRACE2_EVENT", &trace).output().unwrap();
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        let trace = std::fs::read_to_string(&trace).unwrap();
+        assert!(trace.contains("hardware-flush"), "{args:?}: {trace}");
+    }
+}
+
+/// Killed after a new head was written down and before its group ended: what was built is not what the PR is now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_of_an_older_head_does_not_land() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    let bare = h.server.state.repo_path("default", "demo");
+    let before = rev(&bare, "refs/heads/main");
+    let pr = h.ready_pr(&a, &b, "work").await;
+    let build = h.claim("demo", &runner).await;
+    let changed = a.commit("work.txt", "something else\n");
+    assert!(a.git(&["push", "-q", bare.to_str().unwrap(), "work"]));
+    assert!(git_in(&bare, &["update-ref", &format!("refs/pull/{pr}/head"), &changed], None).status.success());
+    h.sql(&format!("UPDATE pull_requests SET head_oid = '{changed}' WHERE number = {pr}"));
+    assert_eq!(h.approve(&b, pr).await, StatusCode::OK);
+    h.report("demo", &runner, build, &[], &[]).await;
+    assert_eq!(rev(&bare, "refs/heads/main"), before);
+    assert_eq!(h.pr(pr).state, PrState::Open);
+
+    let built = h.build("demo", &runner, &[], &[]).await;
+    assert_eq!(rev(&bare, "refs/heads/main"), built.head_oid);
+    assert_eq!(rev(&bare, "main:work.txt"), rev(&bare, &format!("{changed}:work.txt")));
 }
