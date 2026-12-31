@@ -27,7 +27,7 @@ belongs to another. The first one prints the admin's token, once. `--approvals 1
 
 ```sh
 cd /
-runuser -u servegit -- servegitd --config /etc/servegit.toml init-admin
+runuser -u servegit -- servegitd --config /etc/servegit.toml init-admin --name admin
 git clone --mirror https://example.org/demo.git /var/lib/servegit/demo.git
 chown -R servegit: /var/lib/servegit/demo.git
 runuser -u servegit -- servegitd --config /etc/servegit.toml import default/demo /var/lib/servegit/demo.git --approvals 1
@@ -123,16 +123,20 @@ network in front.
 **A newer version.** Stop the server, take a [backup](#backup), put the new programs in place, start it. The first start
 brings the database up to date; there is no way back but the backup. Coming from 0.1.0: branches that were there belong to
 the admins until one [hands them over](#first-content), and a runner of the merge queue needs a new token, one with the
-kind `queue_stage`.
+kind `queue_stage`. An older version kept a token in the database if the call that made it had an `Idempotency-Key`. The
+new one deletes it there, but not in old archives: revoke those tokens and make new ones, or throw the old archives away.
 
 ## First content
 
 Nobody can push to `main`, so a repository gets its first one from a bare repository on this machine, while the server is
-stopped:
+stopped. The clone has to belong to the user of the server, or git refuses to read it:
 
 ```sh
-git clone --mirror https://example.org/demo.git /tmp/demo.git
-servegitd import default/demo /tmp/demo.git --approvals 1
+systemctl stop servegit && cd /
+git clone --mirror https://example.org/second.git /var/lib/servegit/second.git
+chown -R servegit: /var/lib/servegit/second.git
+runuser -u servegit -- servegitd --config /etc/servegit.toml import default/second /var/lib/servegit/second.git --approvals 1
+systemctl start servegit
 ```
 
 It creates the repository if it is not there and takes all branches and tags. The default branch is the one that the
@@ -144,6 +148,26 @@ A branch belongs to whoever pushes it first; only the owner and an admin can pus
 branch belongs to the admins until one of them hands it over with
 `PUT /api/v1/repos/<org>/<name>/branch-owner` and `{"branch": "...", "principal": "..."}`. Only an admin can push or
 delete a tag.
+
+## People
+
+As an admin. With `-R` a role counts in that one repository; the roles are in [API and client](api-and-cli.md).
+
+```sh
+sg principal create bob --kind user --key bob.pub --role write -R default/demo    # a new person
+sg principal mint-token bob --token-name laptop --scopes repo:write               # prints a token for the person's sg
+sg -R default/second repo add-member bob --role read                              # one more repository, or another role
+sg principal add-key bob --title desk --file desk.pub                             # one more key
+
+sg principal remove-key bob desk                                                  # a lost key
+sg token list                                                                     # each token with its number
+sg token revoke 7                                                                 # a lost token
+sg -R default/second repo remove-member bob                                       # out of one repository
+sg principal disable bob                                                          # out of everything
+```
+
+All of it holds at once, also for connections that are open. Nobody is deleted: the history names them, and
+`sg principal enable bob` lets the person in again with the same keys and tokens.
 
 ## Settings
 
@@ -193,8 +217,13 @@ The program itself says more or less with `RUST_LOG`, for example `RUST_LOG=warn
 
 ```sh
 sg backup --output /backup/servegit.tar                     # while the server runs, by an admin
-servegitd backup create --output /backup/servegit.tar       # while it is stopped
 servegitd backup verify --archive /backup/servegit.tar      # restores it beside the archive and looks at everything
+```
+
+While the server is stopped, its user can make one too, into a folder that this user can write to:
+
+```sh
+runuser -u servegit -- servegitd --config /etc/servegit.toml backup create --output /var/lib/servegit/servegit.tar
 ```
 
 An archive has the database, all repositories and the SSH host key as they were at one moment. New work waits until that
@@ -206,11 +235,14 @@ configuration file and the logs of builds.
 
 ### Restore
 
+The target is a new or empty folder, and the user of the server does it, so that the folder belongs to it:
+
 ```sh
-servegitd backup restore --archive /backup/servegit.tar --target-dir /var/lib/servegit-new     # an empty folder
+install -o servegit -m 600 /backup/servegit.tar /var/lib/servegit/servegit.tar
+runuser -u servegit -- servegitd backup restore --archive /var/lib/servegit/servegit.tar --target-dir /var/lib/servegit/restored
 ```
 
-Then start the server with this `data_dir`. What was pushed, approved and merged after the backup is not there; clients see
+Then start the server with `data_dir = "/var/lib/servegit/restored"`. What was pushed, approved and merged after the backup is not there; clients see
 the same host key.
 
 The folder has a file `restored`. **While it is there, nothing is pushed to a mirror**, because the mirror may be newer.
