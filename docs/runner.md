@@ -172,16 +172,17 @@ even of the very same commit, does not stand in for it.
 
 ## When there is no verdict
 
-**The runner's own fault:** it does not reach git, its disk is full, its folder cannot be used, or it is stopped. The job
-goes back into the row, and none of its tries is used up, however often it happens. In the merge queue the pull requests
-wait; `sg queue status` has a line for each group with the last error. So that a machine at fault does not take each job
-away from the others, the runner takes none for 10 seconds, for twice as long after each more fault in a row, up to 5
-minutes, and none before git can read the repository again. It says so in its output.
+**The runner's own fault:** it does not reach git, its disk is full, its folder cannot be used, or it is stopped, all
+before the command has started. The job goes back into the row, and none of its tries is used up, however often it
+happens. In the merge queue the pull requests wait; `sg queue status` has a line for each group with the last error. So
+that a machine at fault does not take each job away from the others, the runner takes none for 10 seconds, for twice as
+long after each more fault in a row, up to 5 minutes, and none before git can read the repository again. It says so in
+its output.
 
 **A try is used up** when the build ends with exit code 75, its word for "not the commit, the machine"; when the runner
-dies in the middle of a build, because it may be the build that takes the machine down; and when git answers but the
-commit cannot be fetched or checked out. Then the runner goes on at once. After `default_max_attempts` such tries (3) the
-job is red, and in the merge queue it costs the pull request its place.
+is stopped, dies or has any other fault while the command runs, because it may be the build that brings that about; and
+when git answers but the commit cannot be fetched or checked out. Then the runner goes on at once. After
+`default_max_attempts` such tries (3) the job is red, and in the merge queue it costs the pull request its place.
 
 If the server does not let the runner in (401: its login is disabled, its token withdrawn), the runner says so once and
 asks once a minute, without end.
@@ -190,7 +191,7 @@ asks once a minute, without end.
 
 | | the present job | exit code |
 |---|---|---|
-| `SIGTERM`, `SIGINT` | the build is stopped, the job goes back into the row; no try is used up | 0 |
+| `SIGTERM`, `SIGINT` | the build is stopped, the job goes back into the row; a try is used up if the command had started | 0 |
 | `SIGUSR1` | ends with its verdict | 0 |
 | `--until 2030-01-31T18:00` | ends with its verdict | 0 |
 

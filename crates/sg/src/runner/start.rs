@@ -43,9 +43,9 @@ static LAST_JOB: AtomicBool = AtomicBool::new(false);
 
 /// Why a build ends without a verdict.
 pub enum Stop {
-    /// Of this runner or its machine: the job waits, and none of its tries is used up.
+    /// Of this runner or its machine, before the build began: the job waits, and none of its tries is used up.
     Fault(String),
-    /// A try that is over, for all we know because of the commit.
+    /// A try that is over: once the build runs whatever goes wrong may be its doing.
     NoVerdict(String),
     Cancelled,
     /// The job is no longer ours.
@@ -249,7 +249,10 @@ impl Runner {
         let url = self.url(repo);
         println!("no new job for {} s, and until git can read {url}", pause.as_secs());
         self.wait(pause);
-        while self.goes_on() && !self.git_answers(&url) {
+        while self.goes_on() {
+            if self.git_answers(&url) {
+                return println!("git can read {url}, asking for jobs again");
+            }
             sleep(POLL);
         }
     }
@@ -341,7 +344,6 @@ impl Runner {
     }
 
     fn build(&self, job: &Job, who: &HeartbeatRequest, variant: &JobVariant) -> Result<VariantReportInput, Stop> {
-        let write = |text: String| File::options().append(true).open(&self.keepers.log)?.write_all(format!("==> {text}\n").as_bytes());
         let mut last_beat: Option<Instant> = None;
         let mut alive = || {
             if STOPPING.load(Relaxed) {
@@ -371,7 +373,7 @@ impl Runner {
         };
         let user = self.keepers.user.as_ref();
         let commit = &variant.commit_oid;
-        write(format!("{}: {commit}", variant.name))?;
+        self.write(format!("{}: {commit}", variant.name))?;
         kill_left_behind(user.map(|u| u.uid));
 
         // Our own copy of the repository. No build can write to it, and only here the runner's keys are used.
@@ -408,14 +410,11 @@ impl Runner {
         .map(|(name, value)| (name.into(), value))
         .into();
         env.extend(self.cache.iter().map(|path| ("SERVEGIT_CACHE".into(), path.into())));
-        step("removing the last working copy", words(&[&"rm", &"-rf", &copy, &home]), &self.work, ours, false)?;
+        step("removing the last working copy", words(&[&"rm", &"-rf", &copy, &home, &failed_file]), &self.work, ours, false)?;
         std::fs::create_dir(&copy)?;
         std::fs::create_dir(&home)?;
         // It lies in a folder of ours: the build can write into it, but not put a link to another file there.
-        match std::fs::remove_file(&failed_file) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => File::create_new(&failed_file)?,
-        };
+        File::create_new(&failed_file)?;
         if let Some(user) = user {
             for path in [&copy, &home, &failed_file] {
                 chown(path, Some(user.uid.as_raw()), Some(user.gid.as_raw()))?;
@@ -425,27 +424,10 @@ impl Runner {
         let argv = words(&[&"sh", &"-c", &script, &"sh", &bare.join("objects"), commit]);
         step("git checkout", argv, &copy, [env.clone(), alone].concat(), true).map_err(|e| self.whose(e, &url))?;
 
-        let start = Instant::now();
-        let program = Program { argv: self.command.clone(), cwd: &copy, env, limit: self.time_limit, as_build_user: true };
-        let code = self.keepers.run(program, &mut alive)?;
-        let end = match code {
-            Some(code) => format!("exit code {code}"),
-            None => format!("time limit of {} s passed", self.time_limit.as_secs()),
-        };
-        write(format!("{end}, after {:.0} s", start.elapsed().as_secs_f64()))?;
-        if STOPPING.load(Relaxed) && code != Some(0) {
-            return fault("the runner was stopped"); // and maybe the build by the same signal
-        }
-        if code == Some(MACHINE_FAULT) {
-            return Err(Stop::NoVerdict("the build says that the machine is at fault".into()));
-        }
-        let mut failed = vec![];
-        match File::open(&failed_file) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // a container may have deleted it
-            file => _ = file?.take(LOG_BYTES).read_to_end(&mut failed)?,
-        }
-        let failed = String::from_utf8_lossy(&failed);
-        let failed: Vec<String> = failed.lines().map(str::trim).filter(|name| !name.is_empty()).map(String::from).collect();
+        let (code, end, failed) = self.run_command(&copy, env, &failed_file, &mut alive).map_err(|stop| match stop {
+            Stop::Fault(why) => Stop::NoVerdict(why), // a build can bring about each of them, by taking all the memory say
+            other => other,
+        })?;
         Ok(VariantReportInput {
             index: variant.index,
             commit_oid: commit.clone(),
@@ -459,6 +441,41 @@ impl Runner {
             summary: None,
             log_url: None,
         })
+    }
+
+    /// Returns the exit code of the build, the same in words, and the tests that it says have failed.
+    fn run_command(
+        &self,
+        copy: &Path,
+        env: Vec<(OsString, OsString)>,
+        failed_file: &Path,
+        while_waiting: &mut dyn FnMut() -> Result<(), Stop>,
+    ) -> Result<(Option<i32>, String, Vec<String>), Stop> {
+        let start = Instant::now();
+        let program = Program { argv: self.command.clone(), cwd: copy, env, limit: self.time_limit, as_build_user: true };
+        let code = self.keepers.run(program, while_waiting)?;
+        let end = match code {
+            Some(code) => format!("exit code {code}"),
+            None => format!("time limit of {} s passed", self.time_limit.as_secs()),
+        };
+        self.write(format!("{end}, after {:.0} s", start.elapsed().as_secs_f64()))?;
+        if STOPPING.load(Relaxed) && code != Some(0) {
+            return fault("the runner was stopped"); // and maybe the build by the same signal
+        }
+        if code == Some(MACHINE_FAULT) {
+            return fault("the build says that the machine is at fault");
+        }
+        let mut failed = vec![];
+        match File::open(failed_file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // a container may have deleted it
+            file => _ = file?.take(LOG_BYTES).read_to_end(&mut failed)?,
+        }
+        let failed = String::from_utf8_lossy(&failed);
+        Ok((code, end, failed.lines().map(str::trim).filter(|name| !name.is_empty()).map(String::from).collect()))
+    }
+
+    fn write(&self, text: String) -> std::io::Result<()> {
+        File::options().append(true).open(&self.keepers.log)?.write_all(format!("==> {text}\n").as_bytes())
     }
 
     /// The environment that keeps git from the settings, attributes and hooks of the machine and of its users: with

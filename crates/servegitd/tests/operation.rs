@@ -442,6 +442,10 @@ async fn runner_reports_what_the_command_said() {
     let deleted = site.verdict(&site.trial("deleted", "rm $SERVEGIT_FAILED_TESTS", &[]).await).await;
     assert_eq!((&deleted["state"], &deleted["attempt"]), (&json!("passed"), &json!(1)), "{deleted}");
 
+    let unreadable = "rm $SERVEGIT_FAILED_TESTS; mkdir $SERVEGIT_FAILED_TESTS";
+    let unreadable = site.verdict(&site.trial("unreadable", unreadable, &[]).await).await;
+    assert_eq!((&unreadable["state"], &unreadable["attempt"]), (&json!("failed"), &json!(3)), "{unreadable}");
+
     let slow = "setsid sleep 98764 & sleep 98764";
     let slow = site.verdict(&site.trial("slow", slow, &[]).await).await;
     assert_eq!(slow["result"]["first_error"], "time limit of 5 s passed", "{slow}");
@@ -482,6 +486,7 @@ async fn a_runner_that_git_refuses_takes_no_other_job_until_it_is_let_in() {
     std::fs::rename(right.with_extension("pub"), &public).unwrap();
     std::fs::rename(&right, &key).unwrap();
     site.wait_until_merged(pull).await;
+    assert!(site.said("r1").contains("\ngit can read ssh://"), "{}", site.said("r1"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -559,7 +564,7 @@ async fn end_while_building(site: &Site, mut runner: Runner, build: &str, signal
     };
     let state = async |job: &str| site.call(Method::GET, job, json!({})).await["state"].as_str().unwrap().to_string();
     if signal == Some(libc::SIGTERM) {
-        assert_eq!(site.call(Method::GET, &present, json!({})).await["attempt"], 0, "it was the runner that ended");
+        assert_eq!(site.call(Method::GET, &present, json!({})).await["attempt"], 1, "it may be the build that got it ended");
     }
     (state(&present).await, state(&next).await, end.success())
 }
