@@ -6,21 +6,22 @@
 
 ## 1. Storage & Crash-Consistency
 
-- **SQLite (`rusqlite`, bundled, WAL mode, `foreign_keys = ON`)**: All timestamps are integer Unix epoch milliseconds. All write transactions use `BEGIN IMMEDIATE`.
+- **SQLite (`rusqlite`, bundled, WAL mode, `synchronous = FULL`, `foreign_keys = ON`)**: All timestamps are integer Unix epoch milliseconds. All write transactions use `BEGIN IMMEDIATE`.
 - **Bare Git repositories**: Initialized and continuously configured with:
+  - `core.fsync = committed,reference` (loose objects, packs and refs are forced to the disk before git answers)
   - `gc.auto = 0`
   - `receive.autogc = false`
   - `maintenance.auto = false`
   - `fetch.writeCommitGraph = false`
   - `transfer.fsckObjects = true`
-  No background Git process ever runs outside `servegitd`.
+  Git starts no maintenance of its own; `servegitd` repacks once a night, drops no object and lets pushes go on meanwhile.
 - **Single-instance lock & stale lock cleanup**: `servegitd` holds an exclusive advisory `flock` on `<data_dir>/servegitd.pid.lock`. On startup, before binding SSH/HTTP sockets, it verifies via `ps -ww -eo comm=,args=` that no live `git` process references `<data_dir>/repos` (failing closed if `ps` fails or any live `git` writer exists) before removing stale Git `.lock` files.
-- **Two-phase intent log (`ref_ops`) for `branch land`**:
-  1. Acquire per-repo `RepoCoordinator` lock.
-  2. Reconcile any prior pending `ref_ops` and open PR refs for the repo.
-  3. **DB Tx 1**: Validate preconditions (fast-forward ancestry, exact `expected_old_oid`, exact `expected_head_oid` per merged PR) and insert `ref_ops(state = 'pending')`.
+- **Two-phase intent log (`ref_ops`) for the move of a protected branch**, which only the merge queue makes:
+  1. Hold the per-repo lock.
+  2. Reconcile the open PRs with their refs.
+  3. **DB Tx 1**: Ask the gate (section 6) and insert `ref_ops(state = 'pending')`.
   4. **Git CAS**: Execute NUL-delimited `git update-ref --stdin -z` (`start` / `update` / `prepare` / `commit`) with brief retry on transient `packed-refs.lock` contention.
-  5. **DB Tx 2**: Guarded by `WHERE id = ? AND state = 'pending'`, mark `ref_ops` `committed`, mark merged PRs `merged`, auto-close `Closes #N` issues, append `events`, and finalize `idempotency_keys` in the same SQLite transaction.
+  5. **DB Tx 2**: Guarded by `WHERE id = ? AND state = 'pending'`, mark `ref_ops` `committed`, close the group and its queue entries, mark its PRs `merged`, close `Closes #N` issues and append `events`, in one SQLite transaction.
   6. **Startup & periodic recovery**: Runs `reconcile_pending_ref_ops` *before* clearing leftover `in_progress` idempotency keys, comparing live Git refs to either complete Tx 2 idempotently or abort cleanly.
 
 ---
@@ -33,7 +34,9 @@
 - Child Git processes run with `env_clear()` and a strict allowlist (`PATH`, `GIT_TERMINAL_PROMPT=0`, and validated `GIT_PROTOCOL=version=0|1|2`).
 - `git-upload-pack` hides `refs/trials/` and other principals' `refs/staging/` for non-CI/non-admin users (and only enables `allowTipSHA1InWant` / `allowRefInWant` for `ci_worker` and `admin`).
 - `git-receive-pack` uses `-c core.hooksPath=<data_dir>/hooks`, where `pre-receive` is an atomic symlink to `servegitd` itself (zero `/bin/sh` spawning). It communicates over a `0700`/`0600` Unix domain socket verified with peer UID (`getpeereid` / `SO_PEERCRED`) and a single-use 256-bit CSPRNG session token.
-- **Protected branches (case-insensitive match for APFS safety) and server-owned ref namespaces (`refs/pull/*`, `refs/trials/*`, `refs/merge-queue/*`) are 100% read-only over SSH, even for admins.**
+- **Protected branches (case-insensitive match for APFS safety) and server-owned ref namespaces (`refs/pull/*`, `refs/trials/*`, `refs/merge-queue/*`) are read-only over SSH, even for admins.**
+- A branch belongs to whoever pushed it first; others may neither push to it nor delete it. Tags are for admins. Who pushed which commit is recorded before the ref moves.
+- Whether a principal has a role, and is not disabled, is asked again before a push is taken, so an open connection gives nothing that was withdrawn.
 
 ---
 
@@ -56,9 +59,9 @@ This guarantees **no conflicts caused by squashing** (genuine semantic/adjacent-
 
 ---
 
-## 4. Unbypassable Content-Tied Approvals
+## 4. Content-Tied Approvals
 
-When a reviewer (never the PR author) approves a PR, `servegitd` records `(orig_base_oid, orig_base_tree_oid, orig_head_oid, orig_head_tree_oid)`.
+When a reviewer (never the author, nor whoever pushed a commit of the PR) approves a PR, `servegitd` records `(orig_base_oid, orig_base_tree_oid, orig_head_oid, orig_head_tree_oid)`.
 
 When the PR updates (clean merge of `main`, empty commit, or server restack):
 1. **Server selects the trusted new base exclusively**:
@@ -71,7 +74,8 @@ When the PR updates (clean merge of `main`, empty commit, or server restack):
 5. **Fail-closed enforcement**:
    - `get_pr_approval_status` only counts approvals where `verified_head_oid == effective_head`.
    - Closing, pushing, and reopening a PR always re-evaluates approvals.
-   - If `changed_files` is truncated at `changed_files_limit`, all configured `approval_rules` fail-closed as applicable.
+   - If `changed_files` is truncated at `changed_files_limit`, all configured `approval_rules` apply, and one of them must be `**`.
+   - At least one approval is needed. A file that no rule covers cannot be approved; with no rules at all, which is the default, that is every PR.
    - Approval rules and custom merge drivers are loaded strictly from repo configuration (never from PR branches).
 
 ---
@@ -87,18 +91,20 @@ Resolved blobs are written via `git hash-object -w` and combined into a tree usi
 
 ---
 
-## 6. Unified Jobs, Trials & Two-Stage Speculative Merge Queue
+## 6. Unified Jobs, Trials & Speculative Merge Queue
 
 One `jobs` table backs both standalone trials (`kind = 'trial'`) and merge-queue builds (`kind = 'queue_stage'`):
 
 - **Reserved capacity**: `claim_job` always prioritizes `queue_stage` ahead of `trial`, and caps concurrent `trial` jobs (`state IN ('running', 'cancelling')`) at `repo.config.max_concurrent_trials`. Superseded running jobs move to `cancelling` and continue counting against capacity until the worker stops or the lease expires.
+- **Who may build what**: a token names the kinds of jobs it may claim. `queue_stage` covers every stage and every retry, and a token has it only if an admin gave it by name.
 - **Expect-fail & multi-variant trials**: Every trial has `1..=max_variants_per_trial` variants pinned at `refs/trials/<job_id>/v<idx>` (avoiding Git D/F conflicts). A variant with `expect_fail` passes **only** when `compiler_errors` is empty, `test_runner_completed == true`, `infra_error == false`, and `Set(actual_failed_tests) == Set(expect_fail)`.
 - **Speculative batched merge queue**:
   - Groups PRs (up to `max_batch_size`, placing approved stacks `[A, B, C]` in topological order) with up to `max_speculative_batches` (e.g. Group 1 on `main` + Group 2 speculatively on Group 1).
-  - Runs configurable stages (default `quick_compile` -> `full_build`) on `refs/merge-queue/batches/<batch_id>` (flat ref name, cleaned up on terminal state).
+  - Each group passes the configured `stages` one after the other, all on the same commit (default: one stage, `merge`), on `refs/merge-queue/batches/<batch_id>` (flat ref name, cleaned up on terminal state).
   - **Compile suspects**: When the compiler errors of a red batch name files of exactly one PR (path-boundary matched), that PR is built alone next, at its original queue position, and the others stay together. It leaves the queue only if it is red alone.
-  - **Flaky-test registry**: Retries the batch without evicting anyone if every failing test matches an unexpired flaky entry whose `associated_paths` is untouched by any PR in the batch (failing closed on truncated diffs).
-  - **Pre-land re-verification**: Before fast-forwarding `main` to `batch.head_oid`, re-verifies live refs, `PrState::Open`, `expected_head_oid`, and `approval_rules` for every PR in the batch.
+  - **Red groups**: the group limit of every member is halved, so the halves are built next, until the culprit is alone and leaves the queue.
+  - **Flaky-test registry**: Builds the stage again, at most `max_flaky_retries` times (default 1), without evicting anyone, if every failing test matches an unexpired flaky entry whose `associated_paths` is untouched by any PR in the batch (failing closed on truncated diffs).
+  - **The gate**: right before `main` moves to the head of the group, asked of the present state: the last of the stages, as they are configured now, passed on exactly this commit; `main` stands where the group was built on; the group is one commit per PR and nothing else; every PR is open, at the head that was built, and approved.
   - **Innocent displacement**: Any PR invalidated by an upstream failure, base branch move, `infra_error`, or flaky retry keeps its `original_enqueued_at` queue position.
 
 ---
