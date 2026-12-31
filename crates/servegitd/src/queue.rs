@@ -722,7 +722,7 @@ impl AppState {
         })
     }
 
-    fn get_latest_queue_entry_for_pr(&self, repo_id: i64, pr_number: i64) -> AppResult<QueueEntry> {
+    pub(crate) fn get_latest_queue_entry_for_pr(&self, repo_id: i64, pr_number: i64) -> AppResult<QueueEntry> {
         self.db.with_conn(|conn| {
             let row = conn
                 .query_row(

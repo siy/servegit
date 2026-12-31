@@ -1314,6 +1314,10 @@ pub struct ReportJobRequest {
 // Events
 // ---------------------------------------------------------------------------
 
+/// Header of every answer of `/api/v1/events`: the number of the server's newest event. After a restore from a backup it
+/// can be lower than the one a client has seen last.
+pub const NEWEST_EVENT: &str = "servegit-newest-event";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
     pub seq: i64,

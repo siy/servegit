@@ -4,6 +4,7 @@ macro_rules! println {
 }
 
 mod runner;
+mod watch;
 
 use clap::{Parser, Subcommand};
 use reqwest::Method;
@@ -105,6 +106,19 @@ enum Commands {
     Backup {
         #[arg(long)]
         output: PathBuf,
+    },
+    /// Run on, and print one short line for each event about your own pull requests and jobs
+    ///
+    /// Lines hold only numbers, words of servegit and commit ids: `<seq> PR <n> <event> ...` or `<seq> job <id> <event> ...`.
+    /// It connects again by itself and goes on after the last event it has seen. A queue build is yours if one of your
+    /// pull requests is in it.
+    Watch {
+        /// Has to be there: only what is about you
+        #[arg(long, required = true)]
+        mine: bool,
+        /// Go on after this event instead of from now on
+        #[arg(long)]
+        since: Option<i64>,
     },
     Events {
         #[arg(long, default_value_t = 0)]
@@ -257,6 +271,14 @@ enum PrCmd {
         priority: i32,
     },
     Dequeue {
+        number: i64,
+    },
+    /// Wait until a PR is merged, or somebody has to do something about it
+    ///
+    /// Prints one line and ends with 0 when it is merged, with 1 when it was evicted from the queue, is in conflict, was
+    /// closed, or needs a reviewer, its author or an admin. A PR that was never put in the queue is waited for too.
+    /// There is no time limit, and a restart of the server does not end it.
+    Wait {
         number: i64,
     },
 }
@@ -612,6 +634,18 @@ impl Client {
         }
 
         Ok(text)
+    }
+
+    /// An answer whose body is still to come.
+    async fn answer(&self, path: &str) -> Result<reqwest::Response, CliErr> {
+        let url = format!("{}{path}", self.base_url.trim_end_matches('/'));
+        let sent = self.http.get(&url).bearer_auth(&self.token).send().await;
+        let resp = sent.map_err(|e| CliErr::generic(format!("request failed: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(parse_error_response(status, &resp.text().await.unwrap_or_default()));
+        }
+        Ok(resp)
     }
 
     async fn send<T: serde::de::DeserializeOwned>(
@@ -1117,6 +1151,7 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                             .join("\n")
                     });
                 }
+                PrCmd::Wait { number } => watch::pr_wait(&client, (org, name), number, cli.json).await?,
                 PrCmd::View { number } => {
                     let pr: PullRequest = client
                         .send(
@@ -1744,6 +1779,11 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                 });
             }
         },
+
+        Commands::Watch { mine: _, since } => {
+            let repo = resolve_repo(cli.repo.as_deref())?;
+            watch::watch(&client, repo, since, cli.json).await?;
+        }
 
         Commands::Events {
             since,

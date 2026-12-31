@@ -66,6 +66,7 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/repos/{org}/{repo}/pulls/{number}/dequeue",
             post(dequeue_pr),
         )
+        .route("/api/v1/repos/{org}/{repo}/pulls/{number}/queue-entry", get(get_queue_entry))
         .route("/api/v1/repos/{org}/{repo}/queue", get(get_queue_status))
         .route(
             "/api/v1/repos/{org}/{repo}/flaky-tests",
@@ -888,6 +889,18 @@ struct QueueQuery {
     branch: Option<String>,
 }
 
+/// The PR's last entry in the queue, also when it has left it.
+async fn get_queue_entry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name, number)): Path<(String, String, i64)>,
+) -> AppResult<Json<QueueEntry>> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::RepoRead, RepoRole::can_read)?;
+    Ok(Json(state.get_latest_queue_entry_for_pr(repo.id, number)?))
+}
+
 async fn get_queue_status(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1124,9 +1137,11 @@ async fn events_handler(
         None
     };
 
+    // Looked up before the events are: what comes in between is sent, and has a higher number.
+    let newest = (NEWEST_EVENT, state.newest_event()?.to_string());
     if !q.follow {
         let events = state.list_events(&auth, q.since, repo_id_filter, q.limit.unwrap_or(100))?;
-        return Ok((StatusCode::OK, Json(events)).into_response());
+        return Ok((StatusCode::OK, [newest], Json(events)).into_response());
     }
 
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
@@ -1176,6 +1191,7 @@ async fn events_handler(
     let body = Body::from_stream(ReceiverStream { rx });
     let resp = Response::builder()
         .status(StatusCode::OK)
+        .header(newest.0, newest.1)
         .header(header::CONTENT_TYPE, "application/x-ndjson")
         .header(header::CACHE_CONTROL, "no-cache")
         .body(body)
