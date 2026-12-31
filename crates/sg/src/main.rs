@@ -25,7 +25,7 @@ struct CliConfig {
 }
 
 #[derive(Parser)]
-#[command(name = "sg", about = "CLI client for servegit")]
+#[command(name = "sg", version = servegit_core::VERSION, about = "CLI client for servegit")]
 struct Cli {
     /// Server base URL (or SERVEGIT_URL)
     #[arg(long, env = "SERVEGIT_URL", global = true)]

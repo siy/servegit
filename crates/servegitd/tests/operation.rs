@@ -1316,6 +1316,15 @@ async fn a_disabled_principal_has_neither_tokens_nor_keys_nor_open_connections_u
     assert_eq!(kinds, ["principal.disabled", "principal.enabled"]);
 }
 
+#[test]
+fn both_programs_say_their_version_and_commit() {
+    for (name, program) in [("servegitd", PathBuf::from(DAEMON)), ("sg", common::sg_program())] {
+        let said = ok(Command::new(program).arg("--version").output().unwrap());
+        let commit = said.strip_prefix(&format!("{name} {} (", env!("CARGO_PKG_VERSION"))).and_then(|rest| rest.strip_suffix(")"));
+        assert!(commit.is_some_and(|commit| !commit.is_empty()), "{said}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_queue_stage_goes_only_to_a_token_that_an_admin_gave_the_kind() {
     let mut site = Site::start(QUICK).await;

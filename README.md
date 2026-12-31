@@ -54,7 +54,9 @@ curl -fsSL https://raw.githubusercontent.com/siy/servegit/main/install.sh |
   SERVEGIT_VERSION=v0.1.0 SERVEGIT_INSTALL_DIR=/usr/local/bin sh
 ```
 
-By default, binaries are installed to `~/.local/bin` (or `/usr/local/bin` when run as root).
+By default, binaries are installed to `~/.local/bin` (or `/usr/local/bin` when run as root). Only root may write to
+`/usr/local/bin`: for the second example be root, or put `sudo env` before `SERVEGIT_VERSION`. `sg --version` and
+`servegitd --version` say what is installed.
 
 ### Build from Source
 

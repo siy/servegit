@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use tokio::signal::unix::{SignalKind, signal};
 
 #[derive(Parser)]
-#[command(name = "servegitd", about = "Headless agent-first Git server")]
+#[command(name = "servegitd", version = servegit_core::VERSION, about = "Headless agent-first Git server")]
 struct Cli {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
