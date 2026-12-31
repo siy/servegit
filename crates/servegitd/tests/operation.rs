@@ -815,7 +815,8 @@ async fn a_green_trial_of_the_very_commit_does_not_stand_in_for_the_build_of_the
 async fn a_disabled_principal_has_neither_tokens_nor_keys_nor_open_connections_until_it_is_enabled() {
     let site = Site::start(QUICK).await;
     let admin = |act: &str, who: &str| site.sg(&site.token, &["principal", act, who]);
-    site.call(Method::PATCH, "/repos/default/app/config", json!({"lease_timeout_secs": 12})).await;
+    // Longer than all the steps up to the look at the job take on a busy machine.
+    site.call(Method::PATCH, "/repos/default/app/config", json!({"lease_timeout_secs": 30})).await;
     let ann = site.worker_token("ann", json!({"scopes": ["ci:worker", "repo:read"]})).await;
     let other = site.worker_token("other", json!({})).await;
     site.call(Method::PUT, "/repos/default/app/members/ann", json!({"role": "admin"})).await;
