@@ -1803,6 +1803,26 @@ async fn a_start_removes_what_killed_git_processes_left() {
     ok(site.push("HEAD:refs/heads/large"));
 }
 
+/// Whoever restarts a killed server does not wait until the kernel is done with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_waits_for_the_server_before_it_but_not_for_ever() {
+    let mut site = Site::start("").await;
+    let mut second = Site::spawn(site.dir.path());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(second.try_wait().unwrap().is_none(), "it did not wait: {}", site.log());
+    site.signal(libc::SIGKILL);
+    site.wait_for_end().await;
+    site.daemon = second;
+    site.wait_until_up().await;
+    ok(site.push("HEAD:refs/heads/topic"));
+
+    let third = Site::command(site.dir.path()).arg("serve").output().unwrap();
+    assert!(!third.status.success());
+    let said = String::from_utf8_lossy(&[third.stdout, third.stderr].concat()).to_string();
+    assert!(said.contains("another servegitd instance already holds"), "{said}");
+    ok(site.push("HEAD:refs/heads/other"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_nightly_repack_drops_no_object_and_pushes_go_on() {
     let mut site = Site::start(QUICK).await;

@@ -23,10 +23,11 @@ use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::git::InstanceLock;
 use crate::service::AppState;
+use servegit_core::ErrorCode;
 use std::net::SocketAddr;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
@@ -69,6 +70,22 @@ pub fn own_data_dir(dir: &Path) -> AppResult<()> {
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(about)
 }
 
+/// How long a start waits for the server before it to be gone.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// A killed server holds its lock until the kernel is done with it, and whoever restarts it does not wait for that.
+async fn wait_for_instance_lock(path: &Path) -> AppResult<InstanceLock> {
+    let start = Instant::now();
+    loop {
+        match git::acquire_instance_lock(path) {
+            Err(e) if e.code == ErrorCode::Conflict && start.elapsed() < LOCK_WAIT => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            end => return end,
+        }
+    }
+}
+
 /// Boot the full servegitd server (HTTP + SSH + hook socket + periodic reconciler).
 /// Usable both from `main.rs` and directly from integration tests on ephemeral ports.
 pub async fn start_server(config: ServerConfig) -> AppResult<RunningServer> {
@@ -76,7 +93,7 @@ pub async fn start_server(config: ServerConfig) -> AppResult<RunningServer> {
     tracing::info!(git_major = ver.0, git_minor = ver.1, "verified Git version");
 
     own_data_dir(&config.data_dir)?;
-    let instance_lock = git::acquire_instance_lock(&config.pid_lock_path())?;
+    let instance_lock = wait_for_instance_lock(&config.pid_lock_path()).await?;
     backup::remove_leftover(&config.backup_tmp_dir())?;
     git::ensure_pre_receive_symlink(&config.hooks_dir(), config.hook_binary.as_deref())?;
 

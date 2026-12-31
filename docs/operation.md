@@ -274,6 +274,7 @@ Start it again; there is nothing to repair by hand. Before it takes connections,
 half-received pushes that git left behind, and completes or drops the landing that was under way, by looking where the branch stands. Within
 `reconcile_interval_secs` it frees the PRs of a group that had ended half way.
 
+- **It waits up to 10 seconds for the server before it to be gone,** and ends if that one still runs then.
 - **It refuses to start while a git process still works on its repositories.** Those end by themselves in moments. Let
   the service manager start it again (`Restart=always` above).
 - **A call without an answer.** After a kill it may have been done: look before you repeat it. Repeated with the same
