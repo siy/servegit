@@ -2675,7 +2675,10 @@ async fn a_connection_that_is_held_back_without_a_sign_is_made_anew_and_no_event
 #[tokio::test]
 async fn a_followed_stream_gives_a_sign_of_life_though_only_others_have_events() {
     let site = Site::start("").await;
-    let mut stream = reqwest::Client::new()
+    let mut stream = reqwest::Client::builder()
+        .read_timeout(Duration::from_secs(40))
+        .build()
+        .unwrap()
         .get(format!("{}/events?since={}&follow=true", site.http, i64::MAX))
         .bearer_auth(&site.token)
         .send()
