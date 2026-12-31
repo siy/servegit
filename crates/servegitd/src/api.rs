@@ -31,6 +31,7 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/repos/{org}/{repo}/members/{principal}",
             put(set_repo_member),
         )
+        .route("/api/v1/repos/{org}/{repo}/branch-owner", put(set_branch_owner))
         // Pull Requests & Atomic Branch Land
         .route("/api/v1/repos/{org}/{repo}/pulls", post(create_pr).get(list_prs))
         .route(
@@ -354,6 +355,19 @@ async fn set_repo_member(
     let repo = state.get_repo(&org, &repo_name)?;
     state.require_repo_access(&auth, repo.id, TokenScope::Admin, RepoRole::is_admin)?;
     state.set_repo_member(auth.principal.id, &repo, &principal, req.role)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_branch_owner(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name)): Path<(String, String)>,
+    Json(req): Json<SetBranchOwnerRequest>,
+) -> AppResult<StatusCode> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::Admin, RepoRole::is_admin)?;
+    state.set_branch_owner(auth.principal.id, &repo, &req)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

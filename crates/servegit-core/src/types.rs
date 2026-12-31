@@ -430,6 +430,12 @@ pub struct SetMemberRequest {
     pub role: RepoRole,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetBranchOwnerRequest {
+    pub branch: String,
+    pub principal: String,
+}
+
 // ---------------------------------------------------------------------------
 // Changed Files
 // ---------------------------------------------------------------------------

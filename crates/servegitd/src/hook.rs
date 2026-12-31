@@ -198,15 +198,15 @@ async fn handle_hook_connection(stream: UnixStream, state: AppState) -> AppResul
         }
     };
 
-    let resp = evaluate_pre_receive(&state, &req);
+    let resp = evaluate_pre_receive(&state, &req).await;
     let mut out = serde_json::to_string(&resp)?;
     out.push('\n');
     writer.write_all(out.as_bytes()).await?;
     Ok(())
 }
 
-fn evaluate_pre_receive(state: &AppState, req: &HookRequest) -> HookResponse {
-    let Some((repo_id, principal_id, _principal_name)) =
+async fn evaluate_pre_receive(state: &AppState, req: &HookRequest) -> HookResponse {
+    let Some((repo_id, principal_id, principal_name)) =
         state.hook_sessions.begin_evaluate(&req.token)
     else {
         return HookResponse {
@@ -281,7 +281,7 @@ fn evaluate_pre_receive(state: &AppState, req: &HookRequest) -> HookResponse {
                 return HookResponse {
                     allowed: false,
                     message: Some(format!(
-                        "direct push to protected branch '{branch}' is forbidden; open a PR or use `sg branch land`"
+                        "direct push to protected branch '{branch}' is forbidden; open a PR and enqueue it"
                     )),
                 };
             }
@@ -301,9 +301,8 @@ fn evaluate_pre_receive(state: &AppState, req: &HookRequest) -> HookResponse {
         };
     }
 
-    // Before any ref moves: a commit on a branch always has its pushers on record.
-    if let Err(e) = state.record_pushers(repo_id, principal_id, &req.updates, &req.commits) {
-        return HookResponse { allowed: false, message: Some(format!("failed to record the push: {e}")) };
+    if let Err(e) = state.accept_push(&repo, &principal_name, &req.updates, &req.commits).await {
+        return HookResponse { allowed: false, message: Some(e.to_string()) };
     }
 
     state

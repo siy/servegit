@@ -131,6 +131,14 @@ CREATE TABLE IF NOT EXISTS pushes (
     PRIMARY KEY (repo_id, oid, principal_id)
 ) WITHOUT ROWID;
 
+-- Whose a branch name is: its first pusher's, also after its deletion. No row: only the admins'.
+CREATE TABLE IF NOT EXISTS branch_owners (
+    repo_id      INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    branch       TEXT NOT NULL,
+    principal_id INTEGER NOT NULL REFERENCES principals(id),
+    PRIMARY KEY (repo_id, branch)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS pr_approvals (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
     pr_id              INTEGER NOT NULL REFERENCES pull_requests(id) ON DELETE CASCADE,

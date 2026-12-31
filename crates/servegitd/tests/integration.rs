@@ -1704,6 +1704,7 @@ impl TestHarness {
         self.create_repo("demo", Some(config)).await;
         let source = TempDir::new().unwrap();
         init_local_repo_with_commit(source.path());
+        assert!(git_in(source.path(), &["branch", "imported"], None).status.success());
         self.import("demo", source.path()).await;
         let mut writers = Vec::new();
         for name in names {
@@ -1780,4 +1781,44 @@ async fn a_cut_off_list_of_files_is_approved_only_under_a_rule_for_all() {
     all.approval_rules = vec![docs, PathApprovalRule { path_glob: "**".into(), required_count: 1, required_approvers: vec![] }];
     h.ok("PATCH", "repos/default/demo/config", &h.admin_token, serde_json::to_value(&all).unwrap()).await;
     assert!(h.approved(&b, two).await);
+}
+
+/// A branch belongs to who pushed it first, also after its deletion; tags and imported branches belong to the admins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_rewrites_or_deletes_what_another_pushed() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let bare = h.server.state.repo_path("default", "demo");
+    let work = a.branch("work", "a.txt", "a\n");
+
+    // Another's branch: no rewrite, no deletion, no commit on top; and what comes in the same push does not count either.
+    let other = b.branch("other", "b.txt", "b\n");
+    assert!(!b.git(&["push", "-q", "--force", "origin", "other:work"]));
+    assert!(!b.git(&["push", "-q", "origin", ":work"]));
+    assert!(!b.git(&["push", "-q", "--force", "origin", "other:fresh", "other:work"]));
+    assert_eq!(rev(&bare, "refs/heads/work"), work);
+    assert!(a.git(&["push", "-q", "origin", "work:fresh"]));
+
+    // Tags and what the import brought.
+    assert!(!a.git(&["push", "-q", "origin", "work:refs/tags/v1"]));
+    assert!(!a.git(&["push", "-q", "--force", "origin", "work:imported"]));
+    assert!(!a.git(&["push", "-q", "origin", ":imported"]));
+    // A client that says "new" of a branch that is there gets no name by it.
+    let repo = h.server.state.get_repo("default", "demo").unwrap();
+    let lie = servegitd::hook::HookRefUpdate { old_oid: ZERO_OID.into(), new_oid: work.clone(), ref_name: "refs/heads/imported".into() };
+    assert!(h.server.state.accept_push(&repo, "a", &[lie], &[]).await.is_err());
+
+    // One's own: everything, and the name is kept.
+    assert!(a.git(&["commit", "-q", "--amend", "-m", "again"]) && a.git(&["push", "-q", "--force", "origin", "work"]));
+    assert!(a.git(&["push", "-q", "origin", ":work"]));
+    assert!(!b.git(&["push", "-q", "origin", "other:work"]));
+    assert!(a.git(&["push", "-q", "origin", "work"]));
+
+    // An admin hands it over.
+    let hand_over = json!({ "branch": "work", "principal": "b" });
+    assert_eq!(h.call("PUT", "repos/default/demo/branch-owner", &b.token, hand_over.clone()).await.0, StatusCode::FORBIDDEN);
+    h.ok("PUT", "repos/default/demo/branch-owner", &h.admin_token, hand_over).await;
+    assert!(!a.git(&["push", "-q", "origin", ":work"]));
+    assert!(b.git(&["push", "-q", "--force", "origin", "other:work"]));
+    assert_eq!(rev(&bare, "refs/heads/work"), other);
 }

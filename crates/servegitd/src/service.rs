@@ -2570,13 +2570,60 @@ impl AppState {
         });
     }
 
-    pub fn record_pushers(&self, repo_id: i64, principal_id: i64, updates: &[crate::hook::HookRefUpdate], commits: &[String]) -> AppResult<()> {
+    /// Whose the refs are, and who pushed the commits: decided and recorded before any ref moves, all of it or nothing.
+    /// A branch belongs to who pushed it first and stays theirs after its deletion; an admin may push to all of them.
+    /// One that nobody pushed (the import brought it) and every tag is for admins only.
+    pub async fn accept_push(&self, repo: &Repo, by: &str, updates: &[crate::hook::HookRefUpdate], commits: &[String]) -> AppResult<()> {
+        let principal = self.get_principal_by_name(by)?;
+        let admin = self.effective_repo_role(&principal, repo.id)?.is_some_and(|r| r.is_admin());
+        let mut branches = Vec::new();
+        for u in updates {
+            if u.ref_name.starts_with("refs/tags/") && !admin {
+                return Err(AppError::forbidden(format!("'{}': only an admin may push or delete a tag", u.ref_name)));
+            }
+            if let Some(branch) = u.ref_name.strip_prefix("refs/heads/") {
+                // Asked of the repository: the old value in the push is only what the client says.
+                let there = git::list_refs(&self.repo_path(&repo.org, &repo.name), &u.ref_name, self.config.git_timeout_secs).await?;
+                branches.push((branch, there.iter().any(|(name, _)| *name == u.ref_name)));
+            }
+        }
         self.db.with_immediate_tx(|tx| {
+            for (branch, exists) in &branches {
+                if !exists {
+                    tx.execute("INSERT OR IGNORE INTO branch_owners (repo_id, branch, principal_id) VALUES (?1, ?2, ?3)", params![repo.id, branch, principal.id])?;
+                }
+                let owner: Option<String> = tx
+                    .query_row(
+                        "SELECT p.name FROM branch_owners b JOIN principals p ON p.id = b.principal_id WHERE b.repo_id = ?1 AND b.branch = ?2",
+                        params![repo.id, branch],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if !admin && owner.as_deref() != Some(by) {
+                    let whose = owner.unwrap_or_else(|| "the admins".into());
+                    return Err(AppError::forbidden(format!("branch '{branch}' belongs to {whose}; push under another name")));
+                }
+            }
             let tips = updates.iter().map(|u| &u.new_oid).filter(|o| *o != ZERO_OID);
             for oid in tips.chain(commits) {
-                tx.execute("INSERT OR IGNORE INTO pushes (repo_id, oid, principal_id) VALUES (?1, ?2, ?3)", params![repo_id, oid, principal_id])?;
+                tx.execute("INSERT OR IGNORE INTO pushes (repo_id, oid, principal_id) VALUES (?1, ?2, ?3)", params![repo.id, oid, principal.id])?;
             }
             Ok(())
+        })
+    }
+
+    /// Gives a branch name to somebody else.
+    pub fn set_branch_owner(&self, actor_id: i64, repo: &Repo, req: &SetBranchOwnerRequest) -> AppResult<()> {
+        validate_branch_name(&req.branch).map_err(AppError::invalid)?;
+        let target = self.get_principal_by_name(&req.principal)?;
+        self.db.with_immediate_tx(|tx| {
+            tx.execute(
+                "INSERT INTO branch_owners (repo_id, branch, principal_id) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(repo_id, branch) DO UPDATE SET principal_id = excluded.principal_id",
+                params![repo.id, req.branch, target.id],
+            )?;
+            insert_audit_tx(tx, Some(actor_id), "repo.branch_owner_set", "repo", &format!("{}/{}", repo.org, repo.name),
+                &json!({ "branch": req.branch, "principal": target.name }))
         })
     }
 
