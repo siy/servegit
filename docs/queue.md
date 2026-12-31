@@ -172,8 +172,8 @@ that fault. Both faults stand on stderr, and no line is printed. If the server w
 event seen is not there any more, both say so once and go on from now, also when the server has come past that number
 again: they compare the time of that event. It makes no difference whether `servegitd backup restore` or a copy by hand
 brought the data back. `sg pr wait` then ends with `needs_action author` if the PR is not in the queue, and with an
-error if its number belongs to another PR now; so does `sg job wait` for a job. The lines hold only numbers, words of
-servegit and commit ids, never a title, a branch name, a comment or a log.
+error (exit code 4) if its number belongs to another PR now; so does `sg job wait` for a job. The lines hold only
+numbers, words of servegit and commit ids, never a title, a branch name, a comment or a log.
 
 `sg events --follow` connects again and ends in the same way; its lines are the events as the server gives them, with all
 that people wrote.

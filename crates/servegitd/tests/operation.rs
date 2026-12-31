@@ -2822,7 +2822,7 @@ async fn a_restored_server_that_is_past_the_last_event_seen_is_noticed_by_all_wh
     assert!(code == 1 && said.contains(&gone) && said.ends_with(&format!("\nPR {kept} needs_action author\n")), "{code} {said}");
     for (wait, what) in waits[1..].iter_mut().zip([format!("PR {mine} {other}"), format!("job {job} {other}")]) {
         let (code, said) = wait.end().await;
-        assert!(code == 1 && said.ends_with(&what), "{code} {said}");
+        assert!(code == 4 && said.ends_with(&what), "{code} {said}");
     }
     watcher.until(&gone).await;
     follower.until(&gone).await;
