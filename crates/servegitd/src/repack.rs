@@ -39,7 +39,8 @@ async fn night(state: &AppState) -> AppResult<()> {
         let name = format!("{}/{}", repo.org, repo.name);
         // What a repack that was cut off left behind.
         remove_old(&path.join("objects/pack"), DAY, |f| f.starts_with("tmp_") || f.starts_with(".tmp-"));
-        for args in [&["pack-refs", "--all"][..], &["repack", "-q", "-d", "--geometric=2"]] {
+        // The graph of an import knows no later commit; every push is quicker with one (see import.rs).
+        for args in [&["pack-refs", "--all"][..], &["repack", "-q", "-d", "--geometric=2"], &["commit-graph", "write", "--reachable"]] {
             if let Err(e) = git_as_group(&path, args).await {
                 tracing::warn!(repo = name, "git {} failed: {e}", args[0]);
             }

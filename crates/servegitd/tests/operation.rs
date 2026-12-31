@@ -784,6 +784,7 @@ async fn the_nightly_repack_drops_no_object_and_pushes_go_on() {
     };
     tokio::join!(site.save(&archive), pushing);
     assert!(site.log().contains("repacked"), "{}", site.log());
+    assert!(site.repo().join("objects/info/commit-graph").exists());
 
     let git = |args: &[&str]| Command::new("git").arg("--git-dir").arg(site.repo()).args(args).output().unwrap();
     for oid in &dropped {
