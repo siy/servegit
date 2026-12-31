@@ -6,16 +6,20 @@ a `--work` of its own. `servegit-runner.py --help` has every option and what the
 
 ## Set-up
 
-A build user, a key and a token for a machine that builds trials and checks of pull requests:
+A build user, a key and a token for a machine that builds trials and checks of pull requests. As root, logged in to the
+server as an admin (`sg auth login`), with `servegit-runner.py` copied to `/usr/local/bin`:
 
 ```sh
 useradd --system --create-home --shell /usr/sbin/nologin build1
 
-ssh-keygen -q -t ed25519 -N "" -f /etc/servegit-runner/key      # root's own, mode 0600
+mkdir -m 700 /etc/servegit-runner
+ssh-keygen -q -t ed25519 -N "" -f /etc/servegit-runner/key
 sg principal create builder1 --kind service
-sg repo add-member builder1 --role ci_worker
 sg principal add-key builder1 --title builder1 --file /etc/servegit-runner/key.pub
-sg principal mint-token builder1 --token-name builder1 --scopes ci:worker   # into /etc/servegit-runner/token, mode 0600
+sg repo add-member builder1 --role ci_worker -R default/demo
+sg --json principal mint-token builder1 --token-name builder1 --scopes ci:worker \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' > /etc/servegit-runner/token
+ssh-keyscan -p 2222 127.0.0.1 >> ~/.ssh/known_hosts      # compare it with the server's key
 
 servegit-runner.py --server http://127.0.0.1:8080 --git ssh://git@127.0.0.1:2222 \
     --token-file /etc/servegit-runner/token --ssh-key /etc/servegit-runner/key \
@@ -23,7 +27,7 @@ servegit-runner.py --server http://127.0.0.1:8080 --git ssh://git@127.0.0.1:2222
 ```
 
 The runner is started by root, the builds are not. Root's `known_hosts` has to know the server, or `$GIT_SSH_COMMAND`
-says how to check it.
+says how to check it. On the server, `ssh-keygen -lf <data_dir>/ssh_host_ed25519_key` prints its key.
 
 ## What a build can do, and what it cannot
 
@@ -105,7 +109,7 @@ even of the very same commit, does not stand in for it.
 
 | | the present job | exit code |
 |---|---|---|
-| `SIGTERM`, `SIGINT` | the build is stopped, the job goes to another runner | 0 |
+| `SIGTERM`, `SIGINT` | the build is stopped, the job goes to another runner; it counts as one of its attempts | 0 |
 | `SIGUSR1` | ends with its verdict | 0 |
 | `--until 2030-01-31T18:00` | ends with its verdict | 0 |
 
