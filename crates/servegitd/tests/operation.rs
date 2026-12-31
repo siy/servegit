@@ -721,3 +721,65 @@ async fn a_mirror_follows_and_holds_nothing_up_while_it_is_away() {
         assert!(!text.is_empty() && !text.contains("hunter2"), "{text}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_nightly_repack_drops_no_object_and_pushes_go_on() {
+    let mut site = Site::start(QUICK).await;
+    let git = |args: &[&str]| Command::new("git").arg("--git-dir").arg(site.repo()).args(args).output().unwrap();
+    // Two commits that no ref but a row names, one in a pack and one loose.
+    let mut dropped = Vec::new();
+    ok(site.push("HEAD:refs/heads/topic"));
+    site.call(Method::POST, "/repos/default/app/pulls", new_pull("topic")).await;
+    ok(git(&["repack", "-q", "-a", "-d"]));
+    for text in ["again", "and again"] {
+        dropped.push(ok(site.git(&["rev-parse", "HEAD"])));
+        ok(site.git(&["commit", "-q", "--amend", "-m", text]));
+        ok(site.push("+HEAD:refs/heads/topic"));
+    }
+    let db = rusqlite::Connection::open(site.path("data/servegit.db")).unwrap();
+    let reachable = ok(git(&["rev-list", "--all"]));
+    for oid in &dropped {
+        let rows: i64 = db.query_row("SELECT count(*) FROM pr_head_history WHERE head_oid = ?1", [oid], |r| r.get(0)).unwrap();
+        assert!(rows == 1 && !reachable.contains(oid.as_str()), "{oid}");
+    }
+    drop(db);
+    let logs = site.path("data/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    for (name, days) in [("8.log", 31), ("9.log", 29)] {
+        let file = std::fs::File::create(logs.join(name)).unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(days * 24 * 3600)).unwrap();
+    }
+
+    site.slow_git("repack", 5);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    // A little ahead: the hour may end while the server starts.
+    let hour = (now + 5) / 3600 % 24;
+    site.restart_with(&format!("repack_hour_utc = {hour}\n")).await;
+    let packed = site.repo().join("packed-refs");
+    let start = Instant::now();
+    while !std::fs::read_to_string(&packed).is_ok_and(|refs| refs.contains("refs/heads/topic")) {
+        assert!(start.elapsed() < Duration::from_secs(90), "{}", site.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // The repack runs. A backup waits for its end, a push does not wait for either.
+    let archive = site.path("backup.tar");
+    let pushing = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        site.commit("during");
+        ok(site.push("HEAD:refs/heads/during"));
+        assert!(!site.log().contains("repacked"), "{}", site.log());
+    };
+    tokio::join!(site.save(&archive), pushing);
+    assert!(site.log().contains("repacked"), "{}", site.log());
+
+    let git = |args: &[&str]| Command::new("git").arg("--git-dir").arg(site.repo()).args(args).output().unwrap();
+    for oid in &dropped {
+        ok(git(&["cat-file", "-e", oid]));
+    }
+    ok(git(&["fsck", "--full"]));
+    let count = ok(git(&["count-objects", "-v"]));
+    assert!(count.starts_with("count: 0\n"), "{count}");
+    assert!(site.refs().contains("refs/heads/during"));
+    assert!(!logs.join("8.log").exists() && logs.join("9.log").exists());
+}

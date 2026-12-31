@@ -12,6 +12,7 @@ pub mod issues;
 pub mod merge;
 pub mod mirror;
 pub mod queue;
+pub mod repack;
 pub mod service;
 pub mod ssh;
 pub mod stacks_approvals;
@@ -120,6 +121,7 @@ pub async fn start_server(config: ServerConfig) -> AppResult<RunningServer> {
     });
 
     let mut tasks = vec![hook_task, http_task, ssh_task, rec_task, queue_task];
+    tasks.push(tokio::spawn(repack::run(state.clone())));
     for (repo, address) in config.mirrors {
         tasks.push(tokio::spawn(mirror::run(state.clone(), repo, address)));
     }

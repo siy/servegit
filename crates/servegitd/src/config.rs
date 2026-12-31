@@ -35,6 +35,9 @@ pub struct ServerConfig {
     pub idempotency_ttl_secs: u64,
     #[serde(default)]
     pub hook_binary: Option<PathBuf>,
+    /// The hour of the day, UTC, in which the repositories are repacked.
+    #[serde(default = "default_repack_hour_utc")]
+    pub repack_hour_utc: u8,
     /// `"<org>/<name>" = "<address>"`: the branches of this repository are kept the same there.
     #[serde(default)]
     pub mirrors: BTreeMap<String, MirrorAddress>,
@@ -67,6 +70,9 @@ fn default_git_timeout_secs() -> u64 {
 fn default_idempotency_ttl_secs() -> u64 {
     86_400
 }
+fn default_repack_hour_utc() -> u8 {
+    3
+}
 
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -81,6 +87,7 @@ impl Default for ServerConfig {
             git_timeout_secs: default_git_timeout_secs(),
             idempotency_ttl_secs: default_idempotency_ttl_secs(),
             hook_binary: None,
+            repack_hour_utc: default_repack_hour_utc(),
             mirrors: BTreeMap::new(),
         }
     }
@@ -114,6 +121,9 @@ impl ServerConfig {
         }
         servegit_core::validate_slug(&cfg.default_org)
             .map_err(|e| format!("invalid default_org: {e}"))?;
+        if cfg.repack_hour_utc > 23 {
+            return Err("repack_hour_utc is an hour from 0 to 23".into());
+        }
         for (repo, address) in &cfg.mirrors {
             let named = repo.split_once('/').is_some_and(|(org, name)| {
                 servegit_core::validate_slug(org).is_ok() && servegit_core::validate_slug(name).is_ok()
