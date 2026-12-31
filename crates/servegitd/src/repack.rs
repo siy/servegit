@@ -1,7 +1,12 @@
-//! Once a night: the loose refs into one file, the loose objects and small packs into bigger ones.
+//! Once a night: the loose refs into one file, the loose objects and small packs into bigger ones,
+//! and the graph of the commits anew.
 //!
 //! No object is dropped, also none that only a row of the database names. The gate is not taken:
 //! git keeps readers and pushes right during a repack, and so they go on.
+//!
+//! Power cut: git forces the new pack and its index to the disk before it removes what they replace,
+//! but not their names in the folder, and it has no setting for that. The file system must keep the
+//! order of the two, as one with a single journal (ext4, XFS) does.
 
 use crate::error::{AppError, AppResult};
 use crate::git;
@@ -39,8 +44,12 @@ async fn night(state: &AppState) -> AppResult<()> {
         let name = format!("{}/{}", repo.org, repo.name);
         // What a repack that was cut off left behind.
         remove_old(&path.join("objects/pack"), DAY, |f| f.starts_with("tmp_") || f.starts_with(".tmp-"));
-        // The graph of an import knows no later commit; every push is quicker with one (see import.rs).
-        for args in [&["pack-refs", "--all"][..], &["repack", "-q", "-d", "--geometric=2"], &["commit-graph", "write", "--reachable"]] {
+        // The graph, as the import writes it: it keeps the record of a push quick in a repository of many refs.
+        for args in [
+            &["pack-refs", "--all"][..],
+            &["repack", "-q", "-d", "--geometric=2"],
+            &["commit-graph", "write", "--reachable"],
+        ] {
             if let Err(e) = git_as_group(&path, args).await {
                 tracing::warn!(repo = name, "git {} failed: {e}", args[0]);
             }

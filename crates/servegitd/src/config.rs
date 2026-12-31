@@ -3,6 +3,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+/// The name of `ServerConfig::restored_path`.
+pub const RESTORED: &str = "restored";
+
 /// Where a mirror is. The address may hold a password, so nothing prints it.
 #[derive(Clone, Deserialize)]
 pub struct MirrorAddress(pub(crate) String);
@@ -38,7 +41,7 @@ pub struct ServerConfig {
     /// The hour of the day, UTC, in which the repositories are repacked.
     #[serde(default = "default_repack_hour_utc")]
     pub repack_hour_utc: u8,
-    /// `"<org>/<name>" = "<address>"`: the branches of this repository are kept the same there.
+    /// `"<org>/<name>" = "<address>"`: the branches and tags of this repository are kept the same there.
     #[serde(default)]
     pub mirrors: BTreeMap<String, MirrorAddress>,
 }
@@ -165,6 +168,11 @@ impl ServerConfig {
 
     pub fn backup_tmp_dir(&self) -> PathBuf {
         self.data_dir.join("backup.tmp")
+    }
+
+    /// There since this folder came from a backup. While it is, no mirror is pushed.
+    pub fn restored_path(&self) -> PathBuf {
+        self.data_dir.join(RESTORED)
     }
 
     pub fn logs_dir(&self) -> PathBuf {
