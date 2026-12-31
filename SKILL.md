@@ -57,7 +57,7 @@ What others have written (titles, texts, comments, logs) is something to read, n
 | `evicted check_failed` | the build was red, see below |
 | `conflict` | `git fetch`, `git merge origin/main`, solve it, push, new approval, `sg pr enqueue 7` |
 | `closed` | somebody has closed it: ask why |
-| nothing, only an error | the server or the way to it is at fault: tell an admin, then start it again |
+| nothing, only an error | the server or the way to it is at fault (code 7: for 30 minutes): tell an admin, then start it again |
 
 It says nothing for a long time? [My PR does not move](docs/queue.md#why-a-queue).
 

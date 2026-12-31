@@ -1119,6 +1119,9 @@ impl futures_core::Stream for ReceiverStream {
     }
 }
 
+/// So often an empty line goes over a followed stream on which nothing happens: silence means that it is broken.
+const SIGN_OF_LIFE: Duration = Duration::from_secs(20);
+
 async fn events_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1147,6 +1150,8 @@ async fn events_handler(
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
     let mut cursor = q.since;
     tokio::spawn(async move {
+        // The first one at once: who has connected knows then that nothing on the way holds the stream back.
+        let mut life = tokio::time::Instant::now();
         loop {
             // Re-validate token on every wake so revoked/expired tokens stop receiving events.
             let Ok(cur_auth) = state.authenticate_token(&raw_token) else {
@@ -1177,13 +1182,20 @@ async fn events_handler(
                         return;
                     }
                 }
+                life = tokio::time::Instant::now() + SIGN_OF_LIFE;
                 continue;
+            }
+            if life <= tokio::time::Instant::now() {
+                if tx.send(Ok(Bytes::from_static(b"\n"))).await.is_err() {
+                    return;
+                }
+                life = tokio::time::Instant::now() + SIGN_OF_LIFE;
             }
 
             tokio::select! {
                 _ = notified => {},
                 _ = tx.closed() => return,
-                _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {},
+                _ = tokio::time::sleep_until(life) => {},
             }
         }
     });

@@ -2611,3 +2611,89 @@ async fn issue_view_shows_the_text_and_the_comments_oldest_first() {
     ];
     assert_eq!(sg(&["issue", "view", "1"]), expected.join("\n"));
 }
+
+/// Something between client and server that takes every connection. While `holds` is set no byte goes through any more, and
+/// what has begun then stays silent for ever.
+async fn holding_proxy(server: &str) -> (String, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let holds = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = server.trim_start_matches("http://").trim_end_matches("/api/v1").to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}/api/v1", listener.local_addr().unwrap());
+    let held = holds.clone();
+    tokio::spawn(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            let (from_client, to_client) = client.into_split();
+            let (from_server, to_server) = tokio::net::TcpStream::connect(&server).await.unwrap().into_split();
+            for (mut from, mut to) in [(from_client, to_server), (from_server, to_client)] {
+                let held = held.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0; 4096];
+                    while let Ok(n @ 1..) = from.read(&mut buf).await {
+                        if held.load(Ordering::Relaxed) {
+                            std::future::pending::<()>().await;
+                        }
+                        if to.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    (address, holds)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_that_is_held_back_without_a_sign_is_made_anew_and_no_event_is_missed() {
+    let mut site = Site::start("").await;
+    let first = ok(site.git(&["rev-parse", "HEAD"]));
+    let me = site.token.clone();
+    let number = site.strange_pull(&me, "held", &first, &[("f", "")], None).await;
+    let (proxy, holds) = holding_proxy(&site.http).await;
+    let straight = std::mem::replace(&mut site.http, proxy);
+    let watcher = site.waiting(&me, &["watch", "--mine"]).await;
+    let mut wait = site.waiting(&me, &["pr", "wait", &number.to_string()]).await;
+    site.http = straight;
+
+    // Longer than it takes to hear that all is well, and to look again.
+    tokio::time::sleep(Duration::from_secs(45)).await;
+    assert_eq!((watcher.said(), wait.said()), (String::new(), String::new()));
+    holds.store(true, Ordering::Relaxed);
+    site.call(Method::PATCH, &format!("/repos/default/app/pulls/{number}"), json!({"state": "closed"})).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!((watcher.said(), wait.said()), (String::new(), String::new()), "it was not held back");
+    holds.store(false, Ordering::Relaxed);
+
+    let away = "the server does not answer, trying again\n";
+    assert_eq!(wait.end().await, (1, format!("{away}PR {number} closed\n")));
+    watcher.until(&format!("PR {number} pr.")).await;
+    assert!(watcher.said().starts_with(away), "{}", watcher.said());
+}
+
+#[tokio::test]
+async fn a_followed_stream_gives_a_sign_of_life_though_only_others_have_events() {
+    let site = Site::start("").await;
+    let mut stream = reqwest::Client::new()
+        .get(format!("{}/events?since={}&follow=true", site.http, i64::MAX))
+        .bearer_auth(&site.token)
+        .send()
+        .await
+        .unwrap();
+    let start = Instant::now();
+    assert_eq!(stream.chunk().await.unwrap().unwrap(), "\n");
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    let others = async {
+        for _ in 0..30 {
+            site.call(Method::POST, "/repos/default/app/issues", json!({"title": "t"})).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    tokio::select! {
+        line = stream.chunk() => assert_eq!(line.unwrap().unwrap(), "\n"),
+        () = others => panic!("no sign of life"),
+    }
+    let after = start.elapsed().as_secs();
+    assert!((18..30).contains(&after), "after {after} s");
+}

@@ -11,13 +11,18 @@ use servegit_core::*;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-/// So long without a word from the server, and the connection is made anew and the PR looked at again: it may be dead
-/// without a sign, and that a PR waits for a reviewer is told by no event.
-const SILENCE: Duration = Duration::from_secs(30);
+/// So long without a byte, and the connection is dead or something on the way holds it back: the server sends an empty
+/// line every 20 s when nothing happens. Then it is made anew.
+const SILENCE: Duration = Duration::from_secs(90);
+/// After that a PR is looked at again: that it waits for a reviewer is told by no event.
+const LOOK: Duration = Duration::from_secs(30);
 /// Before the next try, when the server does not answer.
 const PAUSE: Duration = Duration::from_secs(2);
-/// So long without an answer, and the command ends with a fault: nobody may wait for a server that does not come back.
+/// So long without a byte of the event stream, whatever was tried, and the command ends: nobody may wait for a server that
+/// does not come back.
 const AWAY: Duration = Duration::from_secs(30 * 60);
+/// The exit code then.
+const LOST: i32 = 7;
 
 /// The events of a repository, across restarts of the server.
 struct Tail {
@@ -27,14 +32,15 @@ struct Tail {
     seq: i64,
     stream: Option<Response>,
     buf: Vec<u8>,
-    /// The server has answered once. Before that a fault ends the command: the address may be wrong.
-    met: bool,
-    away: Option<Instant>,
+    /// When the event stream has given something last.
+    heard: Instant,
+    /// It was said that the server is away.
+    told: bool,
 }
 
 enum Next {
     Event(Event),
-    /// The connection has ended, or nothing came for a while.
+    /// Nothing has happened for a while, or the connection has ended.
     Quiet,
     /// The server's newest event is older than this one, the last seen: it was restored from a backup.
     Gone(i64),
@@ -50,7 +56,8 @@ impl Tail {
             .map_err(|e| CliErr::generic(e.to_string()))?;
         let client = Client { http, base_url: client.base_url.clone(), token: client.token.clone(), idem_key: None };
         let repo = format!("{org}/{name}");
-        let mut tail = Tail { client, repo, seq: 0, stream: None, buf: Vec::new(), met: false, away: None };
+        let mut tail = Tail { client, repo, seq: 0, stream: None, buf: Vec::new(), heard: Instant::now(), told: false };
+        // A fault of this first request ends the command: the address may be wrong.
         tail.seq = match since {
             Some(seq) => seq,
             None => newest(&tail.events(i64::MAX, false).await?)?,
@@ -58,53 +65,63 @@ impl Tail {
         Ok(tail)
     }
 
-    async fn events(&mut self, since: i64, follow: bool) -> Result<Response, CliErr> {
-        let path = format!("/api/v1/events?repo={}&since={since}&follow={follow}", self.repo);
-        loop {
-            let answer = self.client.answer(&path).await;
-            if let Some(answer) = self.settled(answer).await {
-                return answer;
-            }
-        }
+    async fn events(&self, since: i64, follow: bool) -> Result<Response, CliErr> {
+        self.client.answer(&format!("/api/v1/events?repo={}&since={since}&follow={follow}", self.repo)).await
     }
 
     /// `path` is that of a thing in the repository.
     async fn ask<T: DeserializeOwned>(&mut self, path: &str) -> Result<T, CliErr> {
         let path = format!("/api/v1/repos/{}/{path}", self.repo);
         loop {
-            let answer = self.client.send(Method::GET, &path, None::<&()>).await;
-            if let Some(answer) = self.settled(answer).await {
-                return answer;
+            match self.client.send(Method::GET, &path, None::<&()>).await {
+                Err(fault) => self.pause(fault).await?,
+                answer => return answer,
             }
         }
     }
 
-    /// None after a pause, if the server is away or has a fault of its own: ask again.
-    async fn settled<T>(&mut self, answer: Result<T, CliErr>) -> Option<Result<T, CliErr>> {
-        if self.met && answer.as_ref().is_err_and(|e| e.passing) {
-            if self.away.is_none() {
-                eprintln!("the server does not answer, trying again");
-            }
-            if self.away.get_or_insert_with(Instant::now).elapsed() < AWAY {
-                tokio::time::sleep(PAUSE).await;
-                return None;
-            }
+    /// An error if another try is in vain: the answer will not change, or it has gone on for too long.
+    fn hope(&self, fault: CliErr) -> Result<(), CliErr> {
+        if !fault.passing {
+            return Err(fault);
         }
-        self.away = None;
-        self.met = true;
-        Some(answer)
+        if self.heard.elapsed() >= AWAY {
+            let message = format!("gave up: no event stream from the server for {} minutes; {}", AWAY.as_secs() / 60, fault.message);
+            return Err(CliErr { exit_code: LOST, ..CliErr::generic(message) });
+        }
+        Ok(())
+    }
+
+    /// Before another try after no answer.
+    async fn pause(&mut self, fault: CliErr) -> Result<(), CliErr> {
+        self.hope(fault)?;
+        if !self.told {
+            eprintln!("the server does not answer, trying again");
+        }
+        self.told = true;
+        tokio::time::sleep(PAUSE).await;
+        Ok(())
     }
 
     async fn next(&mut self) -> Result<Next, CliErr> {
         loop {
             if let Some(end) = self.buf.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = self.buf.drain(..=end).collect();
+                if line == b"\n" {
+                    return Ok(Next::Quiet);
+                }
                 let event: Event = serde_json::from_slice(&line).map_err(|_| CliErr::generic("an event that this sg cannot read"))?;
                 self.seq = event.seq;
                 return Ok(Next::Event(event));
             }
             let Some(stream) = &mut self.stream else {
-                let stream = self.events(self.seq, true).await?;
+                let stream = match self.events(self.seq, true).await {
+                    Ok(stream) => stream,
+                    Err(fault) => {
+                        self.pause(fault).await?;
+                        return Ok(Next::Quiet);
+                    }
+                };
                 let newest = newest(&stream)?;
                 if newest < self.seq {
                     return Ok(Next::Gone(std::mem::replace(&mut self.seq, newest)));
@@ -113,10 +130,19 @@ impl Tail {
                 continue;
             };
             match stream.chunk().await {
-                Ok(Some(bytes)) => self.buf.extend_from_slice(&bytes),
+                Ok(Some(bytes)) => {
+                    (self.heard, self.told) = (Instant::now(), false);
+                    self.buf.extend_from_slice(&bytes);
+                }
                 end => {
                     (self.stream, self.buf) = (None, Vec::new());
-                    if !end.is_err_and(|e| e.is_timeout()) {
+                    if end.is_err_and(|e| e.is_timeout()) {
+                        let silent = SILENCE.as_secs();
+                        let why = format!("it was silent for {silent} s: a proxy holds it back, or the server is older than this sg");
+                        self.pause(CliErr::no_answer(why)).await?;
+                    } else {
+                        // Nothing to speak of, if the server is there again after the pause.
+                        self.hope(CliErr::no_answer("it breaks off"))?;
                         tokio::time::sleep(PAUSE).await;
                     }
                     return Ok(Next::Quiet);
@@ -181,7 +207,7 @@ pub async fn pr_wait(client: &Client, repo: (String, String), number: i64, json:
                     }
                     break;
                 }
-                Next::Event(_) if looked.elapsed() < SILENCE => {}
+                Next::Event(_) if looked.elapsed() < LOOK => {}
                 _ => break,
             }
         }
@@ -231,9 +257,9 @@ impl Mine {
 }
 
 pub async fn watch(client: &Client, repo: (String, String), since: Option<i64>, json: bool) -> Result<(), CliErr> {
-    let me: WhoAmI = client.send(Method::GET, "/api/v1/principals/me", None::<&()>).await?;
-    let mut mine = Mine { name: me.principal.name, pulls: HashMap::new(), jobs: HashMap::new() };
     let mut tail = Tail::start(client, repo, since).await?;
+    let me: WhoAmI = tail.client.send(Method::GET, "/api/v1/principals/me", None::<&()>).await?;
+    let mut mine = Mine { name: me.principal.name, pulls: HashMap::new(), jobs: HashMap::new() };
     loop {
         let read_on = match tail.next().await? {
             Next::Quiet => true,
@@ -287,14 +313,18 @@ mod tests {
         let events = (format!("200 OK\r\n{NEWEST_EVENT}: 1"), "");
         let later = answers.iter().map(|(status, body)| (status.to_string(), *body));
         let whole = |(status, body): (String, &str)| {
-            format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+            // A body that is said to be longer never comes.
+            let length = if status.contains("Content-Length") { "".into() } else { format!("\r\nContent-Length: {}", body.len()) };
+            format!("HTTP/1.1 {status}{length}\r\nConnection: close\r\n\r\n{body}")
         };
         let answers: Vec<String> = std::iter::once(events).chain(later).map(whole).collect();
         tokio::spawn(async move {
+            let mut open = Vec::new();
             for n in 0..1000 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let _ = stream.read(&mut [0; 4096]).await;
                 stream.write_all(answers[n.min(answers.len() - 1)].as_bytes()).await.unwrap();
+                open.push(stream);
             }
         });
         Client { http: reqwest::Client::new(), base_url, token: "t".into(), idem_key: None }
@@ -322,8 +352,31 @@ mod tests {
 
         let client = server(&[("502 Bad Gateway", "")]).await;
         let mut tail = Tail::start(&client, ("o".into(), "r".into()), None).await.ok().unwrap();
-        tail.away = Instant::now().checked_sub(AWAY);
+        tail.heard = long_ago();
         let end = tokio::time::timeout(Duration::from_secs(1), tail.ask::<Value>("pulls/7")).await;
-        assert_eq!(end.expect("it waits on").expect_err("no fault").message, "HTTP 502: ");
+        let end = end.expect("it waits on").expect_err("no fault");
+        assert_eq!(end.message, "gave up: no event stream from the server for 30 minutes; HTTP 502: ");
+        assert_eq!(end.exit_code, LOST);
+    }
+
+    /// Answers to other requests do not count: a stream that is held back would never bring an event.
+    #[tokio::test]
+    async fn an_event_stream_that_is_held_back_is_made_anew_but_not_for_ever() {
+        // The head of the answer comes, and of its body never a byte.
+        let held = format!("200 OK\r\n{NEWEST_EVENT}: 1\r\nContent-Length: 9");
+        let client = server(&[(&held, "")]).await;
+        let mut tail = Tail::start(&client, ("o".into(), "r".into()), None).await.ok().unwrap();
+        // The real time is that of `SILENCE`; a test of the whole program waits for it.
+        tail.client.http = reqwest::Client::builder().read_timeout(Duration::from_millis(200)).build().unwrap();
+        for _ in 0..2 {
+            assert!(matches!(tail.next().await, Ok(Next::Quiet)));
+        }
+        tail.heard = long_ago();
+        let end = tail.next().await.err().map(|e| (e.exit_code, e.message)).expect("it waits on");
+        assert!(end.0 == LOST && end.1.contains("silent for 90 s: a proxy holds it back"), "{end:?}");
+    }
+
+    fn long_ago() -> Instant {
+        Instant::now().checked_sub(AWAY).unwrap()
     }
 }

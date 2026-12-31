@@ -110,8 +110,8 @@ enum Commands {
     /// Run on, and print one short line for each event about your own pull requests and jobs
     ///
     /// Lines hold only numbers, words of servegit and commit ids: `<seq> PR <n> <event> ...` or `<seq> job <id> <event> ...`.
-    /// It connects again by itself, for up to 30 minutes, and goes on after the last event it has seen. A queue build is yours if one of your
-    /// pull requests is in it.
+    /// It connects again by itself and goes on after the last event it has seen; after 30 minutes in vain it ends with 7.
+    /// A queue build is yours if one of your pull requests is in it.
     Watch {
         /// Has to be there: only what is about you
         #[arg(long, required = true)]
@@ -278,7 +278,8 @@ enum PrCmd {
     /// Prints one line and ends with 0 when it is merged, with 1 when it was evicted from the queue, is in conflict, was
     /// closed, or needs a reviewer, its author or an admin. A PR that was never put in the queue is waited for too.
     /// It looks when an event of the PR comes, and by itself every 30 s: no event tells that somebody is needed.
-    /// There is no time limit, and a restart of the server does not end it; only 30 minutes without an answer do.
+    /// There is no time limit, and a restart of the server does not end it; after 30 minutes
+    /// without the event stream it ends with 7.
     Wait {
         number: i64,
     },

@@ -164,12 +164,13 @@ exit code 0 for `merged`, 1 for `evicted`, `conflict`, `closed` and `needs_actio
 `admin`; within half a minute, because no event tells it). What was so before the call ends it at once. So while a review is
 awaited it is no help, but `sg watch --mine` is: it runs on, with a line for each event about your own PRs and jobs in this
 repository, `pr.approved` too. A build of the queue is yours if one of your PRs is in it. Neither has a time limit. Both
-connect again when the server was away, and go on after the last event seen; only the first call has to reach it. They end
-with a fault, which stands on stderr and not in the line, when the server has not answered for 30 minutes, and at once when
-the answer is one that waiting does not change, such as a 401 or 404 of a proxy. If the server was restored from a backup
-and is behind the last event seen, `watch` says so and goes on from now. If it has already come past that number again,
-nothing tells it, and the events up to there are missing. The lines hold only numbers, words of servegit and commit ids,
-never a title, a branch name, a comment or a log.
+connect again when the server was away, and go on after the last event seen; only the first call has to reach it. A
+connection on which nothing at all comes for 90 s, not even the server's sign of life, is made anew. When the event stream
+has brought nothing for 30 minutes in spite of that, they end with exit code 7. When the answer is one that waiting does not
+change, such as a 401 or 404 of a proxy, they end at once, with the exit code of that fault. Both faults stand on stderr,
+and no line is printed. If the server was restored from a backup and is behind the last event seen, `watch` says so and goes
+on from now. If it has already come past that number again, nothing tells it, and the events up to there are missing. The
+lines hold only numbers, words of servegit and commit ids, never a title, a branch name, a comment or a log.
 
 ```
 $ sg pr enqueue 7 && sg pr wait 7
