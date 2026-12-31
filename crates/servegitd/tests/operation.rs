@@ -209,11 +209,11 @@ impl Site {
 
     /// The server's `git update-ref` takes `secs` seconds from now on.
     fn slow_ref_updates(&self, secs: u32) {
-        self.slow_git("update-ref", secs);
+        self.slow_git("update-ref", &secs.to_string());
     }
 
     /// The server's `git <command>` begins `secs` seconds late from now on.
-    fn slow_git(&self, command: &str, secs: u32) {
+    fn slow_git(&self, command: &str, secs: &str) {
         let git = ok(Command::new("sh").args(["-c", "command -v git"]).output().unwrap());
         let file = self.path("bin/git");
         std::fs::write(
@@ -694,7 +694,7 @@ async fn a_mirror_follows_and_holds_nothing_up_while_it_is_away() {
     assert!(!branches_of(&mirror).contains("before"));
 
     // Away for a minute, and the push to it hangs all that time.
-    site.slow_git("push", 60);
+    site.slow_git("push", "60");
     std::fs::rename(&mirror, &away).unwrap();
     let start = Instant::now();
     ok(site.push(":refs/heads/one"));
@@ -760,16 +760,19 @@ async fn the_nightly_repack_drops_no_object_and_pushes_go_on() {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     // A little ahead: the hour may end while the server starts.
     let hour = (now + 5) / 3600 % 24;
-    site.slow_git("repack", 77);
+    // Of this run only: a red run can leave its processes behind.
+    let (long, short) = (format!("77.{}", std::process::id()), format!("8.{}", std::process::id()));
+    let (long_runs, short_runs) = (format!("sleep {long}"), format!("sleep {short}"));
+    site.slow_git("repack", &long);
     site.restart_with(&format!("repack_hour_utc = {hour}\n")).await;
-    repack_runs("sleep 77", &site).await;
+    repack_runs(&long_runs, &site).await;
     assert!(std::fs::read_to_string(site.repo().join("packed-refs")).unwrap().contains("refs/heads/topic"));
 
     // A stop ends it with all its processes: a git left alone would keep the next start from beginning.
-    site.slow_git("repack", 8);
+    site.slow_git("repack", &short);
     site.restart_with("").await;
-    assert_eq!(processes("sleep 77"), 0);
-    repack_runs("sleep 8", &site).await;
+    assert_eq!(processes(&long_runs), 0);
+    repack_runs(&short_runs, &site).await;
 
     // The repack runs. A backup waits for its end, a push does not wait for either.
     let archive = site.path("backup.tar");
