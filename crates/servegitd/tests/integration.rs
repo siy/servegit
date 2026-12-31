@@ -1957,3 +1957,20 @@ async fn the_prs_of_a_dead_group_go_on() {
         assert_eq!(h.server.state.get_pr_row(built.repo_id, pr).unwrap().state, PrState::Merged);
     }
 }
+
+/// A machine that is always at fault costs a PR its place after three attempts; it does not hold the queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_broken_machine_does_not_hold_the_queue_for_ever() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    let pr = h.ready_pr(&a, &b, "one").await;
+    for attempt in 1..=3 {
+        let claimed = h.claim("demo", &runner).await;
+        assert_eq!(claimed.job.attempt, attempt);
+        let fault = json!({ "worker_id": "w1", "lease_token": claimed.lease_token, "outcome": "infra_error", "first_error": "disk full" });
+        h.ok("POST", &format!("jobs/{}/report", claimed.job.id), &runner, fault).await;
+    }
+    let status = h.queue_pass("demo").await;
+    assert!(status.active_batches.is_empty() && status.entries.iter().all(|e| e.pr_number != pr), "{status:?}");
+}
