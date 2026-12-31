@@ -229,10 +229,10 @@ pub fn remove(now: bool) -> Result<(), CliErr> {
         }
     }
     println!(
-        "Removed: {}\nLeft: {}, and what the runners wrote into the journal\n\
+        "Removed: {}\nLeft: {}; and what the runners wrote into the journal\n\
         Its login is valid until sg server retire, or as an admin of the server: sg principal disable {}",
         removed.join(", "),
-        left.join(", "),
+        left.join("; "),
         name.as_deref().unwrap_or("NAME")
     );
     Ok(())

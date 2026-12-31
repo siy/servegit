@@ -41,10 +41,9 @@ release for the builder: `--program FILE`.
 | `is there already, with` and a name | a folder of the runner holds what is of somebody else: move that away. An empty disk may be mounted there |
 | `git is not installed` | install git and the client of ssh |
 
-If your terminal closes while `add` runs, type the same line again. If you do not want the builder any more, or it happened
-while the access was copied: `sg server retire ops@build1.example.org` makes its login void. Until then that is valid, and
-its token may lie in `servegit-access-*` in `$TMPDIR` or `/tmp` here and in `~/servegit.*` there. After it these folders
-are worth nothing: delete them.
+If your terminal closes while `add` copies the access, a valid login remains, and its token lies in `servegit-access-*` in
+`$TMPDIR` or `/tmp` here and in `~/servegit.*` there. `sg server retire ops@build1.example.org` makes the login void. Then
+these folders are worth nothing: delete them, and type the first line again if you want the builder.
 
 Why does a builder take no work? `sg server list` says what it may take and when it was last heard, `sg job list` whether
 there is work of that kind, and `journalctl -fu 'servegit-runner@*'` on the builder what its runners do. And however many
