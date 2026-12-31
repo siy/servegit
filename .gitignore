@@ -1,5 +1,6 @@
 /target
 /servegit-data
+/runner1
 *.db
 *.db-wal
 *.db-shm

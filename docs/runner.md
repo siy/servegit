@@ -1,30 +1,29 @@
 # The runner
 
-`runner/servegit-runner.py` claims a job, checks its commit out, runs one command on it and reports the verdict. It is
-one file, needs Linux, Python 3 and git, and builds one job at a time: start as many as the machine can bear, each with
-a `--work` of its own. `servegit-runner.py --help` has every option and what the command is told.
+The runner claims a job, checks its commit out, runs one command on it and reports the verdict. It is one file, needs
+Linux, Python 3 and git, and builds one job at a time: start as many as the machine can bear, each with a `--work` of its
+own. `sg runner add` writes it out; in the source it is `runner/servegit-runner.py`. `--help` has every option and what
+the command is told.
 
 ## Set-up
 
-A build user, a key and a token for a machine that builds trials and checks of pull requests. As root, logged in to the
-server as an admin (`sg auth login`), with `servegit-runner.py` copied to `/usr/local/bin`:
+For a machine that builds trials and checks of pull requests. As root, logged in to the server as an admin
+(`sg auth login`):
 
 ```sh
 useradd --system --create-home --shell /usr/sbin/nologin build1
-
-mkdir -m 700 /etc/servegit-runner
-ssh-keygen -q -t ed25519 -N "" -f /etc/servegit-runner/key
-sg principal create builder1 --kind service
-sg principal add-key builder1 --title builder1 --file /etc/servegit-runner/key.pub
-sg repo add-member builder1 --role ci_worker -R default/demo
-sg --json principal mint-token builder1 --token-name builder1 --scopes ci:worker \
-    | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' > /etc/servegit-runner/token
+sg runner add builder1 /etc/servegit-runner --for trials -R default/demo
 ssh-keyscan -p 2222 127.0.0.1 >> ~/.ssh/known_hosts      # compare it with the server's key
 
-servegit-runner.py --server http://127.0.0.1:8080 --git ssh://git@127.0.0.1:2222 \
+python3 /etc/servegit-runner/servegit-runner.py --server http://127.0.0.1:8080 --git ssh://git@127.0.0.1:2222 \
     --token-file /etc/servegit-runner/token --ssh-key /etc/servegit-runner/key \
     --work /var/lib/servegit-runner/1 --build-user build1 -- sh ci/build.sh
 ```
+
+`sg runner add` makes a login with the role `ci_worker` in that one repository, a key and a token, and writes them with the
+runner into a new folder that only you can read. The token is shown nowhere. `--for trials` lets it claim `trial` and
+`pr_check`, `--for queue` only `queue_stage`; no runner gets both this way, because whoever runs unlanded code must not
+hold a token whose word lets a change land.
 
 The runner is started by root, the builds are not. Root's `known_hosts` has to know the server, or `$GIT_SSH_COMMAND`
 says how to check it. On the server, `ssh-keygen -lf <data_dir>/ssh_host_ed25519_key` prints its key.
@@ -96,10 +95,10 @@ runner may build for the queue. The container ends with its build, also when the
 
 ## The merge queue
 
-A token claims `trial` and `pr_check` unless an admin gives it more. The runner of the queue gets its own:
+The runner of the queue is one of its own, with its own build user:
 
 ```sh
-sg principal mint-token queue1 --token-name queue1 --scopes ci:worker --kinds queue_stage
+sg runner add queue1 /etc/servegit-queue --for queue -R default/demo
 ```
 
 The server holds to this whatever the runner asks for, and only the build of a queue stage moves `main`: a green trial,

@@ -30,11 +30,12 @@ stopped:
 
 ```sh
 git clone --mirror https://example.org/demo.git /tmp/demo.git
-servegitd import default/demo /tmp/demo.git
+servegitd import default/demo /tmp/demo.git --approvals 1
 ```
 
 It creates the repository if it is not there and takes all branches and tags; pull request heads (`refs/pull/*`) go to
-`refs/archive/pull/*`. It only fills an empty repository. After an interruption, call it again.
+`refs/archive/pull/*`. It only fills an empty repository. After an interruption, call it again. With `--approvals 1` every
+pull request needs one approval; without it nobody can approve until [the rules](queue.md#approval) are set.
 
 A branch belongs to whoever pushes it first; only the owner and an admin can push to it again or delete it. An imported
 branch belongs to the admins until one of them hands it over with

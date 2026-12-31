@@ -1,3 +1,5 @@
+mod runner;
+
 use clap::{Parser, Subcommand};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -89,6 +91,10 @@ enum Commands {
         #[command(subcommand)]
         cmd: WorkerCmd,
     },
+    Runner {
+        #[command(subcommand)]
+        cmd: RunnerCmd,
+    },
     /// Save the running server, all repositories and its host key, as one tar archive (admin)
     Backup {
         #[arg(long)]
@@ -126,6 +132,12 @@ enum PrincipalCmd {
         kind: String,
         #[arg(long)]
         admin: bool,
+        /// Its public SSH key, a file
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// Its role in the repository of -R: read, ci_worker, write, land, admin
+        #[arg(long)]
+        role: Option<String>,
     },
     AddKey {
         name: String,
@@ -340,6 +352,19 @@ enum JobCmd {
 }
 
 #[derive(Subcommand)]
+enum RunnerCmd {
+    /// Make a login, a key and a token for a new runner of the repository of -R, in a new folder with the runner (admin)
+    Add {
+        name: String,
+        folder: PathBuf,
+        /// queue: builds of the merge queue only. trials: trials and checks of pull requests only. Whoever runs unlanded
+        /// code must not hold a token whose word lets a change land.
+        #[arg(long = "for", value_name = "queue|trials")]
+        purpose: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum WorkerCmd {
     Claim {
         #[arg(long)]
@@ -370,6 +395,14 @@ enum WorkerCmd {
 fn parse_kinds(kinds: Vec<String>) -> Result<Vec<JobKind>, CliErr> {
     let parse = |k: &String| JobKind::parse(k).ok_or_else(|| CliErr::usage(format!("invalid kind '{k}'")));
     kinds.iter().map(parse).collect()
+}
+
+fn parse_role(role: &str) -> Result<RepoRole, CliErr> {
+    RepoRole::parse(role).ok_or_else(|| CliErr::usage("role must be read|ci_worker|write|land|admin"))
+}
+
+fn read_key(file: &std::path::Path) -> Result<String, CliErr> {
+    std::fs::read_to_string(file).map_err(|e| CliErr::usage(format!("failed reading key file {}: {e}", file.display())))
 }
 
 fn ago(ms: i64) -> String {
@@ -409,6 +442,26 @@ impl CliErr {
 }
 
 impl Client {
+    /// For the next request of a command that sends several: an idempotency key belongs to one request.
+    fn step(&self, what: &str) -> Client {
+        Client {
+            http: self.http.clone(),
+            base_url: self.base_url.clone(),
+            token: self.token.clone(),
+            idem_key: self.idem_key.as_ref().map(|k| format!("{k}:{what}")),
+        }
+    }
+
+    async fn add_key(&self, principal: &str, title: String, public_key: String) -> Result<SshKey, CliErr> {
+        let path = format!("/api/v1/principals/{principal}/ssh-keys");
+        self.send(Method::POST, &path, Some(&AddSshKeyRequest { title, public_key })).await
+    }
+
+    async fn set_role(&self, (org, repo): &(String, String), principal: &str, role: RepoRole) -> Result<(), CliErr> {
+        let path = format!("/api/v1/repos/{org}/{repo}/members/{principal}");
+        self.send_empty(Method::PUT, &path, Some(&SetMemberRequest { role })).await
+    }
+
     async fn send<T: serde::de::DeserializeOwned>(
         &self,
         method: Method,
@@ -710,9 +763,15 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
         }
 
         Commands::Principal { cmd } => match cmd {
-            PrincipalCmd::Create { name, kind, admin } => {
+            PrincipalCmd::Create { name, kind, admin, key, role } => {
                 let kind = PrincipalKind::parse(&kind)
                     .ok_or_else(|| CliErr::usage("kind must be user|agent|service"))?;
+                // All that can be wrong here is found before the principal exists.
+                let key = key.as_deref().map(read_key).transpose()?;
+                let role = match role {
+                    Some(role) => Some((resolve_repo(cli.repo.as_deref())?, parse_role(&role)?)),
+                    None => None,
+                };
                 let p: Principal = client
                     .send(
                         Method::POST,
@@ -724,20 +783,19 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                         }),
                     )
                     .await?;
-                print_output(cli.json, &p, || {
-                    format!("Created principal '{}' (id={})", p.name, p.id)
-                });
+                let mut done = format!("Created principal '{}' (id={})", p.name, p.id);
+                if let Some(key) = key {
+                    let k = client.step("key").add_key(&p.name, p.name.clone(), key).await?;
+                    done += &format!("\nAdded SSH key {}", k.fingerprint);
+                }
+                if let Some((repo, role)) = role {
+                    client.step("role").set_role(&repo, &p.name, role).await?;
+                    done += &format!("\nGranted {} on {}/{}", role.as_str(), repo.0, repo.1);
+                }
+                print_output(cli.json, &p, || done);
             }
             PrincipalCmd::AddKey { name, title, file } => {
-                let public_key = std::fs::read_to_string(&file)
-                    .map_err(|e| CliErr::usage(format!("failed reading key file: {e}")))?;
-                let k: SshKey = client
-                    .send(
-                        Method::POST,
-                        &format!("/api/v1/principals/{name}/ssh-keys"),
-                        Some(&AddSshKeyRequest { title, public_key }),
-                    )
-                    .await?;
+                let k = client.add_key(&name, title, read_key(&file)?).await?;
                 print_output(cli.json, &k, || {
                     format!("Added SSH key {} ({})", k.title, k.fingerprint)
                 });
@@ -811,6 +869,11 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
             print_output(cli.json, &t, || format!("Token {} '{}' of {} is withdrawn", t.id, t.name, t.principal));
         }
 
+        Commands::Runner { cmd: RunnerCmd::Add { name, folder, purpose } } => {
+            let made = runner::add(&client, resolve_repo(cli.repo.as_deref()), &name, &folder, purpose.as_deref()).await?;
+            print_output(cli.json, &made, || made.text());
+        }
+
         Commands::Repo { cmd } => match cmd {
             RepoCmd::Create {
                 slug,
@@ -846,16 +909,10 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                 });
             }
             RepoCmd::AddMember { principal, role } => {
-                let (org, name) = resolve_repo(cli.repo.as_deref())?;
-                let role = RepoRole::parse(&role)
-                    .ok_or_else(|| CliErr::usage("role must be read|ci_worker|write|land|admin"))?;
-                client
-                    .send_empty(
-                        Method::PUT,
-                        &format!("/api/v1/repos/{org}/{name}/members/{principal}"),
-                        Some(&SetMemberRequest { role }),
-                    )
-                    .await?;
+                let role = parse_role(&role)?;
+                let repo = resolve_repo(cli.repo.as_deref())?;
+                client.set_role(&repo, &principal, role).await?;
+                let (org, name) = repo;
                 print_output(
                     cli.json,
                     &serde_json::json!({ "repo": format!("{org}/{name}"), "principal": principal, "role": role }),
@@ -1091,8 +1148,10 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                         .await?;
                     print_output(cli.json, &entry, || {
                         format!(
-                            "PR #{} queue state={:?} waiting_reason={:?}",
-                            entry.pr_number, entry.state, entry.waiting_reason
+                            "PR #{} queue state={}{}",
+                            entry.pr_number,
+                            entry.state.as_str(),
+                            entry.waiting_reason.as_ref().map_or(String::new(), |why| format!(" waiting_reason={why}"))
                         )
                     });
                 }

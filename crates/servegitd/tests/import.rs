@@ -37,7 +37,7 @@ fn import_fills_an_empty_repository_while_the_daemon_is_stopped() {
     }
     let expected = format!("refs/archive/pull/7/head {pull}\nrefs/heads/main {main}\nrefs/heads/side/one {pull}\nrefs/tags/v1 {main}");
     let refs = || git(&bare, &["for-each-ref", "--format=%(refname) %(objectname)"]);
-    let import = || -> Output { servegitd(&data).args(["import", "acme/app"]).arg(&source).output().unwrap() };
+    let import = || -> Output { servegitd(&data).args(["import", "acme/app", "--approvals", "2"]).arg(&source).output().unwrap() };
     let error = |o: &Output| String::from_utf8_lossy(&o.stderr).to_string();
     assert!(error(&import()).contains("init-admin"));
     assert!(servegitd(&data).arg("init-admin").output().unwrap().status.success());
@@ -59,6 +59,9 @@ fn import_fills_an_empty_repository_while_the_daemon_is_stopped() {
     // Stopped: every branch and tag, and the pull request heads where no fetch brings them back as pull requests.
     let done = import();
     assert!(done.status.success(), "{}", error(&done));
+    let made: serde_json::Value = serde_json::from_slice(&done.stdout).unwrap();
+    let rule = serde_json::json!([{"path_glob": "**", "required_count": 2, "required_approvers": []}]);
+    assert_eq!(made["config"]["approval_rules"], rule);
     assert_eq!(refs(), expected);
 
     // As a kill leaves it, some refs there and one locked: the next call completes it.

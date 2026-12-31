@@ -30,6 +30,8 @@ process (`servegitd`), one SQLite database, plain bare Git repositories, and a c
 ## Requirements
 
 - **git 2.45 or newer** on the server, checked at its start; `ps` and `tar`
+- OpenSSH's `ssh` and `ssh-keygen` for the client
+- Python 3 only where a runner runs
 - Linux or macOS; the runner needs Linux
 - Rust, only to build it from source
 
@@ -64,51 +66,35 @@ The programs are `target/release/servegitd` (the server) and `target/release/sg`
 ## Start in five minutes
 
 All of it on one machine, in the folder of this source after `cargo build --release`. You need a repository with a branch
-`main` and an SSH key. In each terminal first:
+`main`, an SSH key, and Python 3 for the runner. In each terminal first:
 
 ```bash
 export PATH=$PWD/target/release:$PATH
 ```
 
-**1. The server, with your repository in it.** Nobody can push to `main`, so its first content is imported before the start.
+**1. The server, with your repository in it.** Nobody can push to `main`, so its first content is imported before the
+start. Every pull request will need one approval.
 
 ```bash
 export SERVEGIT_DATA_DIR=$PWD/servegit-data
 servegitd init-admin                                       # prints the token of "admin"
 git clone --mirror /path/to/your/repository /tmp/demo.git
-servegitd import default/demo /tmp/demo.git
+servegitd import default/demo /tmp/demo.git --approvals 1
 servegitd serve                                            # API on 127.0.0.1:8080, git on 127.0.0.1:2222
 ```
 
-**2. A developer, and the rule that one approval is needed.** In a second terminal, as the admin:
+**2. A developer and a runner for the queue.** In a second terminal, as the admin. Here the build is `true`, which is
+always green. For real builds read [docs/runner.md](docs/runner.md) first: a build runs code that nobody may have read.
 
 ```bash
-export TOKEN=sg_...                                        # the token of "admin"
-sg auth login --url http://127.0.0.1:8080 --token $TOKEN
-sg principal create dev --kind user
-sg principal add-key dev --title laptop --file ~/.ssh/id_ed25519.pub
-sg repo add-member dev --role write -R default/demo
-curl -sf -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-    http://127.0.0.1:8080/api/v1/repos/default/demo/config \
-    -d '{"approval_rules": [{"path_glob": "**", "required_count": 1}]}'
+sg auth login --url http://127.0.0.1:8080 --token sg_...   # the token of "admin"
+sg principal create dev --kind user --key ~/.ssh/id_ed25519.pub --role write -R default/demo
+sg runner add queue1 ./runner1 --for queue -R default/demo
+python3 runner1/servegit-runner.py --server http://127.0.0.1:8080 --git ssh://git@127.0.0.1:2222 \
+    --token-file runner1/token --ssh-key runner1/key --work runner1/work --command-isolates -- true
 ```
 
-**3. A runner for the queue.** Here the build is `true`, which is always green. For real builds read
-[docs/runner.md](docs/runner.md) first: a build runs code that nobody may have read.
-
-```bash
-ssh-keygen -q -t ed25519 -N "" -f ./runner-key
-sg principal create queue1 --kind service
-sg principal add-key queue1 --title queue1 --file ./runner-key.pub
-sg repo add-member queue1 --role ci_worker -R default/demo
-sg --json principal mint-token queue1 --token-name queue1 --scopes ci:worker --kinds queue_stage \
-    | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' > ./runner-token
-chmod 600 ./runner-token
-python3 runner/servegit-runner.py --server http://127.0.0.1:8080 --git ssh://git@127.0.0.1:2222 \
-    --token-file ./runner-token --ssh-key ./runner-key --work ./runner-work --command-isolates -- true
-```
-
-**4. A pull request.** In a third terminal; the developer pushes, the admin approves. The first
+**3. A pull request.** In a third terminal; the developer pushes, the admin approves. The first
 connection asks whether you trust the server's host key; the runner relies on that answer too.
 
 ```bash
@@ -116,8 +102,7 @@ git clone ssh://git@127.0.0.1:2222/default/demo.git && cd demo
 git switch -c feat/hello && echo hello > hello.txt && git add hello.txt && git commit -m "Say hello"
 git push origin feat/hello
 
-export DEV=$(sg --json principal mint-token dev --token-name laptop --scopes repo:write \
-    | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+export DEV=$(sg principal mint-token dev --token-name laptop --scopes repo:write | cut -d' ' -f2)
 sg --token $DEV pr create --title "Say hello" --head feat/hello
 sg --token $DEV pr enqueue 1
 sg pr approve 1

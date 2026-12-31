@@ -176,7 +176,7 @@ impl TestHarness {
 
     /// The first branches of an empty repository, the way `servegitd import` brings them.
     async fn import(&self, repo: &str, source: &Path) {
-        self.server.state.import_repo("default", repo, source).await.unwrap();
+        self.server.state.import_repo("default", repo, source, None).await.unwrap();
     }
 
     async fn call(&self, method: &str, path: &str, token: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {

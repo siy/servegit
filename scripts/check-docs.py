@@ -35,7 +35,7 @@ def commands(source, program, prefix="", enum="Commands"):
 def used(text, program):
     """The command lines of a program in a text; continued lines joined, `issue view <n> | close <n>` taken apart."""
     for line in re.findall(rf"(?:^|[`(] ?)(?:\S*/)?{program} ([^`\n#]*)", text.replace("\\\n", " "), re.M):
-        parts = re.split(r" \| (?=[a-z])(?!python3)", line)
+        parts = re.split(r" \| (?=[a-z])(?!cut )", line)
         first = parts[0].split()
         yield parts[0]
         yield from (f"{first[0]} {part}" for part in parts[1:] if first)

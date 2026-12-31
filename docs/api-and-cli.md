@@ -104,7 +104,7 @@ Global flags: `--url`, `--token`, `-R/--repo <org/repo>` (auto-detected from `gi
 sg auth login --url <url> --token <tok>
 sg auth status
 
-sg principal create <name> --kind <user|agent|service> [--admin]
+sg principal create <name> --kind <user|agent|service> [--admin] [--key <pub>] [--role <role> -R <org/repo>]
 sg principal add-key <name> --title <t> --file <pub>
 sg principal mint-token <name> --token-name <n> --scopes repo:write [--expires-in-secs <s>]
 sg principal mint-token <name> --token-name <n> --scopes ci:worker [--kinds trial,pr_check,queue_stage]
@@ -136,6 +136,7 @@ sg trial create --commit <oid> [--base main] [--expect-fail <test>]... [--profil
 sg trial create --variants-file variants.json [--profile quick]
 sg job list [--kind k] [--state s] [--limit 50] | view <id> | cancel <id> | wait <id> [--poll-secs 2]
 
+sg runner add <name> <new folder> --for <queue|trials>
 sg worker claim --worker-id <id> [--kinds queue_stage,trial] [--profiles merge]
 sg worker heartbeat <id> --worker-id <id> --lease-token <tok>
 sg worker report <id> --worker-id <id> --lease-token <tok> --file report.json

@@ -13,16 +13,17 @@ const FETCH_SECS: u64 = 3600;
 impl AppState {
     /// Takes branches and tags of the bare repository `source`, and its pull request heads as `refs/archive/pull/*`.
     /// Only where no branch is yet, or where an import was cut off: the file `importing` in the repository says so, for git
-    /// creates the refs one after the other. After a kill it is simply called again.
-    pub async fn import_repo(&self, org: &str, name: &str, source: &Path) -> AppResult<Repo> {
+    /// creates the refs one after the other. After a kill it is simply called again. With `approvals`, one rule for all paths.
+    pub async fn import_repo(&self, org: &str, name: &str, source: &Path, approvals: Option<u32>) -> AppResult<Repo> {
+        git::verify_git_version().await?;
         let source = source.canonicalize()?;
-        let repo = match self.get_repo(org, name) {
+        let admin = self.db.with_conn(|c| {
+            let admin = c.query_row("SELECT id FROM principals WHERE is_admin = 1 ORDER BY id LIMIT 1", [], |r| r.get(0)).optional()?;
+            admin.ok_or_else(|| AppError::conflict("there is no admin yet: run `servegitd init-admin` first"))
+        })?;
+        let mut repo = match self.get_repo(org, name) {
             Err(e) if e.code == ErrorCode::NotFound => {
                 let req = CreateRepoRequest { org: Some(org.into()), name: name.into(), default_branch: None, config: None };
-                let admin = self.db.with_conn(|c| {
-                    let admin = c.query_row("SELECT id FROM principals WHERE is_admin = 1 ORDER BY id LIMIT 1", [], |r| r.get(0)).optional()?;
-                    admin.ok_or_else(|| AppError::conflict("there is no admin yet: run `servegitd init-admin` first"))
-                })?;
                 self.create_repo(admin, req).await?
             }
             found => found?,
@@ -35,6 +36,11 @@ impl AppState {
             return Err(AppError::conflict(format!("'{org}/{name}' has branches already; import is only for an empty repository")));
         }
         std::fs::write(&importing, "")?;
+        if let Some(required_count) = approvals {
+            let rule = PathApprovalRule { path_glob: "**".into(), required_count, required_approvers: Vec::new() };
+            let config = RepoConfig { approval_rules: vec![rule], ..repo.config.clone() };
+            repo = self.update_repo_config(admin, &repo, config)?;
+        }
         let source = source.to_string_lossy();
         for args in [
             vec!["fetch", "--quiet", "--atomic", "--no-tags", "--", &source, "refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*",

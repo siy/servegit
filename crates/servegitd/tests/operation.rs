@@ -865,6 +865,114 @@ async fn a_queue_stage_goes_only_to_a_token_that_an_admin_gave_the_kind() {
     assert_eq!(claimed["job"]["kind"], "queue_stage");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn runner_add_makes_a_runner_that_works_and_whose_token_has_one_purpose() {
+    let site = Site::start(QUICK).await;
+    let reviewer = site.open_the_row().await;
+    let folder = site.path("queue1");
+    let add = |name: &str, folder: &Path, more: &[&str]| {
+        site.sg(&site.token, &[&["-R", "default/app", "runner", "add", name, folder.to_str().unwrap()], more].concat())
+    };
+    let error = |o: &Output| String::from_utf8_lossy(&o.stderr).to_string();
+
+    // Without its purpose, and for a repository that is not there: nothing is made.
+    for more in [&[][..], &["--for", "all"], &["--for", "queue", "-R", "default/none"]] {
+        let refused = add("queue1", &folder, more);
+        assert!(!refused.status.success() && !folder.exists(), "{more:?}");
+        assert_eq!(error(&refused).contains("must not hold a token"), more.len() < 3, "{}", error(&refused));
+    }
+
+    let made = ok(add("queue1", &folder, &["--for", "queue"]));
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&folder), 0o700);
+    let mut files: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+    files.sort();
+    assert_eq!(files, ["key", "key.pub", "servegit-runner.py", "token"]);
+    assert!(files.iter().all(|f| mode(&folder.join(f)) == 0o600));
+    let token = std::fs::read_to_string(folder.join("token")).unwrap();
+    assert!(token.starts_with("sg_") && !made.contains(&token), "{made}");
+
+    // A folder that is there is left as it is, and a name that is taken leaves no folder.
+    let again = add("queue2", &folder, &["--for", "queue"]);
+    assert_eq!((again.status.code(), std::fs::read_to_string(folder.join("token")).unwrap()), (Some(2), token.clone()));
+    assert!(!add("queue1", &site.path("other"), &["--for", "queue"]).status.success());
+    assert!(!site.path("other").exists());
+
+    ok(add("trials1", &site.path("trials1"), &["--for", "trials"]));
+    let tokens = site.call(Method::GET, "/tokens", json!({})).await;
+    let of = |name: &str| tokens.as_array().unwrap().iter().find(|t| t["principal"] == name).unwrap().clone();
+    assert_eq!((&of("queue1")["scopes"], &of("queue1")["kinds"]), (&json!(["ci:worker"]), &json!(["queue_stage"])));
+    assert_eq!((&of("trials1")["scopes"], &of("trials1")["kinds"]), (&json!(["ci:worker"]), &json!(["trial", "pr_check"])));
+
+    // The script, the key and the token of the folder build a group of the queue.
+    let _runner = Runner(
+        Command::new("python3")
+            .arg(folder.join("servegit-runner.py"))
+            .args(["--server", site.http.trim_end_matches("/api/v1"), "--git", &format!("ssh://git@127.0.0.1:{}", site.ssh_port)])
+            .args(["--command-isolates", "--token-file"])
+            .arg(folder.join("token"))
+            .arg("--ssh-key")
+            .arg(folder.join("key"))
+            .arg("--work")
+            .arg(site.path("queue1-work"))
+            .args(["--", "true"])
+            .env("GIT_SSH_COMMAND", "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    site.commit("topic");
+    ok(site.push("HEAD:refs/heads/topic"));
+    let number = site.call(Method::POST, "/repos/default/app/pulls", new_pull("topic")).await["number"].as_i64().unwrap();
+    let queued = ok(site.sg(&site.token, &["-R", "default/app", "pr", "enqueue", &number.to_string()]));
+    assert_eq!(queued.trim(), format!("PR #{number} queue state=waiting waiting_reason=new"));
+    site.call_as(&reviewer, Method::POST, &format!("/repos/default/app/pulls/{number}/approve"), json!({})).await;
+    site.wait_until_merged(number).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn principal_create_takes_a_key_and_a_role_and_makes_nothing_when_one_is_wrong() {
+    let site = Site::start("").await;
+    ok(Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(site.path("dev")).output().unwrap());
+    let key = site.path("dev.pub");
+    let create = |more: &[&str]| site.sg(&site.token, &[&["principal", "create", "dev", "--kind", "user"], more].concat());
+    let key = ["--key", key.to_str().unwrap()];
+    for wrong in [&["--key", "/nowhere"][..], &["--role", "chief", "-R", "default/app"]] {
+        assert_eq!(create(wrong).status.code(), Some(2), "{wrong:?}");
+    }
+    // One idempotency key for the three requests of the command.
+    let all = [&key[..], &["--role", "write", "-R", "default/app", "--idempotency-key", "k1"]].concat();
+    let made = ok(create(&all));
+    assert!(made.contains("'dev'") && made.contains("SHA256:") && made.contains("write on default/app"), "{made}");
+    assert_eq!(ok(create(&all)), made);
+
+    for file in ["dev", "dev.pub"] {
+        std::fs::rename(site.path(file), site.path(&file.replace("dev", "key"))).unwrap();
+    }
+    site.commit("topic");
+    ok(site.push("HEAD:refs/heads/topic"));
+}
+
+#[test]
+fn without_a_git_it_can_use_the_server_says_so_and_does_not_start() {
+    let dir = tempfile::tempdir().unwrap();
+    Site::configure(dir.path(), "");
+    let git = dir.path().join("bin/git");
+    let serve = || {
+        let out = Command::new(DAEMON).env("PATH", dir.path().join("bin")).arg("--config").arg(dir.path().join("servegit.toml")).arg("serve").output();
+        let out = out.unwrap();
+        assert!(!out.status.success() && !dir.path().join("data").exists());
+        String::from_utf8_lossy(&out.stderr).to_string()
+    };
+    let none = serve();
+    assert!(none.contains("needs git 2.45 or newer") && none.contains("found none"), "{none}");
+    std::fs::write(&git, "#!/bin/sh\necho git version 2.39.5\n").unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let old = serve();
+    assert!(old.contains("needs git 2.45 or newer") && old.contains("git version 2.39.5"), "{old}");
+}
+
 // ---- the row to `main`, and saving it --------------------------------------------------------
 
 const QUICK: &str = "reconcile_interval_secs = 1\n";

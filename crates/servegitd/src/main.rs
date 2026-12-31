@@ -30,6 +30,9 @@ enum Commands {
         /// `<org>/<name>`
         repo: String,
         source: PathBuf,
+        /// So many approvals every pull request needs, in place of any approval rules there are [default: they stay as they are]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        approvals: Option<u32>,
     },
     /// Backup while the daemon is stopped (`sg backup` while it runs), restore, and restore-test.
     Backup {
@@ -164,13 +167,13 @@ fn main() {
                 );
                 Ok(())
             }
-            Commands::Import { repo, source } => {
+            Commands::Import { repo, source, approvals } => {
                 let (org, name) = repo.split_once('/').ok_or("the repository is named <org>/<name>")?;
                 let _lock = servegitd::git::acquire_instance_lock(&cfg.pid_lock_path())
                     .map_err(|e| format!("{e} (stop servegitd before an import)"))?;
                 let db = Db::open(&cfg.db_path(), &cfg.default_org).map_err(|e| e.to_string())?;
                 let state = AppState::new(cfg, db);
-                let repo = state.import_repo(org, name, &source).await.map_err(|e| e.to_string())?;
+                let repo = state.import_repo(org, name, &source, approvals).await.map_err(|e| e.to_string())?;
                 println!("{}", serde_json::to_string_pretty(&repo).unwrap());
                 Ok(())
             }
