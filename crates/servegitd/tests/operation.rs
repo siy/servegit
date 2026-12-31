@@ -209,14 +209,30 @@ impl Site {
 
     /// The server's `git update-ref` takes `secs` seconds from now on.
     fn slow_ref_updates(&self, secs: u32) {
+        self.slow_git("update-ref", secs);
+    }
+
+    /// The server's `git <command>` begins `secs` seconds late from now on.
+    fn slow_git(&self, command: &str, secs: u32) {
         let git = ok(Command::new("sh").args(["-c", "command -v git"]).output().unwrap());
         let file = self.path("bin/git");
         std::fs::write(
             &file,
-            format!("#!/bin/sh\ncase \"$*\" in *update-ref*) sleep {secs};; esac\nexec {git} \"$@\"\n"),
+            format!("#!/bin/sh\ncase \" $* \" in *\" {command} \"*) sleep {secs};; esac\nexec {git} \"$@\"\n"),
         )
         .unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Stop the server, add to its configuration file and start it again.
+    async fn restart_with(&mut self, config: &str) {
+        self.signal(libc::SIGTERM);
+        assert!(self.wait_for_end().await.success());
+        let file = self.path("servegit.toml");
+        let old = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, old + &config.replace("$DIR", self.dir.path().to_str().unwrap())).unwrap();
+        self.daemon = Self::spawn(self.dir.path());
+        self.wait_until_up().await;
     }
 }
 
@@ -639,5 +655,69 @@ async fn both_backup_commands_write_for_their_owner_only_and_a_cut_archive_is_re
             let restore = ["backup", "restore", "--archive", cut.to_str().unwrap(), "--target-dir", target.to_str().unwrap()];
             assert!(!site.servegitd(&restore).status.success(), "cut at {end} of {}", whole.len());
         }
+    }
+}
+
+fn branches_of(repo: &Path) -> String {
+    ok(Command::new("git").arg("--git-dir").arg(repo).args(["for-each-ref", "refs/heads"]).output().unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mirror_follows_and_holds_nothing_up_while_it_is_away() {
+    let mut site = Site::start(QUICK).await;
+    let reviewer = site.open_the_row().await;
+    site.call(Method::POST, "/repos", json!({"name": "empty"})).await;
+    let (mirror, away, other) = (site.path("mirror-hunter2.git"), site.path("away.git"), site.path("other.git"));
+    for new in [&mirror, &other] {
+        ok(Command::new("git").args(["init", "-q", "--bare"]).arg(new).output().unwrap());
+    }
+    ok(Command::new("git").arg("--git-dir").arg(&other).args(["fetch", "-q"]).arg(site.repo()).arg("main:kept").output().unwrap());
+    let kept = branches_of(&other);
+    ok(site.push("HEAD:refs/heads/before"));
+    let mirrors = "[mirrors]\n\"default/app\" = \"$DIR/mirror-hunter2.git\"\n\"default/empty\" = \"$DIR/other.git\"\n";
+    site.restart_with(mirrors).await;
+    let _runner = site.runner("r1");
+    let same_within = async |secs: u64| {
+        let start = Instant::now();
+        while branches_of(&site.repo()) != branches_of(&mirror) {
+            assert!(start.elapsed() < Duration::from_secs(secs), "{}\n{}", branches_of(&mirror), site.log());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    same_within(10).await;
+
+    let merged = site.send_into_row(&reviewer, "one").await;
+    site.wait_until_merged(merged).await;
+    same_within(10).await;
+    ok(site.push(":refs/heads/before"));
+    same_within(10).await;
+    assert!(!branches_of(&mirror).contains("before"));
+
+    // Away for a minute, and the push to it hangs all that time.
+    site.slow_git("push", 60);
+    std::fs::rename(&mirror, &away).unwrap();
+    let start = Instant::now();
+    ok(site.push(":refs/heads/one"));
+    for name in ["two", "three"] {
+        let merged = site.send_into_row(&reviewer, name).await;
+        site.wait_until_merged(merged).await;
+    }
+    assert!(start.elapsed() < Duration::from_secs(40), "{:?}", start.elapsed());
+    while !site.log().contains("the mirror is behind") {
+        assert!(start.elapsed() < Duration::from_secs(90), "{}", site.log());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    std::fs::remove_file(site.path("bin/git")).unwrap();
+    std::fs::rename(&away, &mirror).unwrap();
+    same_within(40).await;
+    let there = branches_of(&mirror);
+    assert!(there.contains("three") && !there.contains("one"), "{there}");
+    assert_eq!(branches_of(&other), kept);
+
+    // The address holds a secret.
+    let events = site.call(Method::GET, "/events?since=0&limit=1000", json!({})).await;
+    let repo = site.call(Method::GET, "/repos/default/app", json!({})).await;
+    for text in [site.log(), events.to_string(), repo.to_string()] {
+        assert!(!text.is_empty() && !text.contains("hunter2"), "{text}");
     }
 }

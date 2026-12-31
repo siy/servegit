@@ -1,7 +1,19 @@
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Where a mirror is. The address may hold a password, so nothing prints it.
+#[derive(Clone, Deserialize)]
+pub struct MirrorAddress(pub(crate) String);
+
+impl fmt::Debug for MirrorAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("(hidden)")
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct ServerConfig {
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
@@ -23,6 +35,9 @@ pub struct ServerConfig {
     pub idempotency_ttl_secs: u64,
     #[serde(default)]
     pub hook_binary: Option<PathBuf>,
+    /// `"<org>/<name>" = "<address>"`: the branches of this repository are kept the same there.
+    #[serde(default)]
+    pub mirrors: BTreeMap<String, MirrorAddress>,
 }
 
 fn default_data_dir() -> PathBuf {
@@ -66,6 +81,7 @@ impl Default for ServerConfig {
             git_timeout_secs: default_git_timeout_secs(),
             idempotency_ttl_secs: default_idempotency_ttl_secs(),
             hook_binary: None,
+            mirrors: BTreeMap::new(),
         }
     }
 }
@@ -75,7 +91,11 @@ impl ServerConfig {
         let mut cfg = if let Some(p) = path {
             let content =
                 std::fs::read_to_string(p).map_err(|e| format!("failed to read config: {e}"))?;
-            toml::from_str(&content).map_err(|e| format!("invalid config toml: {e}"))?
+            // Only the line: what the parser says can hold the text, and the text a mirror's password.
+            toml::from_str(&content).map_err(|e: toml::de::Error| {
+                let line = content[..e.span().map_or(0, |s| s.start)].matches('\n').count() + 1;
+                format!("invalid config toml in or after line {line}")
+            })?
         } else {
             Self::default()
         };
@@ -94,6 +114,14 @@ impl ServerConfig {
         }
         servegit_core::validate_slug(&cfg.default_org)
             .map_err(|e| format!("invalid default_org: {e}"))?;
+        for (repo, address) in &cfg.mirrors {
+            let named = repo.split_once('/').is_some_and(|(org, name)| {
+                servegit_core::validate_slug(org).is_ok() && servegit_core::validate_slug(name).is_ok()
+            });
+            if !named || address.0.is_empty() {
+                return Err("mirrors: every line is \"<org>/<name>\" = \"<address>\"".into());
+            }
+        }
         Ok(cfg)
     }
 
@@ -139,5 +167,32 @@ impl ServerConfig {
 
     pub fn pid_lock_path(&self) -> PathBuf {
         self.data_dir.join("servegitd.pid.lock")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_address_of_a_mirror_is_in_no_message() {
+        let load = |text: &str| {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), text).unwrap();
+            ServerConfig::load(Some(file.path()))
+        };
+        let cfg = load("[mirrors]\n\"a/b\" = \"https://u:secret@h/x\"\n").unwrap();
+        assert_eq!(cfg.mirrors["a/b"].0, "https://u:secret@h/x");
+        assert!(!format!("{cfg:?}").contains("secret"));
+        for broken in [
+            "[mirrors]\n\"a/b\" = \"https://u:secret@h/x\n",
+            "[mirrors]\n\"a/b\" = \"https://u:secret@h/x\" x\n",
+            "[mirrors]\n\"a/b\" = [\"https://u:secret@h/x\"]\n",
+            "mirrors = \"https://u:secret@h/x\"\n",
+            "[mirrors]\n\"https://u:secret@h/x\" = \"a/b\"\n",
+        ] {
+            let why = load(broken).unwrap_err();
+            assert!(!why.contains("secret"), "{why}");
+        }
     }
 }

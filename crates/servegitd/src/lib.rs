@@ -10,6 +10,7 @@ pub mod hook;
 pub mod import;
 pub mod issues;
 pub mod merge;
+pub mod mirror;
 pub mod queue;
 pub mod service;
 pub mod ssh;
@@ -118,12 +119,17 @@ pub async fn start_server(config: ServerConfig) -> AppResult<RunningServer> {
         }
     });
 
+    let mut tasks = vec![hook_task, http_task, ssh_task, rec_task, queue_task];
+    for (repo, address) in config.mirrors {
+        tasks.push(tokio::spawn(mirror::run(state.clone(), repo, address)));
+    }
+
     tracing::info!(%http_addr, %ssh_addr, "servegitd listening");
     Ok(RunningServer {
         http_addr,
         ssh_addr,
         state,
         _instance_lock: instance_lock,
-        tasks: vec![hook_task, http_task, ssh_task, rec_task, queue_task],
+        tasks,
     })
 }
