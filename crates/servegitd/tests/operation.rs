@@ -702,7 +702,7 @@ echo tried as $(id -un)
 exit 1
 "#;
 
-/// Needs root, and `games` and `mail`, accounts without processes on most systems.
+/// Needs root, and `games`, `backup`, `news` and `mail`, accounts without processes on most systems.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root: cargo test --test operation -- --ignored"]
 async fn a_hostile_build_gets_neither_the_token_nor_the_next_build() {
@@ -752,6 +752,28 @@ async fn a_hostile_build_gets_neither_the_token_nor_the_next_build() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root: cargo test --test operation -- --ignored"]
+async fn each_build_gets_an_empty_home_folder_and_only_the_cache_stays() {
+    let site = Site::start("").await;
+    std::fs::set_permissions(site.dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cache = site.path("cache");
+    let _runner = site.runner_with("r1", &["--build-user", "backup", "--cache", cache.to_str().unwrap()]);
+    let build = "echo \"home: $(ls -A ~ | wc -l) $(stat -c %U ~) cache: $(ls -A $SERVEGIT_CACHE)\"; mkdir -p ~/.config/git; touch $SERVEGIT_CACHE/kept";
+    for cached in ["", "kept"] {
+        let job = site.trial(&format!("home{cached}"), build, &[]).await;
+        let end = site.verdict(&job).await;
+        let log = site.call(Method::GET, &format!("{job}/log"), json!({})).await;
+        assert_eq!(end["state"], "passed", "{log}");
+        assert!(log.as_str().unwrap().contains(&format!("home: 0 backup cache: {cached}\n")), "{log}");
+    }
+    let start = Instant::now();
+    while site.path("r1/home").exists() {
+        assert!(start.elapsed() < Duration::from_secs(5), "the home folder of the last build is still there");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root: cargo test --test operation -- --ignored"]
 async fn a_runner_whose_builds_could_reach_its_token_does_not_start() {
     let site = Site::start("").await;
     let refused = async |name: &str, more: &[&str], why: &str| {
@@ -765,37 +787,41 @@ async fn a_runner_whose_builds_could_reach_its_token_does_not_start() {
     refused("r1", &["--build-user", "root"], "root cannot").await;
     let mode = |name: &str, mode: u32| std::fs::set_permissions(site.path(name), std::fs::Permissions::from_mode(mode)).unwrap();
     mode("", 0o700);
-    refused("r1", &["--build-user", "mail"], "cannot enter").await;
+    refused("r1", &["--build-user", "news"], "cannot enter").await;
     mode("", 0o755);
     std::fs::create_dir_all(site.path("open/r1")).unwrap();
     mode("open", 0o777);
-    refused("open/r1", &["--build-user", "mail"], "can change").await;
+    refused("open/r1", &["--build-user", "news"], "can change").await;
     let readable = site.path("readable");
     std::fs::write(&readable, "sg_x").unwrap();
-    refused("r1", &["--build-user", "mail", "--token-file", readable.to_str().unwrap()], "can read").await;
-    refused("r1", &["--build-user", "mail", "--ssh-key", readable.to_str().unwrap()], "can read").await;
+    refused("r1", &["--build-user", "news", "--token-file", readable.to_str().unwrap()], "can read").await;
+    refused("r1", &["--build-user", "news", "--ssh-key", readable.to_str().unwrap()], "can read").await;
     // ssh takes a key that belongs to somebody else, so the runner has to look.
     mode("readable", 0o600);
-    std::os::unix::fs::chown(&readable, Some(8), Some(8)).unwrap();
-    refused("r1", &["--build-user", "mail", "--ssh-key", readable.to_str().unwrap()], "can read").await;
+    std::os::unix::fs::chown(&readable, Some(9), Some(9)).unwrap();
+    refused("r1", &["--build-user", "news", "--ssh-key", readable.to_str().unwrap()], "can read").await;
 
-    // Only its group may use the engine, and `mail` as a member of it.
+    // `/var/mail` belongs to its group.
+    refused("r1", &["--build-user", "mail"], "can change its home folder").await;
+    refused("r1", &["--build-user", "news", "--cache", site.path("open").to_str().unwrap()], "does not belong to news").await;
+
+    // Only its group may use the engine, and `news` as a member of it.
     let _engine = std::os::unix::net::UnixListener::bind(site.path("docker.sock")).unwrap();
     mode("docker.sock", 0o660);
     std::os::unix::fs::chown(site.path("docker.sock"), Some(0), Some(60)).unwrap();
-    let member = |how: &str| ok(Command::new("gpasswd").args([how, "mail", "games"]).output().unwrap());
+    let member = |how: &str| ok(Command::new("gpasswd").args([how, "news", "games"]).output().unwrap());
     member("-a");
-    refused("r1", &["--build-user", "mail"], "can use the container engine").await;
+    refused("r1", &["--build-user", "news"], "can use the container engine").await;
     member("-d");
 
-    let mut stray = Command::new("sleep").arg("98769").uid(8).gid(8).spawn().unwrap();
-    refused("r1", &["--build-user", "mail"], "has running processes").await;
+    let mut stray = Command::new("sleep").arg("98769").uid(9).gid(9).spawn().unwrap();
+    refused("r1", &["--build-user", "news"], "has running processes").await;
     assert!(stray.try_wait().unwrap().is_none(), "a mistaken name costs nobody a process");
     let _ = (stray.kill(), stray.wait());
 
-    let mut first = site.runner_with("r1", &["--build-user", "mail"]);
+    let mut first = site.runner_with("r1", &["--build-user", "news"]);
     tokio::time::sleep(Duration::from_secs(2)).await;
-    refused("r2", &["--build-user", "mail"], "another runner").await;
+    refused("r2", &["--build-user", "news"], "another runner").await;
     assert!(first.0.try_wait().unwrap().is_none());
 
     // Killed, it leaves a build that clings to its ten seconds: so long the build user belongs to that one.
@@ -804,7 +830,7 @@ async fn a_runner_whose_builds_could_reach_its_token_does_not_start() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     first.0.kill().unwrap();
-    refused("r2", &["--build-user", "mail"], "another runner").await;
+    refused("r2", &["--build-user", "news"], "another runner").await;
 }
 
 // ---- tokens ----------------------------------------------------------------------------------

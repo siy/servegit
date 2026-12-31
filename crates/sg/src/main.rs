@@ -388,8 +388,9 @@ enum RunnerCmd {
     ///   0      green
     ///   75     the machine is at fault, not the commit: the job goes to another runner
     ///   other  red, and so is a build that passes the time limit
-    /// Its environment is PATH, HOME, LANG, SERVEGIT_JOB, SERVEGIT_KIND, SERVEGIT_PROFILE, SERVEGIT_BASE, SERVEGIT_COMMIT
-    /// and SERVEGIT_FAILED_TESTS, nothing else. For jobs with an expected failure it writes the failed tests, one name
+    /// Its environment is PATH, HOME, LANG, SERVEGIT_JOB, SERVEGIT_KIND, SERVEGIT_PROFILE, SERVEGIT_BASE, SERVEGIT_COMMIT,
+    /// SERVEGIT_FAILED_TESTS and with --cache SERVEGIT_CACHE, nothing else. With --build-user HOME is an empty folder, new
+    /// for each build. For jobs with an expected failure it writes the failed tests, one name
     /// per line, into the file $SERVEGIT_FAILED_TESTS, which is there already and cannot be replaced.
     ///
     /// A build is code that nobody may have read, and the token of the runner can report any verdict. So either
@@ -435,6 +436,10 @@ enum RunnerCmd {
         /// Seconds after which a build is red
         #[arg(long, default_value_t = 3600)]
         time_limit: u64,
+        /// A folder that stays from build to build; COMMAND finds it as $SERVEGIT_CACHE. Without this option there is none.
+        /// Whoever writes into it decides about every later build. It is made for the build user if it is not there
+        #[arg(long, value_name = "FOLDER")]
+        cache: Option<PathBuf>,
         /// Take no new job after this moment: 2030-01-31T18:00, local time unless it says another
         #[arg(long)]
         until: Option<String>,

@@ -96,13 +96,14 @@ struct Runner {
     name: String,
     work: PathBuf,
     time_limit: Duration,
+    cache: Option<PathBuf>,
     until: Option<u64>,
     command: Vec<OsString>,
 }
 
 pub fn start(cmd: RunnerCmd, repo: Option<String>) -> Result<(), CliErr> {
     let RunnerCmd::Start {
-        folder, server, git, token_file, ssh_key, work, build_user, command_isolates, name, time_limit, until, command,
+        folder, server, git, token_file, ssh_key, work, build_user, command_isolates, name, time_limit, cache, until, command,
     } = cmd
     else {
         unreachable!("only for `start`")
@@ -135,6 +136,7 @@ pub fn start(cmd: RunnerCmd, repo: Option<String>) -> Result<(), CliErr> {
         Some(name) => check_build_user(&name, &[&token_file, &ssh_key], &work).map(|(user, held)| (Some(user), Some(held)))?,
         None => (None, None),
     };
+    let cache = cache.map(|path| kept_folder(path, user.as_ref())).transpose()?;
     listen_to_signals()?;
 
     // Quoted for the shell in which git starts it.
@@ -151,6 +153,7 @@ pub fn start(cmd: RunnerCmd, repo: Option<String>) -> Result<(), CliErr> {
         name: name.or(settings.name).unwrap_or_else(here),
         work,
         time_limit: Duration::from_secs(time_limit),
+        cache,
         until,
         command,
     };
@@ -271,6 +274,9 @@ impl Runner {
         }
         report.log = Some(self.log_tail().unwrap_or_else(|e| format!("[the log cannot be read: {e}]")));
         self.report(job.id, &report);
+        if let Err(Stop::Fault(why)) = output(Command::new("rm").arg("-rf").arg(self.work.join("home"))) {
+            println!("the home folder of the last build stays until the next one: {why}");
+        }
         report.outcome != WorkerOutcome::InfraError
     }
 
@@ -320,12 +326,12 @@ impl Runner {
         let tree = format!("{commit}^{{tree}}");
         let tree = output(Command::new("git").arg("-C").arg(&bare).args(["rev-parse", "--verify", &tree]).envs(alone.clone()))?;
 
-        // The working copy is new for each build, so no hook or setting of an earlier one is in it.
-        let (copy, failed_file) = (self.work.join("copy"), self.work.join("failed-tests"));
+        // Working copy and home folder are new for each build, so no hook or setting of an earlier one is in them.
+        let (copy, home, failed_file) = (self.work.join("copy"), self.work.join("home"), self.work.join("failed-tests"));
         let own = |name: &str, default: &str| std::env::var_os(name).unwrap_or(default.into());
-        let env: Vec<(OsString, OsString)> = [
+        let mut env: Vec<(OsString, OsString)> = [
             ("PATH", own("PATH", "/usr/local/bin:/usr/bin:/bin")),
-            ("HOME", user.map_or_else(|| own("HOME", "/"), |u| u.dir.clone().into())),
+            ("HOME", if user.is_some() { home.clone().into() } else { own("HOME", "/") }),
             ("LANG", own("LANG", "C.UTF-8")),
             ("SERVEGIT_JOB", job.id.to_string().into()),
             ("SERVEGIT_KIND", job.kind.as_str().into()),
@@ -336,15 +342,17 @@ impl Runner {
         ]
         .map(|(name, value)| (name.into(), value))
         .into();
-        step("removing the last working copy", words(&[&"rm", &"-rf", &copy]), &self.work, ours, false)?;
+        env.extend(self.cache.iter().map(|path| ("SERVEGIT_CACHE".into(), path.into())));
+        step("removing the last working copy", words(&[&"rm", &"-rf", &copy, &home]), &self.work, ours, false)?;
         std::fs::create_dir(&copy)?;
+        std::fs::create_dir(&home)?;
         // It lies in a folder of ours: the build can write into it, but not put a link to another file there.
         match std::fs::remove_file(&failed_file) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             _ => File::create_new(&failed_file)?,
         };
         if let Some(user) = user {
-            for path in [&copy, &failed_file] {
+            for path in [&copy, &home, &failed_file] {
                 chown(path, Some(user.uid.as_raw()), Some(user.gid.as_raw()))?;
             }
         }
@@ -385,8 +393,8 @@ impl Runner {
         })
     }
 
-    /// The environment that keeps git from the settings, attributes and hooks of the machine and of its users: a build
-    /// can write into the home folder of the next one.
+    /// The environment that keeps git from the settings, attributes and hooks of the machine and of its users: with
+    /// `--command-isolates` all builds have one home folder.
     fn git_alone(&self) -> std::io::Result<Vec<(OsString, OsString)>> {
         let home = self.work.join("no-settings");
         match std::fs::remove_dir_all(&home) {
@@ -473,6 +481,21 @@ fn engine_sockets() -> std::io::Result<Vec<String>> {
     Ok(paths.into_iter().filter(|path| ENGINES.iter().any(|engine| path.contains(engine))).collect())
 }
 
+/// The folder for `--cache`, made if it is not there. One that belongs to somebody else is not given away.
+fn kept_folder(path: PathBuf, user: Option<&User>) -> Result<PathBuf, CliErr> {
+    let failed = |e: std::io::Error| CliErr::generic(format!("{}: {e}", path.display()));
+    let made = std::fs::create_dir(&path);
+    let real = path.canonicalize().map_err(failed)?;
+    if let Some(user) = user {
+        if made.is_ok() {
+            chown(&real, Some(user.uid.as_raw()), Some(user.gid.as_raw())).map_err(failed)?;
+        } else if real.metadata().map_err(failed)?.uid() != user.uid.as_raw() {
+            return Err(CliErr::generic(format!("{} does not belong to {}", real.display(), user.name)));
+        }
+    }
+    Ok(real)
+}
+
 /// The account of the build user and the lock on it, or the end of this program if it could reach one of the secrets.
 fn check_build_user(name: &str, secrets: &[&Path], work: &Path) -> Result<(User, UnixListener), CliErr> {
     let no = |why: String| Err(CliErr::generic(why));
@@ -496,6 +519,11 @@ fn check_build_user(name: &str, secrets: &[&Path], work: &Path) -> Result<(User,
         if may("-r", secret, &[])? || secret.metadata().map_err(failed)?.uid() == user.uid.as_raw() {
             return no(format!("{name} can read {}", secret.display()));
         }
+    }
+    // A build gets a home folder of its own, but ssh and others look up the one of the account.
+    if user.dir.metadata().is_ok_and(|at| at.uid() == user.uid.as_raw()) || may("-w", &user.dir, &[])? {
+        let home = user.dir.display();
+        return no(format!("{name} can change its home folder {home}, and so one build the next: chown root:root {home}; chmod 755 {home}"));
     }
     // With all groups of the account. A build has only the first of them, but who is in such a group is root.
     let account = CString::new(name).map_err(|e| failed(e.into()))?;

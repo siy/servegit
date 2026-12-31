@@ -10,7 +10,7 @@ For a machine that builds trials and checks of pull requests. As root, logged in
 (`sg auth login`):
 
 ```sh
-useradd --system --create-home --shell /usr/sbin/nologin build1
+useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin build1
 sg runner add builder1 /etc/servegit-runner --for trials -R default/demo
 ssh-keyscan -p 2222 127.0.0.1 >> ~/.ssh/known_hosts      # compare it with the server's key
 
@@ -93,11 +93,13 @@ A build runs code that nobody may have read. With `--build-user` it runs as that
 - read the token or the SSH key, or report a verdict of its own;
 - read the environment or the memory of the runner, or stop it;
 - change the runner's copy of the repository, or the next checkout: each build gets a new working copy, and the git that
-  makes it reads no settings, attributes or hooks from the home folder;
+  makes it reads no settings, attributes or hooks from a home folder;
+- find what an earlier build has left in its home folder: each build gets an empty one beside its working copy, deleted
+  afterwards;
 - leave a process behind. Every process of the build user is killed before and after each build.
 
 The runner looks at its start and does not run if the build user can read the token or the key, can change the `--work`
-folder, has processes already, or may use a container engine. Whoever may use an engine that runs as root is root on
+folder or the home folder of its account (it needs none), has processes already, or may use a container engine. Whoever may use an engine that runs as root is root on
 the machine. The runner finds the engines by the names of their sockets, at its start only: start it after the engine.
 It does not find an engine that listens on a TCP port.
 
@@ -105,11 +107,11 @@ What stays open:
 
 - **A pull request decides its own result.** The command and the tests are in the commit, so it can always say "green".
   Against that stands the approval, by somebody who has read it.
-- **A build can change what the next build does.** The home folder of the build user stays, because the caches are in
-  it, and so does what it writes to `/tmp`. A build can put a changed library into a cache, a setting into
-  `~/.gitconfig` or `~/.cargo/config.toml`, a program into `~/.local/bin`; the next build of the same build user uses
-  it, and its verdict is worth no more than that. So the builds of the merge queue need a runner with a build user and a
-  token of their own, and where one trial must not touch another, use a container for each build without a shared cache.
+- **A build can change what the next build does,** through what it writes to `/tmp` and, with `--cache FOLDER`, to that
+  folder. By default there is no cache. With it `$SERVEGIT_CACHE` stays from build to build, and the command says what
+  goes there (`export CARGO_HOME=$SERVEGIT_CACHE/cargo`). Whoever writes into the cache decides about every later build:
+  a build can put a changed library there, the next one uses it, and its verdict is worth no more than that. So never
+  give the builds of the merge queue the cache or the build user of the trials.
 - **A build can read every repository this runner has fetched.** Give a runner with `--repo` only what its builds may
   see.
 - **The network is open to a build,** and with it all that answers there without a password, like the metadata service
@@ -117,7 +119,8 @@ What stays open:
 - Memory, disk and the number of processes are not limited by the runner. The unit above limits memory and processes;
   for the disk use a quota.
 
-`--command-isolates` is your word that the command itself keeps the build away, and nothing is checked. If the word is
+`--command-isolates` is your word that the command itself keeps the build away, and nothing is checked. The command has
+the home folder of the runner. If the word is
 wrong, or if the build itself may use a container engine, it can read the credentials of the machine. The token of such
 a runner must never carry `queue_stage`.
 

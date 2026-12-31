@@ -64,7 +64,8 @@ impl Made {
         let kinds: Vec<&str> = self.kinds.iter().map(|k| k.as_str()).collect();
         let folder = self.folder.display();
         format!(
-            "Runner '{}' may claim {} of {}\nIn {folder}: runner.toml, key, key.pub, token\nStart it: sg runner start {folder}",
+            "Runner '{}' may claim {} of {}\nIn {folder}: runner.toml, key, key.pub, token\nStart it: sg runner start {folder}\n\
+            The --build-user must not be able to write to the home folder of its account; each build gets an empty one",
             self.name,
             kinds.join(", "),
             self.repo
