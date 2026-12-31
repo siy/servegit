@@ -3,6 +3,8 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use servegit_core::*;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::Command;
 use tokio_stream::StreamExt;
@@ -82,6 +84,11 @@ enum Commands {
     Worker {
         #[command(subcommand)]
         cmd: WorkerCmd,
+    },
+    /// Save the running server, all repositories and its host key, as one tar archive (admin)
+    Backup {
+        #[arg(long)]
+        output: PathBuf,
     },
     Events {
         #[arg(long, default_value_t = 0)]
@@ -411,6 +418,42 @@ impl Client {
             .map_err(|e| CliErr::generic(format!("failed parsing JSON response: {e}")))
     }
 
+    /// The answer's body as a file only its owner can read. It gets its name when it is whole.
+    async fn save(&self, path: &str, output: &std::path::Path) -> Result<u64, CliErr> {
+        let failed = |e: &dyn std::fmt::Display| CliErr::generic(format!("{}: {e}", output.display()));
+        let url = format!("{}{}", self.base_url.trim_end_matches('/'), path);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|e| CliErr::generic(format!("request failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            return Err(parse_error_response(status, &resp.text().await.unwrap_or_default()));
+        }
+        let mut part = output.as_os_str().to_owned();
+        part.push(".part");
+        let _ = std::fs::remove_file(&part);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&part)
+            .map_err(|e| failed(&e))?;
+        let mut bytes = 0;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| failed(&e))?;
+            file.write_all(&chunk).map_err(|e| failed(&e))?;
+            bytes += chunk.len() as u64;
+        }
+        file.sync_all().map_err(|e| failed(&e))?;
+        std::fs::rename(&part, output).map_err(|e| failed(&e))?;
+        Ok(bytes)
+    }
+
     async fn send_empty(
         &self,
         method: Method,
@@ -625,6 +668,13 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
             });
         }
         Commands::Auth { cmd: AuthCmd::Login { .. } } => unreachable!(),
+
+        Commands::Backup { output } => {
+            let bytes = client.save("/api/v1/backup", &output).await?;
+            print_output(cli.json, &serde_json::json!({ "output": output, "bytes": bytes }), || {
+                format!("{bytes} bytes written to {}", output.display())
+            });
+        }
 
         Commands::Principal { cmd } => match cmd {
             PrincipalCmd::Create { name, kind, admin } => {

@@ -53,6 +53,8 @@ pub struct AppState {
     /// Whatever changes refs or rows holds this for reading, taken once at its outermost point.
     /// Stopping and the snapshot of a backup hold it for writing: then nothing is half done.
     pub gate: Arc<RwLock<()>>,
+    /// Backup and repack, one at a time. Taken before the gate.
+    pub maintenance: Arc<tokio::sync::Mutex<()>>,
     /// Wakes the queue's own task (lib.rs).
     pub queue_wake: Arc<Notify>,
     pub(crate) pr_facts: Arc<std::sync::Mutex<std::collections::HashMap<crate::stacks_approvals::FactsKey, Arc<crate::stacks_approvals::PrFacts>>>>,
@@ -78,6 +80,7 @@ impl AppState {
             hook_sessions: HookSessions::default(),
             events_notify: Arc::new(Notify::new()),
             gate: Arc::new(RwLock::new(())),
+            maintenance: Arc::default(),
             queue_wake: Arc::new(Notify::new()),
             pr_facts: Arc::default(),
         }

@@ -15,6 +15,7 @@ use servegit_core::*;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
 pub fn router(state: AppState) -> Router {
@@ -102,6 +103,8 @@ pub fn router(state: AppState) -> Router {
         // Events
         .route("/api/v1/events", get(events_handler))
         .layer(middleware::from_fn_with_state(state.clone(), hold_gate))
+        // Outside of the gate, which it takes for writing itself.
+        .route("/api/v1/backup", post(backup))
         .with_state(state)
 }
 
@@ -118,6 +121,36 @@ async fn hold_gate(State(state): State<AppState>, req: Request, next: Next) -> R
             .into_response();
     };
     next.run(req).await
+}
+
+/// The archive as it is written. It breaks off when `tar` fails.
+async fn backup(State(state): State<AppState>, headers: HeaderMap) -> AppResult<Response> {
+    extract_auth(&state, &headers)?.require_admin()?;
+    let snapshot = crate::backup::snapshot(&state).await?;
+    let mut tar = snapshot.tar().stdout(std::process::Stdio::piped()).spawn()?;
+    let mut archive = tar.stdout.take().expect("piped");
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+    tokio::spawn(async move {
+        let _snapshot = snapshot;
+        loop {
+            let mut chunk = Vec::with_capacity(64 * 1024);
+            let read = archive.read_buf(&mut chunk).await;
+            let end = match read {
+                Ok(0) => match tar.wait().await {
+                    Ok(status) if crate::backup::tar_succeeded(status) => return,
+                    Ok(status) => Err(std::io::Error::other(format!("tar failed: {status}"))),
+                    Err(e) => Err(e),
+                },
+                Ok(_) => Ok(Bytes::from(chunk)),
+                Err(e) => Err(e),
+            };
+            let failed = end.is_err();
+            if tx.send(end).await.is_err() || failed {
+                return;
+            }
+        }
+    });
+    Ok(Body::from_stream(ReceiverStream { rx }).into_response())
 }
 
 async fn healthz() -> impl IntoResponse {

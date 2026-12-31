@@ -1,5 +1,7 @@
 //! The daemon as an operator meets it: the real program, started and stopped by signals.
 
+mod common;
+
 use reqwest::Method;
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
@@ -39,17 +41,7 @@ impl Site {
     async fn start(config: &str) -> Site {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
-        let config = config.replace("$DIR", d.to_str().unwrap());
-        let (http_port, ssh_port) = (free_port(), free_port());
-        std::fs::create_dir(d.join("bin")).unwrap();
-        std::fs::write(
-            d.join("servegit.toml"),
-            format!(
-                "data_dir = \"{}\"\nhttp_addr = \"127.0.0.1:{http_port}\"\nssh_addr = \"127.0.0.1:{ssh_port}\"\n{config}",
-                d.join("data").display()
-            ),
-        )
-        .unwrap();
+        let (http_port, ssh_port) = Self::configure(d, config);
         let admin = ok(Self::command(d).args(["init-admin"]).output().unwrap());
         let admin: Value = serde_json::from_str(&admin).unwrap();
         let site = Site {
@@ -86,6 +78,22 @@ impl Site {
             .unwrap());
         site.commit("second");
         site
+    }
+
+    /// Write the configuration file, with ports of its own.
+    fn configure(d: &Path, config: &str) -> (u16, u16) {
+        let config = config.replace("$DIR", d.to_str().unwrap());
+        let (http_port, ssh_port) = (free_port(), free_port());
+        std::fs::create_dir(d.join("bin")).unwrap();
+        std::fs::write(
+            d.join("servegit.toml"),
+            format!(
+                "data_dir = \"{}\"\nhttp_addr = \"127.0.0.1:{http_port}\"\nssh_addr = \"127.0.0.1:{ssh_port}\"\n{config}",
+                d.join("data").display()
+            ),
+        )
+        .unwrap();
+        (http_port, ssh_port)
     }
 
     fn command(dir: &Path) -> Command {
@@ -133,9 +141,13 @@ impl Site {
     }
 
     async fn call(&self, method: Method, path: &str, body: Value) -> Value {
+        self.call_as(&self.token, method, path, body).await
+    }
+
+    async fn call_as(&self, token: &str, method: Method, path: &str, body: Value) -> Value {
         let resp = reqwest::Client::new()
             .request(method, format!("{}{path}", self.http))
-            .bearer_auth(&self.token)
+            .bearer_auth(token)
             .json(&body)
             .send()
             .await
@@ -197,14 +209,30 @@ impl Site {
 
     /// The server's `git update-ref` takes `secs` seconds from now on.
     fn slow_ref_updates(&self, secs: u32) {
+        self.slow_git("update-ref", &secs.to_string());
+    }
+
+    /// The server's `git <command>` begins `secs` seconds late from now on.
+    fn slow_git(&self, command: &str, secs: &str) {
         let git = ok(Command::new("sh").args(["-c", "command -v git"]).output().unwrap());
         let file = self.path("bin/git");
         std::fs::write(
             &file,
-            format!("#!/bin/sh\ncase \"$*\" in *update-ref*) sleep {secs};; esac\nexec {git} \"$@\"\n"),
+            format!("#!/bin/sh\ncase \" $* \" in *\" {command} \"*) sleep {secs};; esac\nexec {git} \"$@\"\n"),
         )
         .unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Stop the server, add to its configuration file and start it again.
+    async fn restart_with(&mut self, config: &str) {
+        self.signal(libc::SIGTERM);
+        assert!(self.wait_for_end().await.success());
+        let file = self.path("servegit.toml");
+        let old = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, old + &config.replace("$DIR", self.dir.path().to_str().unwrap())).unwrap();
+        self.daemon = Self::spawn(self.dir.path());
+        self.wait_until_up().await;
     }
 }
 
@@ -431,4 +459,339 @@ async fn verdict_about_another_tree_is_refused_and_a_second_one_changes_nothing(
     assert_eq!(report(&tree, false, "second").await, 409);
     assert_eq!(site.call(Method::GET, &job, json!({})).await["state"], "passed");
     assert_eq!(site.call(Method::GET, &format!("{job}/log"), json!({})).await, "first");
+}
+
+// ---- the row to `main`, and saving it --------------------------------------------------------
+
+const QUICK: &str = "reconcile_interval_secs = 1\n";
+
+impl Site {
+    /// Lets `reviewer` approve what the admin pushes, and gives every commit from here on a green build. Returns the reviewer's token.
+    async fn open_the_row(&self) -> String {
+        let config = json!({"approval_rules": [{"path_glob": "**", "required_count": 1}], "lease_timeout_secs": 12});
+        self.call(Method::PATCH, "/repos/default/app/config", config).await;
+        self.call(Method::POST, "/principals", json!({"name": "reviewer", "kind": "agent"})).await;
+        self.call(Method::PUT, "/repos/default/app/members/reviewer", json!({"role": "write"})).await;
+        let token = self
+            .call(Method::POST, "/principals/reviewer/tokens", json!({"name": "t", "scopes": ["repo:write"]}))
+            .await;
+        token["token"].as_str().unwrap().to_string()
+    }
+
+    /// A pull request of one new file, approved and waiting in the row.
+    async fn send_into_row(&self, reviewer: &str, name: &str) -> i64 {
+        std::fs::write(self.path("work/build.sh"), "true").unwrap();
+        self.commit(name);
+        ok(self.push(&format!("HEAD:refs/heads/{name}")));
+        let pull = self.call(Method::POST, "/repos/default/app/pulls", new_pull(name)).await;
+        let number = pull["number"].as_i64().unwrap();
+        let pull = format!("/repos/default/app/pulls/{number}");
+        self.call_as(reviewer, Method::POST, &format!("{pull}/approve"), json!({})).await;
+        self.call(Method::POST, &format!("{pull}/enqueue"), json!({"priority": 0})).await;
+        number
+    }
+
+    async fn wait_until_merged(&self, number: i64) {
+        let start = Instant::now();
+        loop {
+            // It may not be there yet.
+            let get = reqwest::Client::new().get(format!("{}/repos/default/app/pulls/{number}", self.http));
+            let pull: Value = get.bearer_auth(&self.token).send().await.unwrap().json().await.unwrap();
+            if pull["state"] == "merged" {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(90), "{pull}\n{}", self.log());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    async fn save(&self, archive: &Path) {
+        let resp = reqwest::Client::new()
+            .post(format!("{}/backup", self.http))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+        std::fs::write(archive, resp.bytes().await.unwrap()).unwrap();
+    }
+
+    /// A second server on what the archive holds, not started yet; its users have their keys and clones.
+    fn restored_from(&self, archive: &Path) -> (TempDir, u16, u16) {
+        let dir = tempfile::tempdir().unwrap();
+        let (http_port, ssh_port) = Self::configure(dir.path(), QUICK);
+        ok(Self::command(dir.path())
+            .args(["backup", "restore", "--archive"])
+            .arg(archive)
+            .arg("--target-dir")
+            .arg(dir.path().join("data"))
+            .output()
+            .unwrap());
+        ok(Command::new("cp").arg("-pR").args([self.path("work"), self.path("key")]).arg(dir.path()).output().unwrap());
+        (dir, http_port, ssh_port)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_under_load_is_one_moment_and_a_server_starts_on_it() {
+    let site = std::sync::Arc::new(Site::start(QUICK).await);
+    let reviewer = site.open_the_row().await;
+    // Between the intent of a landing and its end is a second now: a snapshot that does not wait falls into it.
+    site.slow_ref_updates(1);
+    let _runner = site.runner("r1");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let load = tokio::spawn({
+        let (site, stop, reviewer) = (site.clone(), stop.clone(), reviewer.clone());
+        async move {
+            let mut last = 0;
+            for n in 0.. {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                last = site.send_into_row(&reviewer, &format!("load{n}")).await;
+            }
+            last
+        }
+    });
+
+    let archives: Vec<PathBuf> = (0..6).map(|n| site.path(&format!("backup{n}.tar"))).collect();
+    for (n, archive) in archives.iter().enumerate() {
+        site.wait_until_merged(2 * n as i64 + 1).await;
+        site.save(archive).await;
+    }
+    assert!(!load.is_finished());
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let last = load.await.unwrap();
+    site.wait_until_merged(last).await;
+    assert!(!site.path("data/backup.tmp").exists());
+
+    for archive in &archives {
+        let verified = ok(Site::command(site.dir.path()).args(["backup", "verify", "--archive"]).arg(archive).output().unwrap());
+        let verified: Value = serde_json::from_str(&verified).unwrap();
+        assert!(verified["objects_verified"].as_u64().unwrap() > 0, "{verified}");
+
+        // Database and refs are from the same moment, before a start could heal anything.
+        let (dir, ..) = site.restored_from(archive);
+        let db = rusqlite::Connection::open(dir.path().join("data/servegit.db")).unwrap();
+        let pending: i64 = db.query_row("SELECT count(*) FROM ref_ops WHERE state = 'pending'", [], |r| r.get(0)).unwrap();
+        assert_eq!(pending, 0);
+        let refs = refs_of(&dir.path().join("data/repos/default/app.git"));
+        let main: String = db
+            .query_row("SELECT target_oid FROM ref_ops WHERE state = 'committed' ORDER BY id DESC LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert!(refs.contains(&format!("{main} commit\trefs/heads/main")), "{main}\n{refs}");
+        let mut open = db.prepare("SELECT number, head_oid FROM pull_requests").unwrap();
+        let open: Vec<(i64, String)> = open.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
+        for (number, head) in open {
+            assert!(refs.contains(&format!("{head} commit\trefs/pull/{number}/head")), "{number} {head}\n{refs}");
+        }
+    }
+
+    let (dir, http_port, ssh_port) = site.restored_from(&archives[5]);
+    let key = |data: PathBuf| {
+        use std::os::unix::fs::MetadataExt;
+        let key = data.join("ssh_host_ed25519_key");
+        (std::fs::read(&key).unwrap(), std::fs::metadata(&key).unwrap().mode() & 0o777)
+    };
+    assert_eq!(key(dir.path().join("data")), key(site.path("data")));
+    assert_eq!(key(site.path("data")).1, 0o600);
+    let restored = Site {
+        daemon: Site::spawn(dir.path()),
+        http: format!("http://127.0.0.1:{http_port}/api/v1"),
+        ssh_port,
+        token: site.token.clone(),
+        dir,
+    };
+    restored.wait_until_up().await;
+    let _runner = restored.runner("r1");
+    let new = restored.send_into_row(&reviewer, "after").await;
+    restored.wait_until_merged(new).await;
+}
+
+impl Site {
+    fn sg(&self, token: &str, args: &[&str]) -> Output {
+        Command::new(common::sg_program())
+            .args(["--url", self.http.trim_end_matches("/api/v1"), "--token", token])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn servegitd(&self, args: &[&str]) -> Output {
+        Self::command(self.dir.path()).args(args).output().unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_backup_commands_write_for_their_owner_only_and_a_cut_archive_is_refused() {
+    let mut site = Site::start("").await;
+    let reviewer = site.open_the_row().await;
+    let (online, offline) = (site.path("online.tar"), site.path("offline.tar"));
+    let mode = |file: &Path| std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+
+    let save = ["backup", "--output", online.to_str().unwrap()];
+    assert!(!site.sg(&reviewer, &save).status.success());
+    assert!(!online.exists() && !site.path("online.tar.part").exists());
+    ok(site.sg(&site.token, &save));
+    assert_eq!(mode(&online), 0o600);
+
+    let create = ["backup", "create", "--output", offline.to_str().unwrap()];
+    let refused = site.servegitd(&create);
+    assert!(!refused.status.success() && !offline.exists());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("sg backup"), "{refused:?}");
+    site.signal(libc::SIGTERM);
+    assert!(site.wait_for_end().await.success());
+    ok(site.servegitd(&create));
+    assert_eq!(mode(&offline), 0o600);
+
+    for archive in [&online, &offline] {
+        ok(site.servegitd(&["backup", "verify", "--archive", archive.to_str().unwrap()]));
+        let whole = std::fs::read(archive).unwrap();
+        let manifest = whole.windows(14).rposition(|w| w == b"manifest.json\0").unwrap();
+        for (n, end) in [512, whole.len() / 2, manifest, manifest + 512].into_iter().enumerate() {
+            let cut = site.path(&format!("cut{n}.tar"));
+            std::fs::write(&cut, &whole[..end]).unwrap();
+            let target = archive.with_extension(n.to_string());
+            let restore = ["backup", "restore", "--archive", cut.to_str().unwrap(), "--target-dir", target.to_str().unwrap()];
+            assert!(!site.servegitd(&restore).status.success(), "cut at {end} of {}", whole.len());
+        }
+    }
+}
+
+fn branches_of(repo: &Path) -> String {
+    ok(Command::new("git").arg("--git-dir").arg(repo).args(["for-each-ref", "refs/heads"]).output().unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mirror_follows_and_holds_nothing_up_while_it_is_away() {
+    let mut site = Site::start(QUICK).await;
+    let reviewer = site.open_the_row().await;
+    site.call(Method::POST, "/repos", json!({"name": "empty"})).await;
+    let (mirror, away, other) = (site.path("mirror-hunter2.git"), site.path("away.git"), site.path("other.git"));
+    for new in [&mirror, &other] {
+        ok(Command::new("git").args(["init", "-q", "--bare"]).arg(new).output().unwrap());
+    }
+    ok(Command::new("git").arg("--git-dir").arg(&other).args(["fetch", "-q"]).arg(site.repo()).arg("main:kept").output().unwrap());
+    let kept = branches_of(&other);
+    ok(site.push("HEAD:refs/heads/before"));
+    let mirrors = "[mirrors]\n\"default/app\" = \"$DIR/mirror-hunter2.git\"\n\"default/empty\" = \"$DIR/other.git\"\n";
+    site.restart_with(mirrors).await;
+    let _runner = site.runner("r1");
+    let same_within = async |secs: u64| {
+        let start = Instant::now();
+        while branches_of(&site.repo()) != branches_of(&mirror) {
+            assert!(start.elapsed() < Duration::from_secs(secs), "{}\n{}", branches_of(&mirror), site.log());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    same_within(10).await;
+
+    let merged = site.send_into_row(&reviewer, "one").await;
+    site.wait_until_merged(merged).await;
+    same_within(10).await;
+    ok(site.push(":refs/heads/before"));
+    same_within(10).await;
+    assert!(!branches_of(&mirror).contains("before"));
+
+    // Away for a minute, and the push to it hangs all that time.
+    site.slow_git("push", "60");
+    std::fs::rename(&mirror, &away).unwrap();
+    let start = Instant::now();
+    ok(site.push(":refs/heads/one"));
+    for name in ["two", "three"] {
+        let merged = site.send_into_row(&reviewer, name).await;
+        site.wait_until_merged(merged).await;
+    }
+    assert!(start.elapsed() < Duration::from_secs(40), "{:?}", start.elapsed());
+    while !site.log().contains("the mirror is behind") {
+        assert!(start.elapsed() < Duration::from_secs(90), "{}", site.log());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    std::fs::remove_file(site.path("bin/git")).unwrap();
+    std::fs::rename(&away, &mirror).unwrap();
+    same_within(40).await;
+    let there = branches_of(&mirror);
+    assert!(there.contains("three") && !there.contains("one"), "{there}");
+    assert_eq!(branches_of(&other), kept);
+
+    // The address holds a secret.
+    let events = site.call(Method::GET, "/events?since=0&limit=1000", json!({})).await;
+    let repo = site.call(Method::GET, "/repos/default/app", json!({})).await;
+    for text in [site.log(), events.to_string(), repo.to_string()] {
+        assert!(!text.is_empty() && !text.contains("hunter2"), "{text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_nightly_repack_drops_no_object_and_pushes_go_on() {
+    let mut site = Site::start(QUICK).await;
+    let git = |args: &[&str]| Command::new("git").arg("--git-dir").arg(site.repo()).args(args).output().unwrap();
+    // Two commits that no ref but a row names, one in a pack and one loose.
+    let mut dropped = Vec::new();
+    ok(site.push("HEAD:refs/heads/topic"));
+    site.call(Method::POST, "/repos/default/app/pulls", new_pull("topic")).await;
+    ok(git(&["repack", "-q", "-a", "-d"]));
+    for text in ["again", "and again"] {
+        dropped.push(ok(site.git(&["rev-parse", "HEAD"])));
+        ok(site.git(&["commit", "-q", "--amend", "-m", text]));
+        ok(site.push("+HEAD:refs/heads/topic"));
+    }
+    let db = rusqlite::Connection::open(site.path("data/servegit.db")).unwrap();
+    let reachable = ok(git(&["rev-list", "--all"]));
+    for oid in &dropped {
+        let rows: i64 = db.query_row("SELECT count(*) FROM pr_head_history WHERE head_oid = ?1", [oid], |r| r.get(0)).unwrap();
+        assert!(rows == 1 && !reachable.contains(oid.as_str()), "{oid}");
+    }
+    drop(db);
+    let logs = site.path("data/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    for (name, days) in [("8.log", 31), ("9.log", 29)] {
+        let file = std::fs::File::create(logs.join(name)).unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(days * 24 * 3600)).unwrap();
+    }
+
+    let repack_runs = async |mark: &str, site: &Site| {
+        let start = Instant::now();
+        while processes(mark) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(90), "{}", site.log());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    // A little ahead: the hour may end while the server starts.
+    let hour = (now + 5) / 3600 % 24;
+    // Of this run only: a red run can leave its processes behind.
+    let (long, short) = (format!("77.{}", std::process::id()), format!("8.{}", std::process::id()));
+    let (long_runs, short_runs) = (format!("sleep {long}"), format!("sleep {short}"));
+    site.slow_git("repack", &long);
+    site.restart_with(&format!("repack_hour_utc = {hour}\n")).await;
+    repack_runs(&long_runs, &site).await;
+    assert!(std::fs::read_to_string(site.repo().join("packed-refs")).unwrap().contains("refs/heads/topic"));
+
+    // A stop ends it with all its processes: a git left alone would keep the next start from beginning.
+    site.slow_git("repack", &short);
+    site.restart_with("").await;
+    assert_eq!(processes(&long_runs), 0);
+    repack_runs(&short_runs, &site).await;
+
+    // The repack runs. A backup waits for its end, a push does not wait for either.
+    let archive = site.path("backup.tar");
+    let pushing = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        site.commit("during");
+        ok(site.push("HEAD:refs/heads/during"));
+        assert!(!site.log().contains("repacked"), "{}", site.log());
+    };
+    tokio::join!(site.save(&archive), pushing);
+    assert!(site.log().contains("repacked"), "{}", site.log());
+
+    let git = |args: &[&str]| Command::new("git").arg("--git-dir").arg(site.repo()).args(args).output().unwrap();
+    for oid in &dropped {
+        ok(git(&["cat-file", "-e", oid]));
+    }
+    ok(git(&["fsck", "--full"]));
+    let count = ok(git(&["count-objects", "-v"]));
+    assert!(count.starts_with("count: 0\n"), "{count}");
+    assert!(site.refs().contains("refs/heads/during"));
+    assert!(!logs.join("8.log").exists() && logs.join("9.log").exists());
 }

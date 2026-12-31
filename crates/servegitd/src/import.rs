@@ -3,6 +3,7 @@
 use crate::error::{AppError, AppResult};
 use crate::git;
 use crate::service::AppState;
+use rusqlite::OptionalExtension;
 use servegit_core::*;
 use std::path::Path;
 
@@ -18,7 +19,10 @@ impl AppState {
         let repo = match self.get_repo(org, name) {
             Err(e) if e.code == ErrorCode::NotFound => {
                 let req = CreateRepoRequest { org: Some(org.into()), name: name.into(), default_branch: None, config: None };
-                let admin = self.db.with_conn(|c| Ok(c.query_row("SELECT id FROM principals WHERE is_admin = 1 ORDER BY id LIMIT 1", [], |r| r.get(0))?))?;
+                let admin = self.db.with_conn(|c| {
+                    let admin = c.query_row("SELECT id FROM principals WHERE is_admin = 1 ORDER BY id LIMIT 1", [], |r| r.get(0)).optional()?;
+                    admin.ok_or_else(|| AppError::conflict("there is no admin yet: run `servegitd init-admin` first"))
+                })?;
                 self.create_repo(admin, req).await?
             }
             found => found?,
