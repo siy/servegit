@@ -282,7 +282,8 @@ impl Runner {
     fn disk_full(&self) -> bool {
         let log = self.log_tail().unwrap_or_default();
         let step = log.rsplit("\n==> ").next().unwrap_or_default();
-        let said = step.lines().any(|l| l.ends_with(": No space left on device") || l.ends_with(": Disk quota exceeded"));
+        let full = [": No space left on device", ": Disk quota exceeded", " write error. Out of diskspace"];
+        let said = step.lines().any(|line| full.iter().any(|end| line.ends_with(end)));
         said || statvfs(&self.work).is_ok_and(|disk| disk.blocks_available() * disk.fragment_size() < 16 * 1024 * 1024)
     }
 

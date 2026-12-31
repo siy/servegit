@@ -231,11 +231,17 @@ impl Site {
 
     /// The server's `git <command>` begins `secs` seconds late from now on.
     fn slow_git(&self, command: &str, secs: &str) {
+        self.other_git("bin", command, &format!("sleep {secs}"));
+    }
+
+    /// In the folder `bin` a git that runs `first` before each `git <command>`.
+    fn other_git(&self, bin: &str, command: &str, first: &str) {
         let git = ok(Command::new("sh").args(["-c", "command -v git"]).output().unwrap());
-        let file = self.path("bin/git");
+        let file = self.path(bin).join("git");
+        std::fs::create_dir_all(self.path(bin)).unwrap();
         std::fs::write(
             &file,
-            format!("#!/bin/sh\ncase \" $* \" in *\" {command} \"*) sleep {secs};; esac\nexec {git} \"$@\"\n"),
+            format!("#!/bin/sh\ncase \" $* \" in *\" {command} \"*) {first};; esac\nexec {git} \"$@\"\n"),
         )
         .unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -352,6 +358,7 @@ impl Site {
             .args(["--name", name, "--time-limit", "5"])
             .args(more)
             .args(["--", "sh", "build.sh"])
+            .env("PATH", format!("{}:{}", self.path("runner-bin").display(), std::env::var("PATH").unwrap()))
             .env("RUNNERS_OWN", "runners-own-setting")
             .env("HOME", self.path("home"))
             .env("GIT_SSH_COMMAND", "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null")
@@ -487,6 +494,24 @@ async fn a_runner_that_git_refuses_takes_no_other_job_until_it_is_let_in() {
     std::fs::rename(&right, &key).unwrap();
     site.wait_until_merged(pull).await;
     assert!(site.said("r1").contains("\ngit can read ssh://"), "{}", site.said("r1"));
+}
+
+/// With the words of git 2.47 on a full disk, of which none is "No space left on device".
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
+async fn a_disk_that_is_full_at_the_checkout_uses_up_no_try() {
+    let site = Site::start("").await;
+    let full = "echo 'error: unable to write file big\nfatal: sha1 file '$PWD/.git/index.lock' write error. Out of diskspace' >&2; exit 128";
+    site.other_git("runner-bin", "checkout", full);
+    let _runner = site.runner("r1");
+    let job = site.trial("job", "true", &[]).await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let waits = site.call(Method::GET, &job, json!({})).await;
+    assert_eq!((&waits["state"], &waits["attempt"]), (&json!("queued"), &json!(0)), "{waits} {}", site.said("r1"));
+    assert!(waits["result"]["first_error"].as_str().unwrap().contains("git checkout failed"), "{waits}");
+
+    std::fs::remove_file(site.path("runner-bin/git")).unwrap();
+    assert_eq!(site.verdict(&job).await["attempt"], 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
