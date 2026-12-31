@@ -2246,6 +2246,14 @@ impl AppState {
         if removed_locks > 0 {
             tracing::warn!(removed_locks, "reaped stale git lock files at startup");
         }
+        for repo in self.list_all_repos()? {
+            // A repository that cannot be cleaned is no reason to keep the others away from their users.
+            match git::remove_leftover_objects(&self.repo_path(&repo.org, &repo.name)) {
+                Ok(0) => {}
+                Ok(removed) => tracing::warn!(repo = repo.name, removed, "removed what killed git processes left"),
+                Err(e) => tracing::warn!(repo = repo.name, "leftovers of killed git processes stay: {e}"),
+            }
+        }
 
         // CRITICAL: Reconcile pending `ref_ops` BEFORE deleting leftover `in_progress` idempotency keys
         // so crash-recovered `branch land` ops preserve their cached idempotency replay!

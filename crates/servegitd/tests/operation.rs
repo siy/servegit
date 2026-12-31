@@ -1572,6 +1572,42 @@ async fn a_server_from_a_backup_leaves_a_newer_mirror_alone_until_an_admin_says_
     same_within(&restored, 40).await;
 }
 
+/// What a killed push or repack leaves can be as large as all it was sent, and git never removes it by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_removes_what_killed_git_processes_left() {
+    let mut site = Site::start("").await;
+    // A branch may be named like a leftover.
+    ok(site.push("HEAD:refs/heads/tmp_objdir-incoming-mine"));
+    let refs = site.refs();
+    let leftovers = |site: &Site| -> Vec<String> {
+        let names = |folder: &str| std::fs::read_dir(site.repo().join(folder)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+        [names("objects"), names("objects/pack")].concat().into_iter().filter(|n| n.starts_with("tmp_")).collect()
+    };
+
+    let noise = Command::new("head").args(["-c", "60000000", "/dev/urandom"]).output().unwrap().stdout;
+    std::fs::write(site.path("work/noise"), noise).unwrap();
+    site.commit("large");
+    std::thread::scope(|scope| {
+        let push = scope.spawn(|| site.push("HEAD:refs/heads/large"));
+        let start = Instant::now();
+        while leftovers(&site).is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(20) && !push.is_finished(), "no push seen at work");
+        }
+        site.signal(libc::SIGKILL);
+        ok(Command::new("pkill").args(["-9", "-f"]).arg(site.repo()).output().unwrap());
+        assert!(!push.join().unwrap().status.success());
+    });
+    site.wait_for_end().await;
+    std::fs::write(site.repo().join("objects/pack/tmp_pack_x"), "of a repack").unwrap();
+    assert_eq!(leftovers(&site).len(), 2);
+
+    site.daemon = Site::spawn(site.dir.path());
+    site.wait_until_up().await;
+    assert_eq!(leftovers(&site), Vec::<String>::new());
+    assert_eq!(site.refs(), refs);
+    ok(site.push("HEAD:refs/heads/large"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_nightly_repack_drops_no_object_and_pushes_go_on() {
     let mut site = Site::start(QUICK).await;
