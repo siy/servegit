@@ -2245,6 +2245,8 @@ impl AppState {
         // Abort any jobs stuck in `pending_ref` from a crash during trial ref creation.
         self.reap_pending_ref_jobs(0).await?;
 
+        self.carry_over_cut_off_approvals().await?;
+
         self.run_reconcile_pass().await
     }
 

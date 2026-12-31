@@ -2048,6 +2048,30 @@ async fn a_child_whose_parent_landed_is_moved_by_a_later_pass() {
     assert_eq!(h.pr(child).state, PrState::Merged);
 }
 
+/// The daemon is killed after a child moved onto the branch and before its approvals were carried to the new head: they are still
+/// those of the old one, and nobody would give them again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approvals_a_crash_left_at_the_old_head_are_carried_over_at_the_start() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    let (parent, child) = h.stack(&a, &b).await;
+    h.enqueue(&a, parent).await;
+    h.build("demo", &runner, &[], &[]).await;
+    let moved = h.pr(child);
+    assert_ne!(moved.restacked_oid.unwrap(), moved.head_oid);
+    let of_child = format!("pr_id = (SELECT id FROM pull_requests WHERE number = {child})");
+    assert_eq!(h.sql(&format!("UPDATE pr_approvals SET state = 'active', verified_head_oid = orig_head_oid WHERE {of_child}")), 1);
+    assert!(!h.approved(&a, child).await);
+
+    h.server.state.startup_recovery().await.unwrap();
+    assert!(h.approved(&a, child).await);
+    // What nobody approved is not carried: the content of the old head was another one.
+    assert_eq!(h.sql(&format!("UPDATE pr_approvals SET state = 'active', verified_head_oid = orig_base_oid, orig_head_oid = orig_base_oid WHERE {of_child}")), 1);
+    h.server.state.startup_recovery().await.unwrap();
+    assert!(!h.approved(&a, child).await);
+}
+
 /// Two people and a stack: the parent's commits are not the child's, before and after the parent landed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_approval_by_the_parents_author_outlives_the_landing() {

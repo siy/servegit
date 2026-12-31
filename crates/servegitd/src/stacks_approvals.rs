@@ -3,7 +3,7 @@ use crate::error::{AppError, AppResult};
 use crate::git::{self, RefUpdate};
 use crate::merge::{self, MergeOutcome};
 use crate::service::AppState;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::json;
 use servegit_core::*;
 use std::collections::{BTreeSet, HashSet};
@@ -794,15 +794,30 @@ impl AppState {
     /// Fail-closed cancellation of active approvals if re-evaluation fails unexpectedly.
     pub fn cancel_all_pr_approvals_fail_closed(&self, repo: &Repo, pr_number: i64, reason: &str) {
         if let Ok(pr) = self.get_pr_row(repo.id, pr_number) {
-            let _ = self.db.with_immediate_tx(|tx| {
-                tx.execute(
-                    "UPDATE pr_approvals SET state = 'cancelled', cancel_reason = ?1, updated_at = ?2
-                     WHERE pr_id = ?3 AND state IN ('active', 'carried_over')",
-                    params![reason, now_ms(), pr.id],
-                )?;
-                Ok(())
-            });
+            let _ = self.db.with_immediate_tx(|tx| cancel_approvals_tx(tx, pr.id, reason));
         }
+    }
+
+    /// A PR gets a new head in one step, and its approvals follow in a second one with work of git in between. After a crash
+    /// between them the approvals are still those of the old head: the second step is done now.
+    pub(crate) async fn carry_over_cut_off_approvals(&self) -> AppResult<()> {
+        let behind: Vec<(i64, i64)> = self.db.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT p.repo_id, p.number FROM pull_requests p JOIN pr_approvals a ON a.pr_id = p.id
+                 WHERE p.state = 'open' AND a.state IN ('active', 'carried_over')
+                   AND a.verified_head_oid != COALESCE(p.restacked_oid, p.head_oid)",
+            )?;
+            Ok(stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?)
+        })?;
+        for (repo_id, number) in behind {
+            let repo = self.get_repo_by_id(repo_id)?;
+            let _guard = self.coordinator.lock_repo(repo_id).await;
+            if let Err(e) = self.reevaluate_pr_approvals_locked(&repo, number).await {
+                tracing::warn!(pr = number, "approval re-evaluation failed: {e}");
+                self.cancel_all_pr_approvals_fail_closed(&repo, number, "reevaluation_error");
+            }
+        }
+        Ok(())
     }
 
     /// Evaluate per-path approval rules from `repo.config.approval_rules` (loaded from protected main config).
@@ -1037,12 +1052,20 @@ impl AppState {
                     insert_event_tx(tx, Some(repo.id), None, "pr.restack_conflict", "pull_request", &child.to_string(),
                         &json!({ "number": child, "from_parent_pr": parent, "onto_oid": onto, "files": files, "message": message,
                                  "action_required_by": "author" }))?;
-                    Ok(())
+                    cancel_approvals_tx(tx, pr.id, "restack_conflict_after_parent_land")
                 })?;
-                self.cancel_all_pr_approvals_fail_closed(repo, child, "restack_conflict_after_parent_land");
             }
         }
         self.notify_events();
         Ok(())
     }
+}
+
+fn cancel_approvals_tx(tx: &Transaction<'_>, pr_id: i64, reason: &str) -> AppResult<()> {
+    tx.execute(
+        "UPDATE pr_approvals SET state = 'cancelled', cancel_reason = ?1, updated_at = ?2
+         WHERE pr_id = ?3 AND state IN ('active', 'carried_over')",
+        params![reason, now_ms(), pr_id],
+    )?;
+    Ok(())
 }
