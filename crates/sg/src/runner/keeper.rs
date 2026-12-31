@@ -283,9 +283,18 @@ impl Keepers {
 mod tests {
     use super::*;
 
+    /// In a process of its own: what the tests beside it start is left behind too, and would be killed.
     #[test]
-    #[expect(clippy::zombie_processes, reason = "`kill_left_behind` has to reap them")]
     fn the_dead_do_not_count_but_a_process_without_its_first_thread_does() {
+        let alone = Command::new(std::env::current_exe().unwrap()).args(["--ignored", "--exact", "runner::keeper::tests::alone"]).output();
+        let said = String::from_utf8(alone.unwrap().stdout).unwrap();
+        assert!(said.contains("1 passed"), "{said}");
+    }
+
+    #[test]
+    #[ignore = "started by the test above"]
+    #[expect(clippy::zombie_processes, reason = "`kill_left_behind` has to reap them")]
+    fn alone() {
         let two_threads = "import ctypes, threading, time
 threading.Thread(target=time.sleep, args=(98769,)).start()
 ctypes.CDLL(None).pthread_exit(None)";
