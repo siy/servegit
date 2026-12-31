@@ -175,7 +175,7 @@ impl AppState {
         if pr.state != PrState::Open {
             return Err(AppError::conflict(format!("cannot enqueue PR #{pr_number} in state '{:?}'", pr.state)));
         }
-        if !repo.config.is_protected_branch(&pr.base_branch) {
+        if !repo.is_protected_branch(&pr.base_branch) {
             return Err(AppError::conflict(format!("PR #{pr_number} is for '{}', which has no queue", pr.base_branch)));
         }
         // `waiting` until the next pass looks at approval and parent: nothing here depends on how many others wait.

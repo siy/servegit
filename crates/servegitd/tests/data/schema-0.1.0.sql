@@ -1,0 +1,276 @@
+CREATE TABLE IF NOT EXISTS orgs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug        TEXT NOT NULL UNIQUE,
+    created_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS principals (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL UNIQUE,
+    kind        TEXT NOT NULL CHECK(kind IN ('user', 'agent', 'service')),
+    is_admin    INTEGER NOT NULL DEFAULT 0 CHECK(is_admin IN (0, 1)),
+    created_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ssh_keys (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    principal_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+    title        TEXT NOT NULL,
+    key_type     TEXT NOT NULL,
+    key_blob     TEXT NOT NULL UNIQUE,
+    fingerprint  TEXT NOT NULL UNIQUE,
+    created_at   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS api_tokens (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    principal_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+    name         TEXT NOT NULL,
+    token_hash   TEXT NOT NULL UNIQUE,
+    scopes_json  TEXT NOT NULL,
+    expires_at   INTEGER,
+    revoked_at   INTEGER,
+    created_at   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS repos (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    org_id         INTEGER NOT NULL REFERENCES orgs(id),
+    name           TEXT NOT NULL,
+    default_branch TEXT NOT NULL DEFAULT 'main',
+    config_json    TEXT NOT NULL,
+    created_at     INTEGER NOT NULL,
+    UNIQUE(org_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS repo_memberships (
+    repo_id      INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    principal_id INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+    role         TEXT NOT NULL CHECK(role IN ('read', 'ci_worker', 'write', 'land', 'admin')),
+    PRIMARY KEY(repo_id, principal_id)
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor_id     INTEGER REFERENCES principals(id),
+    action       TEXT NOT NULL,
+    target_type  TEXT NOT NULL,
+    target_id    TEXT NOT NULL,
+    details_json TEXT NOT NULL,
+    created_at   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ref_ops (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id             INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    branch              TEXT NOT NULL,
+    expected_old_oid    TEXT NOT NULL,
+    target_oid          TEXT NOT NULL,
+    domain_payload_json TEXT NOT NULL,
+    state               TEXT NOT NULL CHECK(state IN ('pending', 'committed', 'aborted')),
+    error_text          TEXT,
+    created_at          INTEGER NOT NULL,
+    completed_at        INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_ref_ops_state ON ref_ops(state);
+
+CREATE TABLE IF NOT EXISTS pull_requests (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id           INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    number            INTEGER NOT NULL,
+    author_id         INTEGER NOT NULL REFERENCES principals(id),
+    title             TEXT NOT NULL,
+    body              TEXT NOT NULL DEFAULT '',
+    state             TEXT NOT NULL CHECK(state IN ('open', 'merged', 'closed')),
+    base_branch       TEXT NOT NULL,
+    head_branch       TEXT NOT NULL,
+    base_oid          TEXT NOT NULL,
+    head_oid          TEXT NOT NULL,
+    merge_strategy    TEXT NOT NULL CHECK(merge_strategy IN ('squash', 'merge', 'rebase')),
+    depends_on_pr_id  INTEGER REFERENCES pull_requests(id),
+    parent_base_oid   TEXT,
+    restacked_oid     TEXT,
+    resolution_diff   TEXT,
+    merged_commit_oid TEXT,
+    merged_by         INTEGER REFERENCES principals(id),
+    merged_at         INTEGER,
+    closed_at         INTEGER,
+    meta_json         TEXT NOT NULL DEFAULT '{}',
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL,
+    UNIQUE(repo_id, number)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pr_open_branch_pair
+    ON pull_requests(repo_id, head_branch, base_branch) WHERE state = 'open';
+CREATE INDEX IF NOT EXISTS idx_pr_repo_state ON pull_requests(repo_id, state);
+CREATE INDEX IF NOT EXISTS idx_pr_depends ON pull_requests(depends_on_pr_id) WHERE depends_on_pr_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS pr_head_history (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    pr_id       INTEGER NOT NULL REFERENCES pull_requests(id) ON DELETE CASCADE,
+    head_oid    TEXT NOT NULL,
+    recorded_at INTEGER NOT NULL,
+    UNIQUE(pr_id, head_oid)
+);
+
+CREATE TABLE IF NOT EXISTS pr_approvals (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    pr_id              INTEGER NOT NULL REFERENCES pull_requests(id) ON DELETE CASCADE,
+    repo_id            INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    approver_id        INTEGER NOT NULL REFERENCES principals(id),
+    orig_base_oid      TEXT NOT NULL,
+    orig_base_tree_oid TEXT NOT NULL,
+    orig_head_oid      TEXT NOT NULL,
+    orig_head_tree_oid TEXT NOT NULL,
+    verified_head_oid  TEXT NOT NULL,
+    state              TEXT NOT NULL CHECK(state IN ('active', 'carried_over', 'cancelled', 'revoked')),
+    cancel_reason      TEXT,
+    created_at         INTEGER NOT NULL,
+    updated_at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pr_approvals_pr ON pr_approvals(pr_id, state);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id          INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    kind             TEXT NOT NULL CHECK(kind IN ('trial', 'pr_check', 'queue_stage')),
+    requested_by     INTEGER NOT NULL REFERENCES principals(id),
+    pr_id            INTEGER REFERENCES pull_requests(id),
+    priority         INTEGER NOT NULL DEFAULT 10,
+    profile          TEXT NOT NULL,
+    base_oid         TEXT NOT NULL,
+    head_oid         TEXT NOT NULL,
+    variants_json    TEXT NOT NULL,
+    supersede_key    TEXT,
+    state            TEXT NOT NULL CHECK(state IN (
+                         'pending_ref', 'queued', 'running', 'cancelling',
+                         'passed', 'failed', 'infra_error', 'cancelled'
+                     )),
+    worker_id        TEXT,
+    lease_token      TEXT,
+    lease_expires_at INTEGER,
+    attempt          INTEGER NOT NULL DEFAULT 0,
+    max_attempts     INTEGER NOT NULL DEFAULT 2,
+    result_json      TEXT,
+    meta_json        TEXT NOT NULL DEFAULT '{}',
+    refs_cleaned_at  INTEGER,
+    created_at       INTEGER NOT NULL,
+    started_at       INTEGER,
+    finished_at      INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_claim
+    ON jobs(state, kind, priority DESC, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_jobs_repo_state_kind
+    ON jobs(repo_id, state, kind);
+CREATE INDEX IF NOT EXISTS idx_jobs_supersede
+    ON jobs(repo_id, requested_by, supersede_key) WHERE supersede_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_jobs_lease
+    ON jobs(state, lease_expires_at) WHERE lease_expires_at IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS events (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id      INTEGER REFERENCES repos(id) ON DELETE CASCADE,
+    actor_id     INTEGER REFERENCES principals(id),
+    event_type   TEXT NOT NULL,
+    entity_type  TEXT NOT NULL,
+    entity_id    TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_repo_seq ON events(repo_id, seq);
+
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    principal_id    INTEGER NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+    key             TEXT NOT NULL,
+    method          TEXT NOT NULL,
+    path_with_query TEXT NOT NULL,
+    request_hash    TEXT NOT NULL,
+    state           TEXT NOT NULL CHECK(state IN ('in_progress', 'completed')),
+    status_code     INTEGER,
+    response_body   TEXT,
+    created_at      INTEGER NOT NULL,
+    expires_at      INTEGER NOT NULL,
+    PRIMARY KEY(principal_id, key)
+);
+CREATE INDEX IF NOT EXISTS idx_idem_expires ON idempotency_keys(expires_at);
+
+CREATE TABLE IF NOT EXISTS queue_batches (
+    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id                INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    branch                 TEXT NOT NULL,
+    parent_batch_id        INTEGER REFERENCES queue_batches(id),
+    base_oid               TEXT NOT NULL,
+    head_oid               TEXT NOT NULL,
+    target_ref             TEXT NOT NULL,
+    pr_specs_json          TEXT NOT NULL,
+    stage_index            INTEGER NOT NULL DEFAULT 0,
+    job_id                 INTEGER REFERENCES jobs(id),
+    state                  TEXT NOT NULL CHECK(state IN ('building', 'testing', 'passed', 'failed', 'landed', 'invalidated')),
+    flaky_retries          INTEGER NOT NULL DEFAULT 0,
+    provisional_suspect_pr INTEGER,
+    created_at             INTEGER NOT NULL,
+    updated_at             INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_queue_batches_active ON queue_batches(repo_id, branch, state);
+
+CREATE TABLE IF NOT EXISTS queue_entries (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id               INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    branch                TEXT NOT NULL,
+    pr_id                 INTEGER NOT NULL REFERENCES pull_requests(id) ON DELETE CASCADE,
+    pr_number             INTEGER NOT NULL,
+    priority              INTEGER NOT NULL DEFAULT 10,
+    original_enqueued_at  INTEGER NOT NULL,
+    state                 TEXT NOT NULL CHECK(state IN ('waiting', 'queued', 'in_batch', 'merged', 'evicted', 'dequeued')),
+    waiting_reason        TEXT,
+    action_required_by    TEXT NOT NULL DEFAULT 'none',
+    eviction_reason       TEXT,
+    eviction_details_json TEXT,
+    batch_id              INTEGER REFERENCES queue_batches(id),
+    created_at            INTEGER NOT NULL,
+    updated_at            INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_queue_active_pr
+    ON queue_entries(pr_id) WHERE state IN ('waiting', 'queued', 'in_batch');
+CREATE INDEX IF NOT EXISTS idx_queue_entries_branch
+    ON queue_entries(repo_id, branch, state, priority DESC, original_enqueued_at ASC);
+
+CREATE TABLE IF NOT EXISTS flaky_tests (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id               INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    test_name             TEXT NOT NULL,
+    associated_paths_json TEXT NOT NULL DEFAULT '[]',
+    expires_at            INTEGER NOT NULL,
+    hit_count             INTEGER NOT NULL DEFAULT 0,
+    created_by            INTEGER NOT NULL REFERENCES principals(id),
+    created_at            INTEGER NOT NULL,
+    UNIQUE(repo_id, test_name)
+);
+
+CREATE TABLE IF NOT EXISTS issues (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id          INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    number           INTEGER NOT NULL,
+    author_id        INTEGER NOT NULL REFERENCES principals(id),
+    title            TEXT NOT NULL,
+    body             TEXT NOT NULL DEFAULT '',
+    state            TEXT NOT NULL CHECK(state IN ('open', 'closed')),
+    labels_json      TEXT NOT NULL DEFAULT '[]',
+    blocked_by_json  TEXT NOT NULL DEFAULT '[]',
+    assignee_id      INTEGER REFERENCES principals(id),
+    claim_expires_at INTEGER,
+    meta_json        TEXT NOT NULL DEFAULT '{}',
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL,
+    closed_at        INTEGER,
+    UNIQUE(repo_id, number)
+);
+CREATE INDEX IF NOT EXISTS idx_issues_repo_state ON issues(repo_id, state);
+
+CREATE TABLE IF NOT EXISTS issue_comments (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    issue_id   INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+    author_id  INTEGER NOT NULL REFERENCES principals(id),
+    body       TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);

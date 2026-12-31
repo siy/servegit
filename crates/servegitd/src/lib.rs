@@ -20,10 +20,12 @@ pub mod tokens;
 
 use crate::config::ServerConfig;
 use crate::db::Db;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::git::InstanceLock;
 use crate::service::AppState;
 use std::net::SocketAddr;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -54,13 +56,26 @@ impl RunningServer {
     }
 }
 
+/// The first step of everything that works in a data folder: it is there, it belongs to the user of this
+/// process, and nobody else can look into it. What root writes there, a server of another user cannot save.
+pub fn own_data_dir(dir: &Path) -> AppResult<()> {
+    let about = |e: std::io::Error| AppError::internal(format!("data folder {}: {e}", dir.display()));
+    std::fs::create_dir_all(dir).map_err(about)?;
+    let (owner, me) = (std::fs::metadata(dir).map_err(about)?.uid(), unsafe { libc::geteuid() });
+    if owner != me {
+        let dir = dir.display();
+        return Err(AppError::forbidden(format!("data folder {dir} belongs to user {owner}, this is user {me}: run it as {owner}")));
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(about)
+}
+
 /// Boot the full servegitd server (HTTP + SSH + hook socket + periodic reconciler).
 /// Usable both from `main.rs` and directly from integration tests on ephemeral ports.
 pub async fn start_server(config: ServerConfig) -> AppResult<RunningServer> {
     let ver = git::verify_git_version().await?;
     tracing::info!(git_major = ver.0, git_minor = ver.1, "verified Git version");
 
-    std::fs::create_dir_all(&config.data_dir)?;
+    own_data_dir(&config.data_dir)?;
     let instance_lock = git::acquire_instance_lock(&config.pid_lock_path())?;
     backup::remove_leftover(&config.backup_tmp_dir())?;
     git::ensure_pre_receive_symlink(&config.hooks_dir(), config.hook_binary.as_deref())?;

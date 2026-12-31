@@ -3,7 +3,7 @@
 ## Authentication & Authorization
 
 - **Header**: `Authorization: Bearer <token>`
-- **Idempotency**: Mutating endpoints accept `Idempotency-Key: <key>`. Replaying the same key with the same `(method, path+query, body)` replays the stored response; reusing the same key with a different request returns `409 Conflict` (`idempotency_key_conflict`). Concurrent in-flight duplicates return `409` (`idempotency_in_progress`).
+- **Idempotency**: Mutating endpoints accept `Idempotency-Key: <key>`. Replaying the same key with the same `(method, path+query, body)` replays the stored response; reusing the same key with a different request returns `409 Conflict` (`idempotency_key_conflict`). Concurrent in-flight duplicates return `409` (`idempotency_in_progress`). A token is never kept: repeating the request that made one returns `409` (`conflict`); revoke that token and make another one. A kill of the server ends this: look [before you repeat](operation.md#after-a-crash).
 - **Token scopes**: `repo:read`, `repo:write`, `ci:worker`, `admin`. `branch:land` is still accepted and opens no more than `repo:read`.
 - **Repo roles**: `read`, `ci_worker`, `write`, `land` (`write`, and may name flaky tests), `admin`. Effective permission is the intersection of token scopes and repo role.
 
@@ -39,8 +39,9 @@ All HTTP errors return:
 - `GET  /api/v1/principals/me`
 - `POST /api/v1/principals` *(admin)*
 - `POST /api/v1/principals/{name}/ssh-keys` *(admin)*
+- `POST /api/v1/principals/{name}/ssh-keys/remove` *(admin)* — `{ "key": "<title or fingerprint>" }`. The key is void for the next git command, also on a connection that is open. A push that has begun still ends. The other keys and the tokens of the principal stay.
 - `POST /api/v1/principals/{name}/tokens` *(admin)* — `name`, `scopes`, optional `expires_in_secs` and `kinds`: the kinds of jobs the token may claim, whatever the claim asks for. Default: `trial` and `pr_check`. A runner for the merge queue needs `queue_stage`, given here by name; without it such a runner is told `204`, though a stage waits. Tokens from before this field, admin tokens too, have the default.
-- `POST /api/v1/principals/{name}/disable` *(admin)* — all tokens and SSH keys of the principal are void at once, also on a connection that is open and for a push that is under way. A job it had claimed goes back when its lease ends. Its branches, PRs and approvals stay, and an approved PR can still land. The last admin cannot be disabled. A server restored from an older backup knows the principal as valid again.
+- `POST /api/v1/principals/{name}/disable` *(admin)* — all tokens and SSH keys of the principal are void at once, also on a connection that is open and for a push that is under way. A job it had claimed goes back when its lease ends. Its branches and PRs stay. Its approvals do not count until it is enabled again. The last admin cannot be disabled. A server restored from an older backup knows the principal as valid again.
 - `POST /api/v1/principals/{name}/enable` *(admin)* — takes it back; a token withdrawn by itself stays withdrawn.
 - `GET  /api/v1/tokens` *(admin)* — name, principal, scopes, kinds, last use (right to the minute); never the token itself.
 - `POST /api/v1/tokens/revoke` *(admin)* — `{ "id": 7 }` or `{ "name": "..." }`. The token is refused from the next request on. A job it had claimed gets no more heartbeats and no verdict from it, so the job goes back when its lease ends. SSH keys of the principal stay: `disable` ends both. A server restored from an older backup knows the token as valid again: withdraw it once more.
@@ -48,6 +49,7 @@ All HTTP errors return:
 - `GET  /api/v1/repos/{org}/{repo}` *(read)*
 - `PATCH /api/v1/repos/{org}/{repo}/config` *(admin)* — replaces the whole configuration: what is left out goes back to its default. [All settings](operation.md#settings).
 - `PUT  /api/v1/repos/{org}/{repo}/members/{principal}` *(admin)*
+- `DELETE /api/v1/repos/{org}/{repo}/members/{principal}` *(admin)* — it has no role there from the next request and git command on, and its approvals do not count. Tokens and keys stay for other repositories.
 - `PUT  /api/v1/repos/{org}/{repo}/branch-owner` *(admin)* — `{ "branch": "...", "principal": "..." }`. A branch belongs to whoever pushed it first; only the owner and admins may push to it or delete it. This call gives it to somebody else. Tags, and branches that nobody pushed, are for admins only.
 - `POST /api/v1/backup` *(admin)* — the running server, all repositories and its host key as one tar archive, in the body of the answer (`sg backup`).
 
@@ -66,7 +68,7 @@ No call and no push moves a protected branch: only the merge queue does. The fir
 - `POST /api/v1/repos/{org}/{repo}/pulls/{number}/enqueue` *(write)* — `{ "priority": 10 }`
 - `POST /api/v1/repos/{org}/{repo}/pulls/{number}/dequeue` *(author or admin)*
 - `GET  /api/v1/repos/{org}/{repo}/queue?branch=main` *(read)*
-- `POST /api/v1/repos/{org}/{repo}/flaky-tests` *(land/admin)* — `{ "test_name": "...", "associated_paths": ["net/**"], "expires_in_secs": 86400 }`
+- `POST /api/v1/repos/{org}/{repo}/flaky-tests` *(role `land`, scope `repo:write`)* — `{ "test_name": "...", "associated_paths": ["net/**"], "expires_in_secs": 86400 }`
 - `GET  /api/v1/repos/{org}/{repo}/flaky-tests` *(read)*
 
 ### Trials & CI Worker Protocol
@@ -77,7 +79,7 @@ No call and no push moves a protected branch: only the merge queue does. The fir
 - `POST /api/v1/repos/{org}/{repo}/jobs/{id}/cancel` *(requester or admin)*
 - `POST /api/v1/jobs/claim` *(`ci:worker`)* — returns `200 ClaimedJob` or `204 No Content`.
 - `POST /api/v1/jobs/{id}/heartbeat` *(`ci:worker`)* — returns `{ "cancelled": bool, "lease_expires_at": i64 }`.
-- `POST /api/v1/jobs/{id}/report` *(`ci:worker`)* — `{ "worker_id", "lease_token", "outcome": "completed"|"infra_error"|"cancelled", "summary", "first_error", "variant_results": [...] }`.
+- `POST /api/v1/jobs/{id}/report` *(`ci:worker`)* — `{ "worker_id", "lease_token", "outcome": "completed"|"infra_error"|"cancelled", "summary", "first_error", "variant_results": [...] }`. If the job was cancelled meanwhile, any report ends it, and the answer has the state `cancelled`.
 
 ### Per-Repo Issues
 - `POST /api/v1/repos/{org}/{repo}/issues` *(write)*
@@ -92,7 +94,7 @@ No call and no push moves a protected branch: only the merge queue does. The fir
 ### Durable Events
 - `GET /api/v1/events?since=<seq>&repo=<org/repo>&follow=<bool>&limit=<n>` *(read)*
 
-Key event types: `token.revoked`, `principal.disabled`, `principal.enabled` (admins only), `push.received`, `pr.created`, `pr.updated`, `pr.approved`, `approval.carried_over`, `approval.cancelled`, `pr.restacked`, `pr.restack_conflict`, `pr.merged`, `branch.landed`, `job.created`, `job.claimed`, `job.requeued`, `job.cancel_requested`, `job.finished`, `queue.enqueued`, `queue.dequeued`, `queue.batch_created`, `queue.stage_advanced`, `queue.flaky_retry`, `queue.bisecting`, `queue.batch_invalidated`, `queue.evicted`, `issue.created`, `issue.updated`, `issue.claimed`, `issue.released`, `issue.commented`, `issue.closed`, `issue.unblocked`.
+Key event types: `token.revoked`, `principal.disabled`, `principal.enabled`, `principal.key_removed` (admins only), `repo.member_removed`, `push.received`, `pr.created`, `pr.updated`, `pr.approved`, `approval.carried_over`, `approval.cancelled`, `pr.restacked`, `pr.restack_conflict`, `pr.merged`, `branch.landed`, `job.created`, `job.claimed`, `job.requeued`, `job.cancel_requested`, `job.finished`, `queue.enqueued`, `queue.dequeued`, `queue.batch_created`, `queue.stage_advanced`, `queue.flaky_retry`, `queue.bisecting`, `queue.batch_invalidated`, `queue.evicted`, `issue.created`, `issue.updated`, `issue.claimed`, `issue.released`, `issue.commented`, `issue.closed`, `issue.unblocked`.
 
 ---
 
@@ -106,6 +108,7 @@ sg auth status
 
 sg principal create <name> --kind <user|agent|service> [--admin] [--key <pub>] [--role <role> -R <org/repo>]
 sg principal add-key <name> --title <t> --file <pub>
+sg principal remove-key <name> <title|fingerprint>
 sg principal mint-token <name> --token-name <n> --scopes repo:write [--expires-in-secs <s>]
 sg principal mint-token <name> --token-name <n> --scopes ci:worker [--kinds trial,pr_check,queue_stage]
 sg principal disable <name>
@@ -116,6 +119,7 @@ sg token revoke <id|name>
 sg repo create <org/repo> [--default-branch main]
 sg repo view
 sg repo add-member <principal> --role <read|ci_worker|write|land|admin>
+sg repo remove-member <principal>
 
 sg pr create --title "..." [--body "..."] [--head <b>] [--base main] [--strategy squash] [--depends-on <n>]
 sg pr list [--state open]

@@ -80,3 +80,35 @@ fn import_fills_an_empty_repository_while_the_daemon_is_stopped() {
     assert!(error(&again).contains("has branches already"), "{}", error(&again));
     assert_eq!(git(&bare, &["rev-parse", "refs/heads/main"]), main);
 }
+
+/// The default branch is the one the source names, and it is protected. A source that names none is asked for it.
+#[test]
+fn import_takes_the_default_branch_of_the_source() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let source = tmp.path().join("source.git");
+    std::fs::create_dir(&source).unwrap();
+    git(&source, &["init", "-q", "--bare", "-b", "trunk"]);
+    let tree = git(&source, &["mktree"]);
+    let first = git(&source, &["commit-tree", &tree, "-m", "first"]);
+    for name in ["refs/heads/trunk", "refs/heads/main"] {
+        git(&source, &["update-ref", name, &first]);
+    }
+    assert!(servegitd(&data).arg("init-admin").output().unwrap().status.success());
+    let import = |name: &str, more: &[&str]| servegitd(&data).args(["import", name]).arg(&source).args(more).output().unwrap();
+    let branch = |out: Output| {
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["default_branch"].as_str().unwrap().to_string()
+    };
+    assert_eq!(branch(import("acme/app", &[])), "trunk");
+    assert_eq!(git(&data.join("repos/acme/app.git"), &["symbolic-ref", "HEAD"]), "refs/heads/trunk");
+    assert_eq!(branch(import("acme/chosen", &["--default-branch", "main"])), "main");
+
+    git(&source, &["symbolic-ref", "HEAD", "refs/heads/gone"]);
+    for (name, more) in [("acme/none", vec![]), ("acme/wrong", vec!["--default-branch", "gone"])] {
+        let refused = import(name, &more);
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("--default-branch"), "{}", String::from_utf8_lossy(&refused.stderr));
+        assert!(!data.join("repos").join(format!("{name}.git")).exists());
+    }
+}

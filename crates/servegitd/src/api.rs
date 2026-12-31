@@ -20,11 +20,11 @@ use tokio::sync::mpsc;
 
 pub fn router(state: AppState) -> Router {
     Router::new()
-        .route("/healthz", get(healthz))
         // Principals, SSH keys, Tokens
         .route("/api/v1/principals", post(create_principal))
         .route("/api/v1/principals/me", get(whoami))
         .route("/api/v1/principals/{name}/ssh-keys", post(add_ssh_key))
+        .route("/api/v1/principals/{name}/ssh-keys/remove", post(remove_ssh_key))
         .route("/api/v1/principals/{name}/tokens", post(create_token))
         .route("/api/v1/principals/{name}/disable", post(disable_principal))
         .route("/api/v1/principals/{name}/enable", post(enable_principal))
@@ -36,7 +36,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/repos/{org}/{repo}/config", patch(update_repo_config))
         .route(
             "/api/v1/repos/{org}/{repo}/members/{principal}",
-            put(set_repo_member),
+            put(set_repo_member).delete(remove_repo_member),
         )
         .route("/api/v1/repos/{org}/{repo}/branch-owner", put(set_branch_owner))
         // Pull Requests & Atomic Branch Land
@@ -106,6 +106,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/repos/{org}/{repo}/jobs/{id}/log", get(get_job_log))
         // Events
         .route("/api/v1/events", get(events_handler))
+        .layer(middleware::from_fn_with_state(state.clone(), refuse_strangers))
+        .route("/healthz", get(healthz))
         .layer(middleware::from_fn_with_state(state.clone(), hold_gate))
         // Outside of the gate, which it takes for writing itself.
         .route("/api/v1/backup", post(backup))
@@ -181,6 +183,14 @@ fn extract_auth(state: &AppState, headers: &HeaderMap) -> AppResult<AuthContext>
     state.authenticate_token(&token)
 }
 
+/// Before anything of the body is read. What the caller may do, each handler looks at itself.
+async fn refuse_strangers(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    match extract_auth(&state, request.headers()) {
+        Ok(_) => next.run(request).await,
+        Err(e) => e.into_response(),
+    }
+}
+
 fn extract_idem_key(headers: &HeaderMap) -> Option<String> {
     headers
         .get("Idempotency-Key")
@@ -227,6 +237,26 @@ where
     F: FnOnce(Option<String>) -> Fut,
     Fut: std::future::Future<Output = AppResult<T>>,
 {
+    run_idempotent_once(state, auth, headers, method, uri, raw_body, success_status, None, f).await
+}
+
+/// With `repeat`, that is kept for a repeated request in place of the answer, which holds a secret.
+async fn run_idempotent_once<T, F, Fut>(
+    state: &AppState,
+    auth: &AuthContext,
+    headers: &HeaderMap,
+    method: &Method,
+    uri: &Uri,
+    raw_body: &[u8],
+    success_status: StatusCode,
+    repeat: Option<AppError>,
+    f: F,
+) -> Response
+where
+    T: Serialize,
+    F: FnOnce(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = AppResult<T>>,
+{
     let idem_key = extract_idem_key(headers);
     let mut guard = IdemDropGuard {
         state: state.clone(),
@@ -256,7 +286,11 @@ where
         Ok(val) => {
             let body = serde_json::to_string(&val).unwrap_or_else(|_| "{}".into());
             if let Some(key) = guard.key.take() {
-                state.finish_idempotency(auth.principal.id, &key, success_status.as_u16(), &body);
+                let (status, kept) = match &repeat {
+                    Some(e) => (e.code.http_status(), serde_json::to_string(&e.envelope()).unwrap_or_else(|_| "{}".into())),
+                    None => (success_status.as_u16(), body.clone()),
+                };
+                state.finish_idempotency(auth.principal.id, &key, status, &kept);
             }
             json_response(success_status, body)
         }
@@ -347,7 +381,8 @@ async fn create_token(
     if let Err(e) = auth.require_admin() {
         return e.into_response();
     }
-    run_idempotent(&state, &auth, &headers, &method, &uri, &body, StatusCode::CREATED, |_| async {
+    let repeat = AppError::conflict("this request has made a token already, and a token is shown only once: revoke it and make another one");
+    run_idempotent_once(&state, &auth, &headers, &method, &uri, &body, StatusCode::CREATED, Some(repeat), |_| async {
         let req: CreateTokenRequest = parse_json(&body)?;
         state.create_api_token(Some(auth.principal.id), &name, req)
     })
@@ -362,6 +397,17 @@ async fn disable_principal(
     let auth = extract_auth(&state, &headers)?;
     auth.require_admin()?;
     Ok(Json(state.set_principal_disabled(auth.principal.id, &name, true)?))
+}
+
+async fn remove_ssh_key(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<RemoveSshKeyRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    let auth = extract_auth(&state, &headers)?;
+    auth.require_admin()?;
+    Ok(Json(state.remove_ssh_key(auth.principal.id, &name, &req.key)?))
 }
 
 async fn enable_principal(
@@ -449,6 +495,18 @@ async fn set_repo_member(
     let repo = state.get_repo(&org, &repo_name)?;
     state.require_repo_access(&auth, repo.id, TokenScope::Admin, RepoRole::is_admin)?;
     state.set_repo_member(auth.principal.id, &repo, &principal, req.role)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_repo_member(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name, principal)): Path<(String, String, String)>,
+) -> AppResult<StatusCode> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::Admin, RepoRole::is_admin)?;
+    state.remove_repo_member(auth.principal.id, &repo, &principal)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -801,6 +801,57 @@ impl Site {
     }
 }
 
+/// The files below `dir` that hold `text`.
+fn files_with(dir: &Path, text: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+        if entry.is_dir() {
+            found.extend(files_with(&entry, text));
+        } else if std::fs::read(&entry).is_ok_and(|b| b.windows(text.len()).any(|w| w == text.as_bytes())) {
+            found.push(entry);
+        }
+    }
+    found
+}
+
+/// Whoever reads the disk or a backup finds no token, not even as the kept answer to a request with an idempotency key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_is_nowhere_on_the_disk() {
+    let mut site = Site::start("").await;
+    let ask = |key: &str| {
+        let url = format!("{}/principals/runner/tokens", site.http);
+        let new = json!({"name": key, "scopes": ["ci:worker"]});
+        reqwest::Client::new().post(url).bearer_auth(&site.token).header("Idempotency-Key", key).json(&new).send()
+    };
+    let made: Value = ask("once").await.unwrap().json().await.unwrap();
+    let token = made["token"].as_str().unwrap();
+    assert_eq!(files_with(&site.path("data"), token), Vec::<PathBuf>::new());
+    let again = ask("once").await.unwrap();
+    assert_eq!(again.status().as_u16(), 409);
+    assert!(again.text().await.unwrap().contains("shown only once"));
+    let tokens = site.call(Method::GET, "/tokens", json!({})).await;
+    assert_eq!(tokens.as_array().unwrap().iter().filter(|t| t["name"] == "once").count(), 1);
+
+    // As an older version left it: one answer is still kept, one is deleted and its bytes are still in the file.
+    site.signal(libc::SIGTERM);
+    assert!(site.wait_for_end().await.success());
+    let db = rusqlite::Connection::open(site.path("data/servegit.db")).unwrap();
+    for (key, body) in [("kept", "sg_old_kept"), ("gone", "sg_old_gone"), ("other", "none")] {
+        let row = "INSERT INTO idempotency_keys SELECT principal_id, ?1, method, path_with_query, request_hash, state, 201, ?2, created_at, expires_at
+                   FROM idempotency_keys WHERE key = 'once'";
+        assert_eq!(db.execute(row, [key, &json!({"id": 1, "token": body}).to_string()]).unwrap(), 1);
+    }
+    db.execute_batch("DELETE FROM idempotency_keys WHERE key = 'gone'; PRAGMA user_version = 0;").unwrap();
+    drop(db);
+    assert_eq!(files_with(&site.path("data"), "sg_old_gone").len(), 1);
+    site.daemon = Site::spawn(site.dir.path());
+    site.wait_until_up().await;
+    assert_eq!(files_with(&site.path("data"), "sg_old_"), Vec::<PathBuf>::new());
+    let db = rusqlite::Connection::open(site.path("data/servegit.db")).unwrap();
+    let keys: String = db.query_row("SELECT group_concat(key) FROM (SELECT key FROM idempotency_keys ORDER BY key)", [], |r| r.get(0)).unwrap();
+    assert_eq!(keys, "once,other");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_withdrawn_token_is_refused_and_its_job_goes_to_another() {
     let site = Site::start(QUICK).await;
@@ -1066,6 +1117,69 @@ async fn runner_add_makes_a_runner_that_works_and_whose_token_has_one_purpose() 
     assert_eq!(queued.trim(), format!("PR #{number} queue state=waiting waiting_reason=new"));
     site.call_as(&reviewer, Method::POST, &format!("/repos/default/app/pulls/{number}/approve"), json!({})).await;
     site.wait_until_merged(number).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stranger_is_refused_before_the_body_is_read() {
+    let site = Site::start("").await;
+    for path in ["/repos/default/app/flaky-tests", "/jobs/1/report", "/principals", "/tokens/revoke"] {
+        assert_eq!(site.status_as("sg_wrong", Method::POST, path, json!({"no": "such field"})).await, 401, "{path}");
+    }
+    let health = site.http.replace("/api/v1", "/healthz");
+    assert_eq!(reqwest::get(health).await.unwrap().status(), 200);
+}
+
+/// A lost laptop costs one key, and leaving a repository one role. Neither lives on in a connection that is open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_key_and_a_removed_member_are_out_at_once() {
+    let site = Site::start("").await;
+    let admin = |args: &[&str]| site.sg(&site.token, &[args, &["-R", "default/app"]].concat());
+    let ann = site.worker_token("ann", json!({"scopes": ["repo:read"]})).await;
+    ok(admin(&["repo", "add-member", "ann", "--role", "write"]));
+    let ssh = |key: &str| site.ssh_command().replace(site.path("key").to_str().unwrap(), site.path(key).to_str().unwrap());
+    for key in ["laptop", "desk"] {
+        ok(Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(site.path(key)).output().unwrap());
+        let public = site.path(&format!("{key}.pub"));
+        ok(admin(&["principal", "add-key", "ann", "--title", key, "--file", public.to_str().unwrap()]));
+    }
+    let open = |key: &str| {
+        let open = format!("{} -S {}", ssh(key), site.path(&format!("open-{key}")).display());
+        let master = format!("{open} -M -N -f -p {} git@127.0.0.1", site.ssh_port);
+        ok(Command::new("sh").arg("-c").arg(master).stderr(Stdio::null()).output().unwrap());
+        open
+    };
+    let url = format!("ssh://git@127.0.0.1:{}/default/app.git", site.ssh_port);
+    let read = |ssh: &str| Command::new("git").env("GIT_SSH_COMMAND", ssh).args(["ls-remote", &url]).output().unwrap().status.success();
+    let (laptop, desk) = (open("laptop"), open("desk"));
+    assert!(read(&laptop) && read(&desk) && read(&ssh("laptop")));
+
+    assert_eq!(site.sg(&ann, &["principal", "remove-key", "ann", "laptop"]).status.code(), Some(3));
+    let unknown = admin(&["principal", "remove-key", "ann", "phone"]);
+    assert_eq!(unknown.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("laptop (SHA256:"), "{unknown:?}");
+    ok(admin(&["principal", "remove-key", "ann", "laptop"]));
+    assert!(!read(&ssh("laptop")), "the key is gone");
+    assert!(!read(&laptop), "its open connection still serves");
+    assert!(read(&desk) && read(&ssh("desk")), "the other key stays");
+    // By its fingerprint, and once taken away it can come back.
+    let public = site.path("laptop.pub");
+    let again = ["principal", "add-key", "ann", "--title", "desk", "--file", public.to_str().unwrap()];
+    let added: Value = serde_json::from_str(&ok(admin(&[&again[..], &["--json"]].concat()))).unwrap();
+    assert_eq!(admin(&["principal", "remove-key", "ann", "desk"]).status.code(), Some(5));
+    ok(admin(&["principal", "remove-key", "ann", added["fingerprint"].as_str().unwrap()]));
+    assert!(!read(&ssh("laptop")) && read(&desk));
+
+    let app = "/repos/default/app";
+    assert_eq!(site.status_as(&ann, Method::GET, app, json!({})).await, 200);
+    assert_eq!(site.sg(&ann, &["repo", "remove-member", "ann", "-R", "default/app"]).status.code(), Some(3));
+    ok(admin(&["repo", "remove-member", "ann"]));
+    assert_eq!(admin(&["repo", "remove-member", "ann"]).status.code(), Some(4));
+    assert_eq!(site.status_as(&ann, Method::GET, app, json!({})).await, 403);
+    assert!(!read(&desk) && !read(&ssh("desk")));
+
+    let events = site.call(Method::GET, "/events?since=0&limit=500", json!({})).await;
+    let kinds: Vec<&str> = events.as_array().unwrap().iter().map(|e| e["event_type"].as_str().unwrap()).filter(|k| k.contains("removed")).collect();
+    assert_eq!(kinds, ["principal.key_removed", "principal.key_removed", "repo.member_removed"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1435,6 +1549,57 @@ async fn both_backup_commands_write_for_their_owner_only_and_a_cut_archive_is_re
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_user_of_the_server_can_look_into_its_data_folder() {
+    let mut site = Site::start("").await;
+    let mode = |folder: &Path| std::fs::metadata(folder).unwrap().permissions().mode() & 0o777;
+    let open = |folder: &Path| std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let data = site.path("data");
+    assert_eq!(mode(&data), 0o700);
+    open(&data);
+    site.restart_with("").await;
+    assert_eq!(mode(&data), 0o700);
+
+    let (archive, target) = (site.path("saved.tar"), site.path("target"));
+    site.save(&archive).await;
+    std::fs::create_dir(&target).unwrap();
+    open(&target);
+    let restore = ["backup", "restore", "--archive", archive.to_str().unwrap(), "--target-dir", target.to_str().unwrap()];
+    ok(site.servegitd(&restore));
+    assert_eq!(mode(&target), 0o700);
+    // A folder in use, named by mistake, stays as it is.
+    open(&target);
+    assert!(!site.servegitd(&restore).status.success());
+    assert_eq!(mode(&target), 0o755);
+}
+
+/// What another user writes into the folder, the server can neither change nor save.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root: cargo test --test operation -- --ignored"]
+async fn no_command_works_in_the_data_folder_of_another_user() {
+    let mut site = Site::start("").await;
+    let (archive, target, new) = (site.path("saved.tar"), site.path("target"), site.path("new.tar"));
+    site.save(&archive).await;
+    site.signal(libc::SIGTERM);
+    assert!(site.wait_for_end().await.success());
+    std::fs::create_dir(&target).unwrap();
+    for folder in [&site.path("data"), &target] {
+        std::os::unix::fs::chown(folder, Some(12345), None).unwrap();
+    }
+    let (archive, target, new) = (archive.to_str().unwrap(), target.to_str().unwrap(), new.to_str().unwrap());
+    for args in [
+        &["serve"][..],
+        &["init-admin", "--name", "second"],
+        &["import", "default/other", "/nowhere"],
+        &["backup", "create", "--output", new],
+        &["backup", "restore", "--archive", archive, "--target-dir", target],
+    ] {
+        let out = Command::new("timeout").arg("10").arg(DAEMON).arg("--config").arg(site.path("servegit.toml")).args(args).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && said.contains("belongs to user 12345"), "{args:?}: {said}");
+    }
+}
+
 fn branches_and_tags_of(repo: &Path) -> String {
     ok(Command::new("git").arg("--git-dir").arg(repo).args(["for-each-ref", "refs/heads", "refs/tags"]).output().unwrap())
 }
@@ -1551,6 +1716,42 @@ async fn a_server_from_a_backup_leaves_a_newer_mirror_alone_until_an_admin_says_
 
     std::fs::remove_file(mark).unwrap();
     same_within(&restored, 40).await;
+}
+
+/// What a killed push or repack leaves can be as large as all it was sent, and git never removes it by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_removes_what_killed_git_processes_left() {
+    let mut site = Site::start("").await;
+    // A branch may be named like a leftover.
+    ok(site.push("HEAD:refs/heads/tmp_objdir-incoming-mine"));
+    let refs = site.refs();
+    let leftovers = |site: &Site| -> Vec<String> {
+        let names = |folder: &str| std::fs::read_dir(site.repo().join(folder)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+        [names("objects"), names("objects/pack")].concat().into_iter().filter(|n| n.starts_with("tmp_")).collect()
+    };
+
+    let noise = Command::new("head").args(["-c", "60000000", "/dev/urandom"]).output().unwrap().stdout;
+    std::fs::write(site.path("work/noise"), noise).unwrap();
+    site.commit("large");
+    std::thread::scope(|scope| {
+        let push = scope.spawn(|| site.push("HEAD:refs/heads/large"));
+        let start = Instant::now();
+        while leftovers(&site).is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(20) && !push.is_finished(), "no push seen at work");
+        }
+        site.signal(libc::SIGKILL);
+        ok(Command::new("pkill").args(["-9", "-f"]).arg(site.repo()).output().unwrap());
+        assert!(!push.join().unwrap().status.success());
+    });
+    site.wait_for_end().await;
+    std::fs::write(site.repo().join("objects/pack/tmp_pack_x"), "of a repack").unwrap();
+    assert_eq!(leftovers(&site).len(), 2);
+
+    site.daemon = Site::spawn(site.dir.path());
+    site.wait_until_up().await;
+    assert_eq!(leftovers(&site), Vec::<String>::new());
+    assert_eq!(site.refs(), refs);
+    ok(site.push("HEAD:refs/heads/large"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

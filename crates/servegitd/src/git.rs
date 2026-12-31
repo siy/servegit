@@ -690,6 +690,27 @@ pub fn reap_stale_locks(repos_dir: &Path) -> AppResult<usize> {
     Ok(removed)
 }
 
+/// What a killed push (`tmp_objdir-*`) or repack (`pack/tmp_*`) left in one repository. Only while no git works
+/// there, and only in these two folders: a branch or a repository may have such a name.
+pub fn remove_leftover_objects(repo: &Path) -> AppResult<usize> {
+    let mut removed = 0;
+    for (folder, prefix) in [("objects", "tmp_objdir-"), ("objects/pack", "tmp_")] {
+        for entry in std::fs::read_dir(repo.join(folder))? {
+            let entry = entry?;
+            if !entry.file_name().to_string_lossy().starts_with(prefix) {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(entry.path())?;
+            } else {
+                std::fs::remove_file(entry.path())?;
+            }
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 fn is_known_git_lock_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;

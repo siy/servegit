@@ -10,7 +10,7 @@ use russh::server::{
     Auth, ChannelOpenHandle, Handler, Msg, PublicKeyOffer, Server, Session, VerifiedPublicKey,
 };
 use russh::{Channel, ChannelId};
-use servegit_core::{Principal, parse_repo_slug};
+use servegit_core::parse_repo_slug;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -77,7 +77,7 @@ impl Server for SshServer {
     fn new_client(&mut self, _peer_addr: Option<std::net::SocketAddr>) -> Self::Handler {
         SshSessionHandler {
             state: self.state.clone(),
-            principal: None,
+            key: None,
             git_protocols: HashMap::new(),
             channels: HashMap::new(),
         }
@@ -91,7 +91,8 @@ struct ActiveChannel {
 
 struct SshSessionHandler {
     state: AppState,
-    principal: Option<Principal>,
+    /// Type and blob of the key that opened the connection. Whose it is, if anybody's, is asked before each command.
+    key: Option<(String, String)>,
     git_protocols: HashMap<ChannelId, String>,
     channels: HashMap<ChannelId, ActiveChannel>,
 }
@@ -200,8 +201,8 @@ impl Handler for SshSessionHandler {
             return Ok(Auth::reject());
         };
         match self.state.authenticate_ssh_key(&ktype, &kblob) {
-            Ok(Some(principal)) => {
-                self.principal = Some(principal);
+            Ok(Some(_)) => {
+                self.key = Some((ktype, kblob));
                 Ok(Auth::Accept)
             }
             _ => Ok(Auth::reject()),
@@ -215,7 +216,7 @@ impl Handler for SshSessionHandler {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         // An unanswered request is refused when `reply` is dropped.
-        if self.principal.is_some() {
+        if self.key.is_some() {
             reply.accept().await;
         }
         Ok(())
@@ -287,14 +288,15 @@ impl Handler for SshSessionHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let Some(principal) = self.principal.clone() else {
-            let _ = session.channel_failure(channel);
-            return Ok(());
-        };
-        if self.channels.contains_key(&channel) {
+        if self.key.is_none() || self.channels.contains_key(&channel) {
             let _ = session.channel_failure(channel);
             return Ok(());
         }
+        let asked = self.key.as_ref().map(|(kind, blob)| self.state.authenticate_ssh_key(kind, blob));
+        let Some(Ok(Some(principal))) = asked else {
+            reject_exec(session, channel, "this SSH key is not valid any more");
+            return Ok(());
+        };
 
         let raw_cmd = String::from_utf8_lossy(data);
         let git_cmd = match parse_git_exec_command(&raw_cmd) {

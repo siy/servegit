@@ -2313,7 +2313,6 @@ name = "servegitd"
 version = "0.1.0"
 dependencies = [
  "axum",
- "base64 0.22.1",
  "bytes",
  "clap",
  "futures-core",
