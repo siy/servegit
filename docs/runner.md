@@ -62,6 +62,9 @@ journalctl -u servegit-runner@1
 The limits hold for the runner and its build together; 8G and 4000 are examples. If the machine has a container engine,
 add its service to `After=`. For a second runner make the user `build2` and enable `servegit-runner@2`.
 
+If the runner itself is in a container, start that one with an init process (`docker run --init`). Without it nobody
+removes the processes that a killed runner leaves dead, and thousands of them slow the machine down.
+
 ## On a second machine
 
 The server listens on `127.0.0.1` only, until its `servegit.toml` says otherwise. With `git.example.org` for the server:
