@@ -197,7 +197,7 @@ def check():
     for i in range(3):  # beside a running repack fsck may miss a file that was just moved into a pack
         r = run('git', 'fsck', '--full', '--no-dangling', cwd=lab.repo, ok=False)
         if r.returncode == 0: break
-        n['fsck again'] += 1; time.sleep(1)
+        n['fsck again'] += 1; print('fsck is asked again, it said:', (r.stdout + r.stderr)[-300:], flush=True); time.sleep(1)
     else: fault(f'fsck: {(r.stdout + r.stderr)[-600:]}')
 
 def boot():
