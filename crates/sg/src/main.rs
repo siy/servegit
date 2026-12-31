@@ -277,6 +277,7 @@ enum PrCmd {
     ///
     /// Prints one line and ends with 0 when it is merged, with 1 when it was evicted from the queue, is in conflict, was
     /// closed, or needs a reviewer, its author or an admin. A PR that was never put in the queue is waited for too.
+    /// It looks when an event of the PR comes, and by itself every 30 s: no event tells that somebody is needed.
     /// There is no time limit, and a restart of the server does not end it.
     Wait {
         number: i64,

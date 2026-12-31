@@ -134,8 +134,9 @@ exit code 0 for `merged`, 1 for `evicted`, `conflict`, `closed` and `needs_actio
 awaited it is no help, but `sg watch --mine` is: it runs on, with a line for each event about your own PRs and jobs in
 this repository, `pr.approved` too. A build of the queue is yours if one of your PRs is in it. Neither has a time limit.
 Both connect again when the server was away, and go on after the last event seen; only the first call has to reach it. If the server was
-restored from a backup and is behind the last event seen, `watch` says so and goes on from now. The lines hold only
-numbers, words of servegit and commit ids, never a title, a branch name, a comment or a log.
+restored from a backup and is behind the last event seen, `watch` says so and goes on from now. If it has already come past
+that number again, nothing tells it, and the events up to there are missing. The lines hold only numbers, words of servegit
+and commit ids, never a title, a branch name, a comment or a log.
 
 ```
 $ sg pr enqueue 7 && sg pr wait 7
