@@ -2023,8 +2023,8 @@ async fn the_prs_of_a_dead_group_go_on() {
     let build = h.claim("demo", &runner).await;
     assert_eq!(h.sql("UPDATE queue_entries SET state = 'in_batch' WHERE state = 'in_batch'"), 2, "both in one group");
 
+    h.sql("UPDATE queue_batches SET state = 'failed'"); // first: a pass of the server in between would split a red group
     h.sql(&format!("UPDATE jobs SET state = 'failed' WHERE id = {}", build.job.id));
-    h.sql("UPDATE queue_batches SET state = 'failed'");
     let status = h.queue_pass("demo").await;
     assert_eq!(status.active_batches.len(), 1, "the next pass builds them again");
 
