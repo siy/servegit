@@ -44,8 +44,14 @@ pub fn install(folder: Option<PathBuf>, places: u16, memory: u16, command: &[Str
     let unit_file = Path::new(UNITS).join(format!("{UNIT}.service"));
     let new_unit = std::fs::read_to_string(&unit_file).ok().as_ref() != Some(&unit);
 
-    let ours = our_users()?;
-    let mut new_users = Vec::new();
+    let present = present_places()?;
+    let up = |name: &&String| is(name, "is-enabled") && is(name, "is-active");
+    let found = Found {
+        users: our_users()?,
+        up: present.iter().filter(up).cloned().collect(),
+        stale: present.iter().filter(|name| started_before_its_access(name)).cloned().collect(),
+        present,
+    };
     for name in (1..=places).map(user) {
         match User::from_name(&name).map_err(|e| at(&name, e.into()))? {
             None if Group::from_name(&name).map_err(|e| at(&name, e.into()))?.is_some() => {
@@ -53,8 +59,8 @@ pub fn install(folder: Option<PathBuf>, places: u16, memory: u16, command: &[Str
                     "there is a group {name} already, and the build user {name} gets one of its own. If nobody needs it: groupdel {name}"
                 )));
             }
-            None => new_users.push(name),
-            Some(_) if ours.contains(&name) => {}
+            None => {}
+            Some(_) if found.users.contains(&name) => {}
             Some(_) => {
                 return Err(CliErr::generic(format!(
                     "there is a user {name} already, and builds end every process of their user. If it is there for builds only: usermod -c '{MARK}' {name}"
@@ -63,59 +69,56 @@ pub fn install(folder: Option<PathBuf>, places: u16, memory: u16, command: &[Str
         }
     }
 
-    // Before anything changes the running builds end with their verdict, on every place that the change is about.
-    let wanted: BTreeSet<String> = (1..=places).map(place).collect();
-    let present = present_places()?;
-    let all_new = new_access.is_some() || new_program || new_unit;
-    let to_end = |name: &&String| all_new || !wanted.contains(*name) || started_before_its_access(name);
-    let ending: Vec<String> = present.iter().filter(to_end).cloned().collect();
-    end(&ending, false)?;
-
     umask(Mode::from_bits_truncate(0o022));
     let mut changed = Vec::new();
-    if let Some((from, access)) = &new_access {
-        access.write()?;
-        changed.push(format!("{ACCESS} (moved from {})", from.display()));
-    }
-    if let Some(from) = &folder {
-        // Only what was moved: the folder may be the home of somebody.
-        for name in FILES {
-            if std::fs::read(from.join(name)).is_ok_and(|text| std::fs::read(Path::new(ACCESS).join(name)).ok() == Some(text)) {
-                gone(&from.join(name))?;
+    for step in install_steps(&found, places, new_access.is_some() || new_program || new_unit) {
+        match step {
+            Step::End(places) => end(&places, false)?,
+            Step::Files => {
+                if let Some((from, access)) = &new_access {
+                    access.write()?;
+                    changed.push(format!("{ACCESS} (moved from {})", from.display()));
+                }
+                if let Some(from) = &folder {
+                    // Only what was moved: the folder may be the home of somebody.
+                    for name in FILES {
+                        if std::fs::read(from.join(name)).is_ok_and(|text| std::fs::read(Path::new(ACCESS).join(name)).ok() == Some(text)) {
+                            gone(&from.join(name))?;
+                        }
+                    }
+                    let _ = std::fs::remove_dir(from); // an error if there is more in it
+                }
+                if only_for_root()? {
+                    changed.push(format!("the access rights of {ACCESS}"));
+                }
+                if new_program {
+                    let beside = format!("{PROGRAM}.new"); // a program that runs cannot be written to, only replaced
+                    std::fs::copy(&own, &beside).map_err(|e| at(&beside, e))?;
+                    chown(&beside, Some(0), Some(0)).map_err(|e| at(&beside, e))?;
+                    std::fs::set_permissions(&beside, std::fs::Permissions::from_mode(0o755)).map_err(|e| at(&beside, e))?;
+                    std::fs::rename(&beside, PROGRAM).map_err(|e| at(PROGRAM, e))?;
+                    changed.push(PROGRAM.into());
+                }
+                if new_unit {
+                    std::fs::write(&unit_file, &unit).map_err(|e| at(&unit_file.display().to_string(), e))?;
+                    changed.push(unit_file.display().to_string());
+                }
+                systemctl(&["daemon-reload"], &[])?;
             }
-        }
-        let _ = std::fs::remove_dir(from); // an error if there is more in it
-    }
-    if only_for_root()? {
-        changed.push(format!("the access rights of {ACCESS}"));
-    }
-    if new_program {
-        let beside = format!("{PROGRAM}.new"); // a program that runs cannot be written to, only replaced
-        std::fs::copy(&own, &beside).map_err(|e| at(&beside, e))?;
-        chown(&beside, Some(0), Some(0)).map_err(|e| at(&beside, e))?;
-        std::fs::set_permissions(&beside, std::fs::Permissions::from_mode(0o755)).map_err(|e| at(&beside, e))?;
-        std::fs::rename(&beside, PROGRAM).map_err(|e| at(PROGRAM, e))?;
-        changed.push(PROGRAM.into());
-    }
-    if new_unit {
-        std::fs::write(&unit_file, &unit).map_err(|e| at(&unit_file.display().to_string(), e))?;
-        changed.push(unit_file.display().to_string());
-    }
-    systemctl(&["daemon-reload"], &[])?;
-    for name in &new_users {
-        let no_home = ["--system", "--no-create-home", "--home-dir", "/nonexistent", "--shell", "/usr/sbin/nologin"];
-        done(Command::new("useradd").args(no_home).args(["--comment", MARK, name]))?;
-        changed.push(format!("user {name}"));
-    }
-    for name in ours.iter().filter(|name| !wanted.contains(&place_of(name))) {
-        changed.push(format!("{name} is gone"));
-        remove_user(name)?;
-    }
-    for name in &wanted {
-        if !is(name, "is-enabled") || !is(name, "is-active") {
-            systemctl(&["enable", "--quiet"], std::slice::from_ref(name))?;
-            systemctl(&["restart"], std::slice::from_ref(name))?;
-            changed.push(format!("{} started", name.trim_end_matches(".service")));
+            Step::AddUser(name) => {
+                let no_home = ["--system", "--no-create-home", "--home-dir", "/nonexistent", "--shell", "/usr/sbin/nologin"];
+                done(Command::new("useradd").args(no_home).args(["--comment", MARK, &name]))?;
+                changed.push(format!("user {name}"));
+            }
+            Step::RemoveUser(name) => {
+                remove_user(&name)?;
+                changed.push(format!("{name} is gone"));
+            }
+            Step::Start(name) => {
+                systemctl(&["enable", "--quiet"], std::slice::from_ref(&name))?;
+                systemctl(&["restart"], std::slice::from_ref(&name))?;
+                changed.push(format!("{} started", name.trim_end_matches(".service")));
+            }
         }
     }
 
@@ -124,8 +127,8 @@ pub fn install(folder: Option<PathBuf>, places: u16, memory: u16, command: &[Str
         false => println!("Changed: {}", changed.join(", ")),
     }
     sleep(Duration::from_secs(2)); // the checks of `sg runner start` need less
-    if let Some(name) = wanted.iter().find(|name| !is(name, "is-active")) {
-        return Err(CliErr::generic(format!("{name} does not stay up: {}\nThen type the same line again", last_word(name))));
+    if let Some(name) = (1..=places).map(place).find(|name| !is(name, "is-active")) {
+        return Err(CliErr::generic(format!("{name} does not stay up: {}\nThen type the same line again", last_word(&name))));
     }
     println!("Places at work: {places}, {UNIT}1 and up, each with a build user of its own. A build runs: {}", command.join(" "));
     ask_server(&settings)?;
@@ -135,6 +138,48 @@ pub fn install(folder: Option<PathBuf>, places: u16, memory: u16, command: &[Str
         settings.repo.as_deref().unwrap_or("every repository")
     );
     Ok(())
+}
+
+/// The users and places of a machine, before `install` changes anything.
+#[derive(Default)]
+struct Found {
+    users: BTreeSet<String>,
+    present: BTreeSet<String>,
+    /// At work, and started with the machine.
+    up: BTreeSet<String>,
+    /// Its access was changed after its start.
+    stale: BTreeSet<String>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    /// Its builds end with their verdict, and it takes no new one.
+    End(Vec<String>),
+    /// Access, program and unit, as far as they are new.
+    Files,
+    AddUser(String),
+    RemoveUser(String),
+    Start(String),
+}
+
+/// Before anything changes the running builds end, on every place that the change is about. No other place notices.
+fn install_steps(found: &Found, places: u16, new_files: bool) -> Vec<Step> {
+    let wanted: Vec<u16> = (1..=places).collect();
+    let is_wanted = |name: &String| wanted.iter().any(|number| place(*number) == *name);
+    let to_end = |name: &&String| new_files || !is_wanted(name) || found.stale.contains(*name);
+    let ending: Vec<String> = found.present.iter().filter(to_end).cloned().collect();
+    let new_users = wanted.iter().map(|number| user(*number)).filter(|name| !found.users.contains(name));
+    let old_users = found.users.iter().filter(|name| !is_wanted(&place_of(name))).cloned();
+    let starting = wanted.iter().map(|number| place(*number)).filter(|name| ending.contains(name) || !found.up.contains(name));
+
+    let mut steps = vec![Step::Files];
+    steps.extend(new_users.map(Step::AddUser));
+    steps.extend(old_users.map(Step::RemoveUser));
+    steps.extend(starting.map(Step::Start));
+    if !ending.is_empty() {
+        steps.insert(0, Step::End(ending));
+    }
+    steps
 }
 
 pub fn remove(now: bool) -> Result<(), CliErr> {
@@ -481,5 +526,50 @@ mod tests {
         let unit = unit(Path::new(PROGRAM), Some("builder1"), 4, 90, &words);
         assert!(unit.contains(" -- \"sh\" \"-c\" \"echo \\\"$$HOME\\\" 100%% \\\\ ;\\r\\nend\"\n"), "{unit}");
         assert!(unit.contains(" --name \"builder1-%i\" ") && unit.contains("MemoryMax=22%\n"), "{unit}");
+    }
+    fn names(numbers: &[u16], name: fn(u16) -> String) -> BTreeSet<String> {
+        numbers.iter().map(|number| name(*number)).collect()
+    }
+
+    /// A machine with these places, all at work.
+    fn at_work(numbers: &[u16]) -> Found {
+        let present = names(numbers, place);
+        Found { users: names(numbers, user), up: present.clone(), present, stale: BTreeSet::new() }
+    }
+
+    #[test]
+    fn an_empty_machine_gets_a_user_and_a_runner_for_each_place() {
+        let steps = install_steps(&Found::default(), 2, true);
+        let users = [1, 2].map(|number| Step::AddUser(user(number)));
+        let starts = [1, 2].map(|number| Step::Start(place(number)));
+        assert_eq!(steps, [Step::Files].into_iter().chain(users).chain(starts).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_same_line_again_stops_and_starts_nothing() {
+        assert_eq!(install_steps(&at_work(&[1, 2]), 2, false), [Step::Files]);
+    }
+
+    #[test]
+    fn before_new_files_every_build_ends() {
+        let steps = install_steps(&at_work(&[1, 2]), 2, true);
+        let ending = Step::End(vec![place(1), place(2)]);
+        assert_eq!(steps, [ending, Step::Files, Step::Start(place(1)), Step::Start(place(2))]);
+    }
+
+    #[test]
+    fn fewer_places_end_the_last_ones_before_their_users_go() {
+        let steps = install_steps(&at_work(&[1, 2, 10]), 1, false);
+        let ending = Step::End(vec![place(10), place(2)]);
+        assert_eq!(steps, [ending, Step::Files, Step::RemoveUser(user(10)), Step::RemoveUser(user(2))]);
+    }
+
+    #[test]
+    fn a_place_that_is_down_starts_and_one_with_an_old_access_starts_again() {
+        let mut found = at_work(&[1, 2, 3]);
+        found.up.remove(&place(1));
+        found.stale.insert(place(3));
+        let steps = install_steps(&found, 3, false);
+        assert_eq!(steps, [Step::End(vec![place(3)]), Step::Files, Step::Start(place(1)), Step::Start(place(3))]);
     }
 }
