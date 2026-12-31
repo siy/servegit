@@ -390,6 +390,7 @@ fn processes(mark: &str) -> usize {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
 async fn runner_reports_what_the_command_said() {
     let site = Site::start("").await;
     let _runner = site.runner("r1");
@@ -421,6 +422,7 @@ async fn runner_reports_what_the_command_said() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
 async fn killed_runner_leaves_no_process_and_its_job_goes_to_another() {
     let site = Site::start("reconcile_interval_secs = 1\n").await;
     site.call(
@@ -475,6 +477,7 @@ async fn end_while_building(site: &Site, mut runner: Runner, build: &str, signal
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
 async fn a_runner_told_to_end_finishes_its_job_and_takes_no_other() {
     let site = Site::start("").await;
     let done = ("passed".to_string(), "queued".to_string(), true);
@@ -483,6 +486,7 @@ async fn a_runner_told_to_end_finishes_its_job_and_takes_no_other() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
 async fn a_runner_with_an_end_finishes_its_job_and_takes_no_other() {
     let site = Site::start("").await;
     let until = |how: &str| ok(Command::new("date").args(["-d", how, "+%Y-%m-%dT%H:%M:%S"]).output().unwrap());
@@ -496,6 +500,7 @@ async fn a_runner_with_an_end_finishes_its_job_and_takes_no_other() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
 async fn sigterm_ends_the_build_of_a_runner_and_gives_its_job_back() {
     let site = Site::start("").await;
     let runner = site.runner("r1");
@@ -717,6 +722,7 @@ async fn a_withdrawn_token_is_refused_and_its_job_goes_to_another() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
 async fn a_green_trial_of_the_very_commit_does_not_stand_in_for_the_build_of_the_queue() {
     let mut site = Site::start(QUICK).await;
     let reviewer = site.open_the_row().await;
@@ -948,6 +954,7 @@ impl Site {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
 async fn a_backup_under_load_is_one_moment_and_a_server_starts_on_it() {
     let site = std::sync::Arc::new(Site::start(QUICK).await);
     let reviewer = site.open_the_row().await;
@@ -1070,6 +1077,7 @@ fn branches_and_tags_of(repo: &Path) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
 async fn a_mirror_follows_and_holds_nothing_up_while_it_is_away() {
     let mut site = Site::start(QUICK).await;
     let reviewer = site.open_the_row().await;
@@ -1142,6 +1150,7 @@ async fn a_mirror_follows_and_holds_nothing_up_while_it_is_away() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
 async fn a_server_from_a_backup_leaves_a_newer_mirror_alone_until_an_admin_says_so() {
     let mut site = Site::start(QUICK).await;
     let reviewer = site.open_the_row().await;
