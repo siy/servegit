@@ -50,6 +50,7 @@ pub fn run(cmd: RunnerCmd, repo: Option<String>) -> Result<(), CliErr> {
         }
         RunnerCmd::Install { folder, places, memory, command } => install::install(folder, places, memory, &command),
         RunnerCmd::Remove { now } => install::remove(now),
+        RunnerCmd::Reach { server, git } => install::reach(&server, &git),
         start => start::start(start, repo),
     }
 }
@@ -85,6 +86,11 @@ impl Made {
     }
 }
 
+/// Where a new runner fetches from, if the user does not say another address.
+pub fn git_address(client: &Client, git: Option<String>) -> Option<String> {
+    git.or_else(|| Some(format!("ssh://git@{}:2222", reqwest::Url::parse(&client.base_url).ok()?.host_str()?)))
+}
+
 pub async fn add(
     client: &Client,
     repo: Result<(String, String), CliErr>,
@@ -101,10 +107,9 @@ pub async fn add(
     let repo = repo?;
     let _: Repo = client.send(Method::GET, &format!("/api/v1/repos/{}/{}", repo.0, repo.1), None::<&()>).await?;
     let host_key: SshHostKey = client.send(Method::GET, "/api/v1/ssh-host-key", None::<&()>).await?;
-    let host = || Some(format!("ssh://git@{}:2222", reqwest::Url::parse(&client.base_url).ok()?.host_str()?));
     let settings = Settings {
         server: Some(client.base_url.clone()),
-        git: git.or_else(host),
+        git: git_address(client, git),
         repo: Some(format!("{}/{}", repo.0, repo.1)),
         name: Some(name.into()),
     };

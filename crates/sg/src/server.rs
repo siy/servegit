@@ -25,7 +25,10 @@ pub async fn add(client: &Client, repo: Result<(String, String), CliErr>, host: 
     let (folder, has_access) = send_program(host, &program)?;
     let sent = match has_access {
         true => Ok(None),
-        false => send_access(client, repo, host, &folder, &setup.purpose, setup.git).await.map(Some),
+        false => match reaches(client, host, &folder, setup.git.clone()) {
+            Ok(()) => send_access(client, repo, host, &folder, &setup.purpose, setup.git).await.map(Some),
+            Err(e) => Err(e),
+        },
     };
     let made = sent.inspect_err(|_| {
         let _ = ssh(host).arg(format!("rm -rf {}", word(&folder))).status();
@@ -73,6 +76,24 @@ fn send_program(host: &str, program: &std::path::Path) -> Result<(String, bool),
         ))),
         _ => Err(CliErr::generic(format!("{host} cannot be reached with ssh, or has no room in the home folder"))),
     }
+}
+
+/// Asked from there, before anything is installed or a login made: an address that is right here may be wrong there.
+fn reaches(client: &Client, host: &str, folder: &str, git: Option<String>) -> Result<(), CliErr> {
+    let server = &client.base_url;
+    let git = runner::git_address(client, git).ok_or_else(|| CliErr::usage(format!("{server} is not the address of a server")))?;
+    let ask = format!("{}/sg runner reach {} {}", word(folder), word(server), word(&git));
+    let out = ssh(host).arg(ask).output().map_err(no_ssh)?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&out.stderr);
+    let said = said.trim();
+    Err(CliErr::generic(format!(
+        "{host} does not reach the server. {}\nNothing is installed there, and no login made. Say addresses that are right \
+        from there: sg --url URL server add ... --git URL. 127.0.0.1 is right only on the machine of the server itself",
+        said.strip_prefix("error: ").unwrap_or(said)
+    )))
 }
 
 /// Makes the login of the machine and copies it there; no copy stays here. Says its name.

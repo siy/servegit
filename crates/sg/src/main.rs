@@ -492,6 +492,9 @@ enum RunnerCmd {
         #[arg(long)]
         now: bool,
     },
+    /// For `sg server add`, on the new machine: does it reach the server and git at these addresses?
+    #[command(hide = true)]
+    Reach { server: String, git: String },
     /// For the runner itself: run one program of a build and end whatever it started
     #[command(hide = true)]
     Keep {

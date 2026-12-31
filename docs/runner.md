@@ -5,15 +5,17 @@ The runner claims a job, checks its commit out, runs one command on it and repor
 ## Add a builder
 
 A builder is a machine with Linux, systemd, git and ssh; no compiler and no container engine is needed for the runner.
-It has to reach the server: [the addresses](#the-addresses-of-the-server). You need a login there with ssh, as root or
-with sudo, and here one as an admin of the server (`sg auth login`). With the number of builds it can bear at the same
-moment:
+It has to reach the server: [the addresses](#the-addresses-of-the-server). `add` tests that from there before it installs
+anything; if there is no way, make one first, a private network or a tunnel with ssh. You need a login there with ssh,
+as root or with sudo, and here one as an admin of the server (`sg auth login`). With the number of builds it can bear at
+the same moment:
 
 ```sh
 sg server add ops@build1.example.org --places 4 -R default/demo
 ```
 
-That takes seconds, says what it has changed, and ends with `Server and git let them in: they take jobs of default/demo`.
+That takes seconds, says what it has changed, and then `Server and git let them in: they take jobs of default/demo`. Only
+your first build shows whether its tools (compiler, libraries) are there.
 Each build runs `sh ci/build.sh` of its commit; another command goes to the end of the line, `-- make test`. **The same
 line again** repairs or updates, or changes the number of places; running builds end first if something has to change.
 
@@ -32,6 +34,7 @@ release for the builder: `--program FILE`.
 
 | It says | Do this, then type the line again |
 |---|---|
+| `does not reach the server` and an address | nothing has been installed; say the address that is right from there, `sg --url URL server add ...`, for git with `--git URL` |
 | `the server does not answer`, `git cannot read` | the addresses in `/etc/servegit-runner/runner.toml` on the builder have to be right from there: no `127.0.0.1` if the server is another machine |
 | `the server refuses their token` | somebody has disabled its login: `sg server retire` first |
 | `does not stay up:` and a reason | the reason is a way for a build to reach the token. Mostly: use `https`, or a port below 1024 |

@@ -9,6 +9,7 @@ use nix::unistd::{Group, User, geteuid};
 use std::collections::BTreeSet;
 use std::io::ErrorKind::{NotFound, ResourceBusy};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, chown};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::thread::sleep;
 use std::time::Duration;
@@ -133,7 +134,8 @@ pub fn install(folder: Option<PathBuf>, places: u16, memory: u16, command: &[Str
     println!("Places at work: {places}, {UNIT}1 and up, each with a build user of its own. A build runs: {}", command.join(" "));
     ask_server(&settings)?;
     println!(
-        "Server and git let them in: they take jobs of {}\nLook: sg job list, and here journalctl -fu '{ALL_UNITS}'\n\
+        "Server and git let them in: they take jobs of {}\n\
+        Not checked: whether the tools of your builds are here. The first build shows it\nLook: sg job list, and here journalctl -fu '{ALL_UNITS}'\n\
         The same line again repairs or updates; sg runner remove takes all of it away",
         settings.repo.as_deref().unwrap_or("every repository")
     );
@@ -446,12 +448,10 @@ fn ask_server(settings: &Settings) -> Result<(), CliErr> {
         return no("an address is missing", "server or git".into());
     };
     let token = std::fs::read_to_string(folder.join("token")).map_err(|e| at("token", e))?;
-    let http = reqwest::blocking::Client::builder().timeout(ANSWER).build().map_err(|e| CliErr::generic(e.to_string()))?;
-    let url = format!("{}/api/v1/principals/me", server.trim_end_matches('/'));
-    match http.get(&url).bearer_auth(token.trim()).send() {
+    match who_am_i(server)?.bearer_auth(token.trim()).send() {
         Ok(answer) if answer.status().is_success() => {}
         Ok(answer) => return no("the server refuses their token", format!("{server} says {}", answer.status())),
-        Err(e) => return no("the server does not answer", e.to_string()),
+        Err(e) => return no("the server does not answer", reason(&e)),
     }
     let Some(repo) = &settings.repo else { return Ok(()) };
     let mut ssh = ssh_with_key(folder, &folder.join("key"))?;
@@ -463,6 +463,43 @@ fn ask_server(settings: &Settings) -> Result<(), CliErr> {
         Ok(_) => Ok(()),
         Err(e) => no(&format!("git cannot read {git}"), e.message.lines().next().unwrap_or_default().into()),
     }
+}
+
+/// Before there is a login: the server refuses whoever has none, and by that it is known. Of git only the port is asked.
+pub fn reach(server: &str, git: &str) -> Result<(), CliErr> {
+    let no = |address: &str, why: String| Err(CliErr::generic(format!("{address}: {why}")));
+    match who_am_i(server)?.send() {
+        Ok(answer) if answer.status() == reqwest::StatusCode::UNAUTHORIZED => {}
+        Ok(answer) => return no(server, format!("something else answers there, with {}", answer.status())),
+        Err(e) => return no(server, reason(&e)),
+    }
+    let url = reqwest::Url::parse(git).ok();
+    let Some((host, url)) = url.as_ref().and_then(|url| Some((url.host_str()?, url))) else {
+        return no(git, "not an address like ssh://git@HOST:2222".into());
+    };
+    let port = url.port_or_known_default().unwrap_or(22);
+    let found = match format!("{host}:{port}").to_socket_addrs() {
+        Ok(found) => found,
+        Err(e) => return no(git, e.to_string()),
+    };
+    let mut why = "no such host".to_string();
+    for address in found {
+        match TcpStream::connect_timeout(&address, Duration::from_secs(10)) {
+            Ok(_) => return Ok(()),
+            Err(e) => why = e.to_string(),
+        }
+    }
+    no(git, why)
+}
+
+fn who_am_i(server: &str) -> Result<reqwest::blocking::RequestBuilder, CliErr> {
+    let http = reqwest::blocking::Client::builder().timeout(ANSWER).build().map_err(|e| CliErr::generic(e.to_string()))?;
+    Ok(http.get(format!("{}/api/v1/principals/me", server.trim_end_matches('/'))))
+}
+
+/// The innermost reason: the outer ones say only that a request failed.
+fn reason(e: &dyn std::error::Error) -> String {
+    e.source().map_or_else(|| e.to_string(), reason)
 }
 
 /// The limits hold for a runner and its build together. `sg server list` finds the jobs of a builder by the --name.
@@ -519,6 +556,39 @@ fn quoted(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Answers one request like this, at an address of its own.
+    fn answering(status: &'static str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let _ = std::io::Read::read(&mut peer, &mut [0; 4096]);
+            let _ = std::io::Write::write_all(&mut peer, format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n").as_bytes());
+        });
+        address
+    }
+
+    #[test]
+    fn a_new_machine_says_which_address_it_does_not_reach() {
+        let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap(); // closed again at once
+        let git = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let git = format!("ssh://git@{}", git.local_addr().unwrap());
+        let server = || format!("http://{}", answering("401 Unauthorized"));
+        let refused = |server: &str, git: &str| reach(server, git).unwrap_err().message;
+
+        assert!(refused(&format!("http://{nobody}"), &git).starts_with(&format!("http://{nobody}: ")));
+        assert!(refused(&format!("http://{}", answering("404 Not Found")), &git).contains("something else answers there"));
+        assert!(refused(&server(), &format!("ssh://git@{nobody}")).starts_with(&format!("ssh://git@{nobody}: ")));
+        assert!(refused(&server(), "git@host:").contains("not an address like"));
+    }
+
+    #[test]
+    fn a_new_machine_that_reaches_both_addresses_is_let_on() {
+        let git = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", answering("401 Unauthorized"));
+        assert!(reach(&server, &format!("ssh://git@{}", git.local_addr().unwrap())).is_ok());
+    }
 
     #[test]
     fn the_unit_hands_each_word_of_the_command_on_as_it_is() {
