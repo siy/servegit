@@ -82,7 +82,9 @@ def approve(pr, commit, blob, rnd):
     for _ in range(100):
         r = again(lambda: lab.api('POST', f'{P}/{pr.number}/approve', dict(expected_head_oid=commit), who['token'], ok=False), 'approve')
         if not isinstance(r, tuple): n['approvals'] += 1; return True
-        if lab_state(pr) == 'merged': return False
+        now = again(lambda: lab.api('GET', f'{P}/{pr.number}', token=pr.w['token']), 'read a PR')
+        if now['state'] == 'merged': return False
+        commit = now.get('restacked_oid') or commit  # its parent landed: the server moved it, and takes an approval of the new head only
         time.sleep(.1)
     fault(f'approval of #{pr.number} ({pr.kind}) refused: {r}'); return False
 
@@ -236,7 +238,7 @@ def left():
         fine = ((p.kind == 'unapproved' or p.conflict) and e.get('waiting_reason') == 'approval_required') or (q and not_landing(q))
         if not fine: out.append((p.number, p.kind, e['state'], e.get('waiting_reason')))
     return out
-def not_landing(p):  # a child waits with its parent, and is shown as `queued` meanwhile
+def not_landing(p):  # a child waits with its parent
     return p.kind == 'unapproved' or p.conflict or bool(p.end and p.end != 'merged') or bool(p.parent and not_landing(p.parent))
 try: until(lambda: not left(), 'the queue is empty', 180, .3)
 except RuntimeError as e: fault(f'{e}: {left()[:10]}')

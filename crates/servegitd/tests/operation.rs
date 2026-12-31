@@ -6,6 +6,7 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -1059,6 +1060,124 @@ impl Site {
         site.wait_until_up().await;
         site
     }
+}
+
+impl Site {
+    /// The next landing kills the server: `moved` says whether `main` has moved by then or not.
+    fn kill_at_landing(&self, moved: bool) {
+        let git = ok(Command::new("sh").args(["-c", "command -v git"]).output().unwrap());
+        let (file, input) = (self.path("bin/git"), self.path("input"));
+        let (input, first) = (input.display(), if moved { format!("{git} \"$@\" < $in; ") } else { String::new() });
+        std::fs::write(
+            &file,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *\" update-ref \"*) ;; *) exec {git} \"$@\";; esac\nin={input}.$$; cat > $in\n\
+                 if grep -aq refs/heads/main $in; then {first}kill -9 $PPID; exit 1; fi\nexec {git} \"$@\" < $in\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// Between the intent of a landing and its record are a few milliseconds: kills at random moments do not show them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_landing_cut_off_by_a_kill_is_recorded_if_main_moved_and_done_again_if_not() {
+    let mut site = Site::start(QUICK).await;
+    let reviewer = site.open_the_row().await;
+    let _runner = site.runner("r1");
+    let main = |site: &Site| ok(Command::new("git").arg("--git-dir").arg(site.repo()).args(["rev-parse", "main"]).output().unwrap());
+    for moved in [true, false] {
+        let before = main(&site);
+        site.kill_at_landing(moved);
+        let number = site.send_into_row(&reviewer, &format!("moved-{moved}")).await;
+        assert_eq!(site.wait_for_end().await.signal(), Some(libc::SIGKILL));
+        let at_the_kill = main(&site);
+        assert_eq!(at_the_kill != before, moved);
+
+        std::fs::remove_file(site.path("bin/git")).unwrap();
+        site.daemon = Site::spawn(site.dir.path());
+        site.wait_until_up().await;
+        site.wait_until_merged(number).await;
+        let pull = site.call(Method::GET, &format!("/repos/default/app/pulls/{number}"), json!({})).await;
+        assert_eq!(pull["merged_commit_oid"], main(&site), "{pull}");
+        if moved {
+            assert_eq!(main(&site), at_the_kill, "landed twice");
+        }
+    }
+}
+
+/// A group ends and its pull requests are free in one transaction: a kill in the middle leaves both as they were.
+/// Kills at random moments do not show it, because the next group that ends frees the forgotten ones too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_whose_end_is_cut_off_by_a_kill_is_still_whole() {
+    let mut site = Site::start(QUICK).await;
+    let reviewer = site.open_the_row().await;
+    let config = |paused: bool| json!({"approval_rules": [{"path_glob": "**", "required_count": 1}], "queue": {"paused": paused}});
+    site.call(Method::PATCH, "/repos/default/app/config", config(true)).await;
+    let pulls = [site.send_into_row(&reviewer, "one").await, site.send_into_row(&reviewer, "two").await];
+    site.call(Method::PATCH, "/repos/default/app/config", config(false)).await;
+    let start = Instant::now();
+    let claimed = loop {
+        let claimed = site.call_as(&site.worker, Method::POST, "/jobs/claim", json!({"worker_id": "w"})).await;
+        if claimed["job"].is_object() {
+            break claimed;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "no group: {}", site.log());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(claimed["job"]["meta"]["prs"], json!(pulls), "{claimed}");
+
+    // To free a pull request takes minutes now.
+    let db = rusqlite::Connection::open(site.path("data/servegit.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER slow BEFORE UPDATE OF state ON queue_entries WHEN OLD.state = 'in_batch' AND NEW.state = 'queued'
+         BEGIN SELECT count(*) FROM events a, events b, events c, events d, events e, events f, events g; END",
+    )
+    .unwrap();
+    let commit = claimed["job"]["head_oid"].as_str().unwrap();
+    let tree = Command::new("git").arg("--git-dir").arg(site.repo()).args(["rev-parse", &format!("{commit}^{{tree}}")]).output().unwrap();
+    let red = reqwest::Client::new()
+        .post(format!("{}/jobs/{}/report", site.http, claimed["job"]["id"]))
+        .bearer_auth(&site.worker)
+        .json(&json!({
+            "worker_id": "w", "lease_token": claimed["lease_token"], "outcome": "completed", "log": "red",
+            "variant_results": [{"index": 0, "commit_oid": commit, "tree_oid": ok(tree), "test_runner_completed": false}],
+        }));
+    let red = tokio::spawn(red.send());
+    // The server is in that transaction as soon as nobody else can write for half a second.
+    db.busy_timeout(Duration::ZERO).unwrap();
+    let (start, mut refused) = (Instant::now(), 0);
+    while refused < 10 {
+        assert!(start.elapsed() < Duration::from_secs(30), "the group does not end: {}", site.log());
+        refused = if db.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_err() { refused + 1 } else { 0 };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    site.signal(libc::SIGKILL);
+    site.wait_for_end().await;
+    let _ = red.await;
+
+    let group_and_members = "SELECT (SELECT group_concat(state) FROM queue_batches), (SELECT count(*) FROM queue_entries WHERE state = 'in_batch')";
+    let left: (String, i64) = db.query_row(group_and_members, [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(left, ("testing".to_string(), 2));
+
+    db.execute_batch("DROP TRIGGER slow").unwrap();
+    drop(db);
+    site.daemon = Site::spawn(site.dir.path());
+    site.wait_until_up().await;
+    let _runner = site.runner("r1");
+    for number in pulls {
+        site.wait_until_merged(number).await;
+    }
+}
+
+/// `scripts/kill.py` kills the server at random moments under load and looks from outside at what must hold; its head says how to run it longer.
+#[test]
+fn twenty_kills_lose_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/kill.py");
+    let out = Command::new("python3").arg("-B").arg(script).arg(DAEMON).arg(dir.path().join("kill")).args(["20", "1"]).output().unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
