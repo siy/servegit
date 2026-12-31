@@ -278,6 +278,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[expect(clippy::zombie_processes, reason = "`kill_left_behind` has to reap them")]
     fn the_dead_do_not_count_but_a_process_without_its_first_thread_does() {
         let two_threads = "import ctypes, threading, time
 threading.Thread(target=time.sleep, args=(98769,)).start()
