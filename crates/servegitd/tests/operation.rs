@@ -2532,3 +2532,36 @@ async fn two_watchers_and_a_pr_wait_outlive_a_killed_server_and_each_sees_all_of
     let gone = format!("{newest} the server has no event 99999 any more: some may be missing here, going on from now\n");
     assert!(behind.said().starts_with(&gone), "{}", behind.said());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_edit_changes_what_is_named_and_nothing_else() {
+    let site = Site::start("").await;
+    let sg = |args: &[&str]| site.sg(&site.token, &[&["-R", "default/app", "--json", "issue"], args].concat());
+    let issue = |args: &[&str]| serde_json::from_slice::<Value>(&sg(args).stdout).unwrap();
+    issue(&["create", "--title", "other"]);
+    let mut before = issue(&["create", "--title", "t", "--body", "b", "--label", "l", "--blocked-by", "1"]);
+    let steps: [(&[&str], &str, Value); 9] = [
+        (&["edit", "2", "--title", "new"], "title", json!("new")),
+        (&["edit", "2", "--body", "text"], "body", json!("text")),
+        (&["edit", "2", "--label", "x", "--label", "y"], "labels", json!(["x", "y"])),
+        (&["edit", "2", "--label"], "labels", json!([])),
+        (&["edit", "2", "--blocked-by"], "blocked_by", json!([])),
+        (&["edit", "2", "--blocked-by", "1"], "blocked_by", json!([1])),
+        (&["close", "2"], "state", json!("closed")),
+        (&["edit", "2", "--reopen"], "state", json!("open")),
+        (&["edit", "2", "--body", ""], "body", json!("")),
+    ];
+    for (args, field, value) in steps {
+        let mut now = issue(args);
+        assert_eq!(now[field], value, "{args:?}");
+        assert_eq!(now, issue(&["view", "2"]), "{args:?}");
+        assert_eq!(now["closed_at"].is_null(), now["state"] == "open", "{args:?}");
+        let after = now.clone();
+        for left_out in [field, "updated_at", "closed_at"] {
+            (now[left_out], before[left_out]) = (Value::Null, Value::Null);
+        }
+        assert_eq!(now, before, "{args:?}");
+        before = after;
+    }
+    assert!(!sg(&["edit", "2"]).status.success(), "nothing is named to be changed");
+}

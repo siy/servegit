@@ -327,6 +327,23 @@ enum IssueCmd {
     View {
         number: i64,
     },
+    /// Change an issue; what is not named stays as it is
+    #[command(group(clap::ArgGroup::new("change").required(true).multiple(true).args(["title", "body", "labels", "blocked_by", "reopen"])))]
+    Edit {
+        number: i64,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        body: Option<String>,
+        /// All the labels it has from now on; alone, without a value: none
+        #[arg(long = "label", num_args = 0..=1)]
+        labels: Option<Vec<String>>,
+        /// All the issues it waits for from now on; alone, without a value: none
+        #[arg(long = "blocked-by", num_args = 0..=1)]
+        blocked_by: Option<Vec<i64>>,
+        #[arg(long)]
+        reopen: bool,
+    },
     Close {
         number: i64,
     },
@@ -1502,6 +1519,13 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                             issue.number, issue.state, issue.title, issue.assignee, issue.labels, issue.blocked_by
                         )
                     });
+                }
+                IssueCmd::Edit { number, title, body, labels, blocked_by, reopen } => {
+                    let state = reopen.then_some(IssueState::Open);
+                    let change = UpdateIssueRequest { title, body, state, labels, blocked_by, meta: None };
+                    let path = format!("/api/v1/repos/{org}/{name}/issues/{number}");
+                    let issue: Issue = client.send(Method::PATCH, &path, Some(&change)).await?;
+                    print_output(cli.json, &issue, || format!("Changed issue #{}: {}", issue.number, issue.title));
                 }
                 IssueCmd::Close { number } => {
                     let issue: Issue = client

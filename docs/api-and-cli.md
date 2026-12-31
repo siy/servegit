@@ -154,6 +154,7 @@ sg worker report <id> --worker-id <id> --lease-token <tok> --file report.json
 
 sg issue create --title "..." [--body "..."] [--label l] [--blocked-by 1]
 sg issue list [--state open] [--label l] [--unclaimed]
+sg issue edit <n> [--title "..."] [--body "..."] [--label l] [--blocked-by 1] [--reopen]
 sg issue view <n> | close <n> | claim <n> --ttl-secs 1800 | release <n> | comment <n> --body "..."
 
 sg watch --mine [--since <seq>]
