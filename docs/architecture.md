@@ -30,7 +30,7 @@
 ## 2. SSH Transport & Hook Security
 
 - Embedded SSH daemon (`russh`) with persisted Ed25519 host key (`0600` atomic creation).
-- Public keys are normalized (comments stripped) and authenticated against `ssh_keys` in SQLite.
+- Public keys are normalized (comments stripped) and authenticated against `ssh_keys` in SQLite, again before each command of an open connection.
 - `exec_request` allows **only** `git-upload-pack '<org>/<repo>[.git]'` and `git-receive-pack '<org>/<repo>[.git]'`, checked against `repo_memberships`.
 - Child Git processes run with `env_clear()` and a strict allowlist (`PATH`, `GIT_TERMINAL_PROMPT=0`, and validated `GIT_PROTOCOL=version=0|1|2`).
 - `git-upload-pack` hides `refs/trials/` and other principals' `refs/staging/` for non-CI/non-admin users (and only enables `allowTipSHA1InWant` / `allowRefInWant` for `ci_worker` and `admin`).

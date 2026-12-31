@@ -651,6 +651,21 @@ impl AppState {
         })
     }
 
+    pub fn remove_repo_member(&self, actor_id: i64, repo: &Repo, name: &str) -> AppResult<()> {
+        let target = self.get_principal_by_name(name)?;
+        self.db.with_immediate_tx(|tx| {
+            let sql = "DELETE FROM repo_memberships WHERE repo_id = ?1 AND principal_id = ?2";
+            if tx.execute(sql, params![repo.id, target.id])? == 0 {
+                return Err(AppError::not_found(format!("'{name}' is no member of '{}/{}'", repo.org, repo.name)));
+            }
+            let (slug, what) = (format!("{}/{}", repo.org, repo.name), json!({ "principal": name }));
+            insert_audit_tx(tx, Some(actor_id), "repo.member_remove", "repo", &slug, &what)?;
+            insert_event_tx(tx, Some(repo.id), Some(actor_id), "repo.member_removed", "repo", &slug, &what)
+        })?;
+        self.notify_events();
+        Ok(())
+    }
+
     // -----------------------------------------------------------------------
     // Pull Requests
     // -----------------------------------------------------------------------

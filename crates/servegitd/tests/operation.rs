@@ -983,6 +983,59 @@ async fn runner_add_makes_a_runner_that_works_and_whose_token_has_one_purpose() 
     site.wait_until_merged(number).await;
 }
 
+/// A lost laptop costs one key, and leaving a repository one role. Neither lives on in a connection that is open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_key_and_a_removed_member_are_out_at_once() {
+    let site = Site::start("").await;
+    let admin = |args: &[&str]| site.sg(&site.token, &[args, &["-R", "default/app"]].concat());
+    let ann = site.worker_token("ann", json!({"scopes": ["repo:read"]})).await;
+    ok(admin(&["repo", "add-member", "ann", "--role", "write"]));
+    let ssh = |key: &str| site.ssh_command().replace(site.path("key").to_str().unwrap(), site.path(key).to_str().unwrap());
+    for key in ["laptop", "desk"] {
+        ok(Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(site.path(key)).output().unwrap());
+        let public = site.path(&format!("{key}.pub"));
+        ok(admin(&["principal", "add-key", "ann", "--title", key, "--file", public.to_str().unwrap()]));
+    }
+    let open = |key: &str| {
+        let open = format!("{} -S {}", ssh(key), site.path(&format!("open-{key}")).display());
+        let master = format!("{open} -M -N -f -p {} git@127.0.0.1", site.ssh_port);
+        ok(Command::new("sh").arg("-c").arg(master).stderr(Stdio::null()).output().unwrap());
+        open
+    };
+    let url = format!("ssh://git@127.0.0.1:{}/default/app.git", site.ssh_port);
+    let read = |ssh: &str| Command::new("git").env("GIT_SSH_COMMAND", ssh).args(["ls-remote", &url]).output().unwrap().status.success();
+    let (laptop, desk) = (open("laptop"), open("desk"));
+    assert!(read(&laptop) && read(&desk) && read(&ssh("laptop")));
+
+    assert_eq!(site.sg(&ann, &["principal", "remove-key", "ann", "laptop"]).status.code(), Some(3));
+    let unknown = admin(&["principal", "remove-key", "ann", "phone"]);
+    assert_eq!(unknown.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("laptop (SHA256:"), "{unknown:?}");
+    ok(admin(&["principal", "remove-key", "ann", "laptop"]));
+    assert!(!read(&ssh("laptop")), "the key is gone");
+    assert!(!read(&laptop), "its open connection still serves");
+    assert!(read(&desk) && read(&ssh("desk")), "the other key stays");
+    // By its fingerprint, and once taken away it can come back.
+    let public = site.path("laptop.pub");
+    let again = ["principal", "add-key", "ann", "--title", "desk", "--file", public.to_str().unwrap()];
+    let added: Value = serde_json::from_str(&ok(admin(&[&again[..], &["--json"]].concat()))).unwrap();
+    assert_eq!(admin(&["principal", "remove-key", "ann", "desk"]).status.code(), Some(5));
+    ok(admin(&["principal", "remove-key", "ann", added["fingerprint"].as_str().unwrap()]));
+    assert!(!read(&ssh("laptop")) && read(&desk));
+
+    let app = "/repos/default/app";
+    assert_eq!(site.status_as(&ann, Method::GET, app, json!({})).await, 200);
+    assert_eq!(site.sg(&ann, &["repo", "remove-member", "ann", "-R", "default/app"]).status.code(), Some(3));
+    ok(admin(&["repo", "remove-member", "ann"]));
+    assert_eq!(admin(&["repo", "remove-member", "ann"]).status.code(), Some(4));
+    assert_eq!(site.status_as(&ann, Method::GET, app, json!({})).await, 403);
+    assert!(!read(&desk) && !read(&ssh("desk")));
+
+    let events = site.call(Method::GET, "/events?since=0&limit=500", json!({})).await;
+    let kinds: Vec<&str> = events.as_array().unwrap().iter().map(|e| e["event_type"].as_str().unwrap()).filter(|k| k.contains("removed")).collect();
+    assert_eq!(kinds, ["principal.key_removed", "principal.key_removed", "repo.member_removed"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn principal_create_takes_a_key_and_a_role_and_makes_nothing_when_one_is_wrong() {
     let site = Site::start("").await;

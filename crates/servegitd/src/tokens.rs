@@ -85,6 +85,35 @@ impl AppState {
         Ok(answer)
     }
 
+    /// One SSH key is void from here on; a push over it that has begun still ends. The others of the principal stay.
+    pub fn remove_ssh_key(&self, actor_id: i64, name: &str, key: &str) -> AppResult<Value> {
+        let principal = self.get_principal_by_name(name)?;
+        let answer = self.db.with_immediate_tx(|tx| {
+            let mut stmt = tx.prepare("SELECT id, title, fingerprint FROM ssh_keys WHERE principal_id = ?1 ORDER BY id")?;
+            let row = |r: &rusqlite::Row| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?));
+            let all = stmt.query_map([principal.id], row)?.collect::<Result<Vec<_>, _>>()?;
+            let named: Vec<_> = all.iter().filter(|(_, title, fingerprint)| title == key || fingerprint == key).collect();
+            let list = |keys: &[&(i64, String, String)]| keys.iter().map(|k| format!("{} ({})", k.1, k.2)).collect::<Vec<_>>().join(", ");
+            let (id, title, fingerprint) = match &named[..] {
+                [one] => one,
+                [] => {
+                    let has = list(&all.iter().collect::<Vec<_>>());
+                    return Err(AppError::not_found(format!("'{name}' has no such SSH key; it has: {has}")));
+                }
+                several => {
+                    return Err(AppError::conflict(format!("several keys have this title, give the fingerprint: {}", list(several))));
+                }
+            };
+            tx.execute("DELETE FROM ssh_keys WHERE id = ?1", [id])?;
+            let what = json!({ "name": name, "title": title, "fingerprint": fingerprint });
+            insert_audit_tx(tx, Some(actor_id), "ssh_key.remove", "ssh_key", &id.to_string(), &what)?;
+            insert_event_tx(tx, None, Some(actor_id), "principal.key_removed", "principal", &principal.id.to_string(), &what)?;
+            Ok(what)
+        })?;
+        self.notify_events();
+        Ok(answer)
+    }
+
     pub fn list_api_tokens(&self) -> AppResult<Vec<ApiToken>> {
         self.db.with_conn(tokens)
     }

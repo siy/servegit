@@ -146,6 +146,12 @@ enum PrincipalCmd {
         #[arg(long)]
         file: PathBuf,
     },
+    /// Make one SSH key void; the others stay (admin).
+    RemoveKey {
+        name: String,
+        /// Its title or fingerprint
+        key: String,
+    },
     MintToken {
         name: String,
         #[arg(long)]
@@ -189,6 +195,8 @@ enum RepoCmd {
         #[arg(long)]
         role: String,
     },
+    /// Take its role in the repository away (admin of the repository).
+    RemoveMember { principal: String },
 }
 
 #[derive(Subcommand)]
@@ -800,6 +808,11 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                     format!("Added SSH key {} ({})", k.title, k.fingerprint)
                 });
             }
+            PrincipalCmd::RemoveKey { name, key } => {
+                let path = format!("/api/v1/principals/{name}/ssh-keys/remove");
+                let k: serde_json::Value = client.send(Method::POST, &path, Some(&RemoveSshKeyRequest { key })).await?;
+                print_output(cli.json, &k, || format!("SSH key {} of '{name}' is void", k["fingerprint"].as_str().unwrap_or_default()));
+            }
             PrincipalCmd::Disable { name } => {
                 let path = format!("/api/v1/principals/{name}/disable");
                 let p: serde_json::Value = client.send(Method::POST, &path, None::<&()>).await?;
@@ -907,6 +920,12 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                         r.org, r.name, r.default_branch, r.protected_branches()
                     )
                 });
+            }
+            RepoCmd::RemoveMember { principal } => {
+                let (org, name) = resolve_repo(cli.repo.as_deref())?;
+                let path = format!("/api/v1/repos/{org}/{name}/members/{principal}");
+                client.send_empty(Method::DELETE, &path, None::<&()>).await?;
+                print_output(cli.json, &serde_json::json!({"ok": true}), || format!("'{principal}' is no member of {org}/{name} any more"));
             }
             RepoCmd::AddMember { principal, role } => {
                 let role = parse_role(&role)?;

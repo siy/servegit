@@ -164,6 +164,12 @@ pub struct AddSshKeyRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoveSshKeyRequest {
+    /// Its title or fingerprint.
+    pub key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SshKey {
     pub id: i64,
     pub principal_id: i64,

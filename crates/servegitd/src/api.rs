@@ -25,6 +25,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/principals", post(create_principal))
         .route("/api/v1/principals/me", get(whoami))
         .route("/api/v1/principals/{name}/ssh-keys", post(add_ssh_key))
+        .route("/api/v1/principals/{name}/ssh-keys/remove", post(remove_ssh_key))
         .route("/api/v1/principals/{name}/tokens", post(create_token))
         .route("/api/v1/principals/{name}/disable", post(disable_principal))
         .route("/api/v1/principals/{name}/enable", post(enable_principal))
@@ -36,7 +37,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/repos/{org}/{repo}/config", patch(update_repo_config))
         .route(
             "/api/v1/repos/{org}/{repo}/members/{principal}",
-            put(set_repo_member),
+            put(set_repo_member).delete(remove_repo_member),
         )
         .route("/api/v1/repos/{org}/{repo}/branch-owner", put(set_branch_owner))
         // Pull Requests & Atomic Branch Land
@@ -389,6 +390,17 @@ async fn disable_principal(
     Ok(Json(state.set_principal_disabled(auth.principal.id, &name, true)?))
 }
 
+async fn remove_ssh_key(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<RemoveSshKeyRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    let auth = extract_auth(&state, &headers)?;
+    auth.require_admin()?;
+    Ok(Json(state.remove_ssh_key(auth.principal.id, &name, &req.key)?))
+}
+
 async fn enable_principal(
     State(state): State<AppState>,
     Path(name): Path<String>,
@@ -474,6 +486,18 @@ async fn set_repo_member(
     let repo = state.get_repo(&org, &repo_name)?;
     state.require_repo_access(&auth, repo.id, TokenScope::Admin, RepoRole::is_admin)?;
     state.set_repo_member(auth.principal.id, &repo, &principal, req.role)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_repo_member(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name, principal)): Path<(String, String, String)>,
+) -> AppResult<StatusCode> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::Admin, RepoRole::is_admin)?;
+    state.remove_repo_member(auth.principal.id, &repo, &principal)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
