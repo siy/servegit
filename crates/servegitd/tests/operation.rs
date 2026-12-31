@@ -434,6 +434,26 @@ async fn runner_reports_what_the_command_said() {
     let id = red.rsplit('/').next().unwrap();
     let view = ok(site.sg(&site.token, &["-R", "default/app", "job", "view", id]));
     assert!(view.contains("exit code 3") && view.contains(&format!("{red}/log")), "{view}");
+    assert!(view.contains("\n  | boom\n  | ==> exit code 3, after"), "{view}");
+
+    let loud = "seq 100; printf 'a\\033]0;title\\007b\\n'; exit 3";
+    let loud = site.trial("loud", loud, &[]).await;
+    site.verdict(&loud).await;
+    let loud = ok(site.sg(&site.token, &["-R", "default/app", "job", "view", loud.rsplit('/').next().unwrap()]));
+    assert!(loud.contains("\n  | 100\n  | a ]0;title b\n") && !loud.contains("| 50\n"), "{loud}");
+    assert!(!loud.contains(|c: char| c.is_control() && c != '\n'), "{loud:?}");
+
+    // Nobody reads what it prints: no panic, and its exit code still says how the build went.
+    for (what, code) in [("view", 0), ("wait", 1)] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let sg = Command::new(common::sg_program())
+            .args(["--url", site.http.trim_end_matches("/api/v1"), "--token", &site.token, "-R", "default/app", "job", what, id])
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert_eq!((sg.status.code(), String::from_utf8_lossy(&sg.stderr).as_ref()), (Some(code), ""), "{what}");
+    }
 
     let planted = "echo Suite#bug > $SERVEGIT_FAILED_TESTS; exit 1";
     assert_eq!(site.verdict(&site.trial("planted", planted, &["Suite#bug"]).await).await["state"], "passed");

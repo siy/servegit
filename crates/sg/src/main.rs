@@ -1,3 +1,8 @@
+/// The println of std panics when nobody reads on: `sg job list | head -1`, or a runner whose log reader has ended.
+macro_rules! println {
+    ($($text:tt)*) => {{ $crate::say(format_args!($($text)*)); }};
+}
+
 mod runner;
 
 use clap::{Parser, Subcommand};
@@ -368,9 +373,16 @@ fn one_line(text: &str) -> String {
 /// Of a job without a green verdict: the first error, and where the output of the build is.
 fn why(job: &Job) -> String {
     match job.result.as_ref().and_then(|r| r.first_error.as_ref()) {
-        Some(error) => format!("\n  {error}\n  output: GET /api/v1/repos/{}/jobs/{}/log", job.repo, job.id),
+        Some(error) => format!("\n  {}\n  output: GET /api/v1/repos/{}/jobs/{}/log", one_line(error), job.repo, job.id),
         None => String::new(),
     }
+}
+
+/// The last lines of what a build has printed.
+fn log_end(log: &str) -> String {
+    let lines: Vec<&str> = log.lines().collect();
+    let line = |line: &&str| format!("\n  | {}", one_line(line).chars().take(200).collect::<String>());
+    lines[lines.len().saturating_sub(20)..].iter().map(line).collect()
 }
 
 #[derive(Subcommand)]
@@ -561,12 +573,12 @@ impl Client {
         self.send_empty(Method::PUT, &path, Some(&SetMemberRequest { role })).await
     }
 
-    async fn send<T: serde::de::DeserializeOwned>(
+    async fn text(
         &self,
         method: Method,
         path: &str,
         body: Option<&impl Serialize>,
-    ) -> Result<T, CliErr> {
+    ) -> Result<String, CliErr> {
         let url = format!("{}{}", self.base_url.trim_end_matches('/'), path);
         let mut req = self
             .http
@@ -599,7 +611,16 @@ impl Client {
             return Err(CliErr::generic(format!("HTTP {}: {}", status.as_u16(), text)));
         }
 
-        serde_json::from_str(&text)
+        Ok(text)
+    }
+
+    async fn send<T: serde::de::DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+    ) -> Result<T, CliErr> {
+        serde_json::from_str(&self.text(method, path, body).await?)
             .map_err(|e| CliErr::generic(format!("failed parsing JSON response: {e}")))
     }
 
@@ -771,6 +792,18 @@ fn resolve_repo(flag: Option<&str>) -> Result<(String, String), CliErr> {
     }
     detect_git_repo()
         .ok_or_else(|| CliErr::usage("could not detect <org>/<repo>; pass --repo <org>/<repo>"))
+}
+
+/// Prints a line; false if nobody reads any more, which is no fault.
+fn say(line: std::fmt::Arguments) -> bool {
+    match writeln!(std::io::stdout(), "{line}") {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => false,
+        Err(e) => {
+            eprintln!("error: standard output: {e}");
+            std::process::exit(1)
+        }
+        Ok(()) => true,
+    }
 }
 
 fn print_output<T: Serialize>(json_mode: bool, val: &T, human: impl FnOnce() -> String) {
@@ -1573,9 +1606,17 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                             None::<&()>,
                         )
                         .await?;
+                    let mut end = String::new();
+                    if !cli.json {
+                        match client.text(Method::GET, &format!("/api/v1/repos/{org}/{name}/jobs/{id}/log"), None::<&()>).await {
+                            Ok(log) => end = log_end(&log),
+                            Err(e) if e.envelope.as_ref().is_some_and(|e| e.error.code == ErrorCode::NotFound) => {} // not built yet
+                            Err(e) => return Err(e),
+                        }
+                    }
                     print_output(cli.json, &job, || {
                         format!(
-                            "Job #{} [{:?}] {:?} profile={} attempts={}/{}{}",
+                            "Job #{} [{:?}] {:?} profile={} attempts={}/{}{}{end}",
                             job.id, job.state, job.kind, job.profile, job.attempt, job.max_attempts, why(&job)
                         )
                     });
@@ -1761,8 +1802,8 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                         let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
                         let line = String::from_utf8_lossy(&line_bytes);
                         let trimmed = line.trim();
-                        if !trimmed.is_empty() {
-                            println!("{trimmed}");
+                        if !trimmed.is_empty() && !say(format_args!("{trimmed}")) {
+                            return Ok(());
                         }
                     }
                 }
