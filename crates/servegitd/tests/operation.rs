@@ -656,7 +656,7 @@ async fn a_runner_ends_a_cancelled_build_and_sends_no_verdict_about_a_job_it_has
     tokio::time::sleep(Duration::from_secs(3)).await;
     let said = site.said("r1");
     let (_, after) = said.split_once("given up, ").expect(&said);
-    assert!(after.contains("claim refused: 401") && !after.contains("verdict"), "{said}");
+    assert!(after.contains("does not let this runner in") && !after.contains("verdict"), "{said}");
     assert_eq!(site.call(Method::GET, &lost, json!({})).await["state"], "running");
 }
 
