@@ -364,6 +364,11 @@ impl Site {
         format!("/repos/default/app/jobs/{}", job["id"])
     }
 
+    /// What the runner `name` has printed.
+    fn said(&self, name: &str) -> String {
+        std::fs::read_to_string(self.path(&format!("{name}.log"))).unwrap()
+    }
+
     async fn wait_for_state(&self, job: &str, states: &[&str]) -> Value {
         let start = Instant::now();
         loop {
@@ -444,6 +449,10 @@ async fn killed_runner_leaves_no_process_and_its_job_goes_to_another() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     first.0.kill().unwrap();
+    // The build clings to its ten seconds: until it is gone, its folder is not free.
+    let mut early = site.runner("r1");
+    assert_eq!(early.0.wait().unwrap().code(), Some(1));
+    assert!(site.said("r1").contains("belongs to a runner that is alive"), "{}", site.said("r1"));
     let _second = site.runner("r2");
     let done = site.verdict(&job).await;
     assert_eq!((&done["state"], &done["attempt"]), (&json!("passed"), &json!(2)), "{done}");
@@ -511,6 +520,69 @@ async fn sigterm_ends_the_build_of_a_runner_and_gives_its_job_back() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
+async fn a_runner_cuts_a_long_log_asks_a_build_to_end_and_survives_the_death_of_its_keeper() {
+    let site = Site::start("").await;
+    let _runner = site.runner("r1");
+    let log = async |job: &str| site.call(Method::GET, &format!("{job}/log"), json!({})).await.as_str().unwrap().to_string();
+
+    let long = site.trial("long", "echo the-start; head -c 9000000 /dev/zero | tr '\\0' x; echo the-end", &[]).await;
+    assert_eq!(site.verdict(&long).await["state"], "passed");
+    let long = log(&long).await;
+    assert!(long.starts_with("[the first ") && !long.contains("the-start"), "{}", &long[..99]);
+    assert!(long.contains("the-end\n==> exit code 0, after"), "{}", &long[long.len() - 99..]);
+
+    let polite = "trap 'echo was asked; exit 1' TERM; sleep 98763 & wait";
+    let polite = site.trial("polite", polite, &[]).await;
+    assert_eq!(site.verdict(&polite).await["result"]["first_error"], "time limit of 5 s passed");
+    let polite = log(&polite).await;
+    assert!(polite.contains("was asked"), "{polite}");
+
+    // Without a build user it can do that; it costs the build its verdict, and nothing stays.
+    let kills = site.trial("kills", "setsid sleep 98763 & kill -KILL $PPID; sleep 98763", &[]).await;
+    let kills = site.verdict(&kills).await;
+    assert!(kills.to_string().contains("the keeper of the build was killed"), "{kills}");
+    assert_eq!(processes("sleep 98763"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
+async fn a_runner_ends_a_cancelled_build_and_sends_no_verdict_about_a_job_it_has_lost() {
+    let mut site = Site::start("").await;
+    site.worker = site.worker_token("lost", json!({})).await;
+    let _runner = site.runner_with("r1", &["--command-isolates", "--time-limit", "60"]);
+    let build = "setsid sleep 98762 & sleep 98762";
+    let running = async |name: &str| {
+        let job = site.trial(name, build, &[]).await;
+        while processes("sleep 98762") < 2 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        job
+    };
+    let gone = async || {
+        let start = Instant::now();
+        while processes("sleep 98762") > 0 {
+            assert!(start.elapsed() < Duration::from_secs(30), "the build goes on");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+
+    let cancelled = running("cancelled").await;
+    site.call(Method::POST, &format!("{cancelled}/cancel"), json!({})).await;
+    assert_eq!(site.verdict(&cancelled).await["state"], "cancelled");
+    gone().await;
+
+    let lost = running("lost").await;
+    ok(site.sg(&site.token, &["token", "revoke", "lost"]));
+    gone().await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let said = site.said("r1");
+    let (_, after) = said.split_once("given up, ").expect(&said);
+    assert!(after.contains("claim refused: 401") && !after.contains("verdict"), "{said}");
+    assert_eq!(site.call(Method::GET, &lost, json!({})).await["state"], "running");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn verdict_about_another_tree_is_refused_and_a_second_one_changes_nothing() {
     let site = Site::start("").await;
     let job = site.trial("topic", "true", &[]).await;
@@ -545,6 +617,7 @@ got=$DIR/left/got
 grep -q sg_ $DIR/token && echo token-file >> $got
 grep -q PRIVATE $DIR/key && echo ssh-key >> $got
 env | grep -q runners-own && echo own-environment >> $got
+grep -q 'NoNewPrivs:.*1' /proc/self/status || echo new-privileges >> $got
 grep -qs runners-own /proc/[0-9]*/environ && echo environment-of-the-runner >> $got
 pgrep -f "sg runner" >/dev/null || echo no-runner-to-look-into >> $got
 for p in $(pgrep -f "sg runner"); do head -c 1 /proc/$p/maps 2>/dev/null | grep -q . && echo memory-of-the-runner >> $got; done

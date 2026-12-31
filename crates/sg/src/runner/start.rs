@@ -155,7 +155,7 @@ pub fn start(cmd: RunnerCmd, repo: Option<String>) -> Result<(), CliErr> {
     Ok(())
 }
 
-/// From here on the signals wait for this thread, and interrupt nothing. What is started gets them as usual.
+/// From here on the signals wait for this thread, and interrupt nothing. A keeper gives them back to its build.
 fn listen_to_signals() -> Result<(), CliErr> {
     let set = signals();
     set.thread_block().map_err(|e| CliErr::generic(format!("signals: {e}")))?;

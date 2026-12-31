@@ -139,6 +139,10 @@ fn attend(link: &mut UnixStream, limit: Duration, log: &Path, user: Option<&str>
     if let Some(user) = &user {
         become_user(&mut command, user, vec![]);
     }
+    let heard = signals();
+    // SAFETY: runs in the child between fork and exec; one system call, no memory is taken and no lock. Without it the
+    // build would be as deaf as its keeper, and never learn that it has to end.
+    unsafe { command.pre_exec(move || Ok(heard.thread_unblock()?)) };
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => return Ok(format!("cannot start {}: {e}", argv[0].display())),
