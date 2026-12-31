@@ -371,6 +371,8 @@ class Runner:
         code = run(self.args.command, self.copy, env, log, self.args.time_limit, alive, self.user)
         end = f"time limit of {self.args.time_limit} s passed" if code is None else f"exit code {code}"
         write(f"{end}, after {time.monotonic() - start:.0f} s")
+        if self.stopping and code != 0:
+            raise MachineFault("the runner was stopped")  # and maybe the build by the same signal
         if code == MACHINE_FAULT:
             raise MachineFault("the build says that the machine is at fault")
         with open(self.failed_file, errors="replace") as f:

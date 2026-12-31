@@ -451,9 +451,16 @@ async fn killed_runner_leaves_no_process_and_its_job_goes_to_another() {
 async fn end_while_building(site: &Site, mut runner: Runner, build: &str, signal: Option<i32>) -> (String, String, bool) {
     let present = site.trial("present", build, &[]).await;
     site.wait_for_state(&present, &["running"]).await;
+    while processes(build) == 0 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let next = site.trial("next", "true", &[]).await;
     if let Some(signal) = signal {
         unsafe { libc::kill(runner.0.id() as i32, signal) };
+        // A service manager, or the machine as it goes down, tells the build the same.
+        if signal == libc::SIGTERM {
+            ok(Command::new("pkill").args(["-TERM", "-f", build]).output().unwrap());
+        }
     }
     let start = Instant::now();
     let end = loop {
@@ -493,7 +500,7 @@ async fn sigterm_ends_the_build_of_a_runner_and_gives_its_job_back() {
     let site = Site::start("").await;
     let runner = site.runner("r1");
     let back = ("queued".to_string(), "queued".to_string(), true);
-    assert_eq!(end_while_building(&site, runner, "sleep 4", Some(libc::SIGTERM)).await, back);
+    assert_eq!(end_while_building(&site, runner, "sleep 98761", Some(libc::SIGTERM)).await, back);
 }
 
 #[tokio::test(flavor = "multi_thread")]
