@@ -24,8 +24,12 @@ impl AppState {
             return Ok(f.clone());
         }
         let below = key.2.as_deref();
-        let commits = git::commits_of(&self.repo_path(&repo.org, &repo.name), &pr.head_oid, &pr.base_branch, below, self.config.git_timeout_secs).await?;
-        let facts = std::sync::Arc::new(PrFacts { changed: self.pr_effective_changed_files(repo, pr).await?, commits });
+        let path = self.repo_path(&repo.org, &repo.name);
+        let (commits, changed) = tokio::try_join!(
+            git::commits_of(&path, &pr.head_oid, &pr.base_branch, below, self.config.git_timeout_secs),
+            self.pr_effective_changed_files(repo, pr),
+        )?;
+        let facts = std::sync::Arc::new(PrFacts { changed, commits });
         let mut all = self.pr_facts.lock().expect("pr facts");
         if all.len() >= 10_000 {
             all.clear();

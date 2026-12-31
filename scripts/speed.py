@@ -30,6 +30,8 @@ print('until every new entry is looked at', round(timed(until, lambda: count() =
 show('approve again with all waiting', [timed(lab.api, 'POST', f'{P}/{nums[-i]}/approve', dict(expected_head_oid=heads[-i]), reader['token'])[0] for i in range(1, 11)])
 show('queue status', [timed(lab.api, 'GET', 'repos/org/mono/queue?branch=main')[0] for _ in range(10)])
 show('push with all waiting', [timed(lab.push, ws[0], f'{heads[0]}:refs/heads/again/{k}', cwd=c)[0] for k in range(5)])
+# after a restart nothing is known about the waiting PRs
+lab.stop(); lab.start(); print('restart with all waiting', round(lab.up, 2), 's; first approve', round(timed(lab.api, 'POST', f'{P}/{nums[-1]}/approve', dict(expected_head_oid=heads[-1]), reader['token'])[0], 2), 's', flush=True)
 # the whole queue goes to main: two builds in flight, each green at once
 tok = lab.runner(); left = N; flying, moved, ready = [], [], []
 def claim():
