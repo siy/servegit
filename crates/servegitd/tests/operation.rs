@@ -983,6 +983,16 @@ async fn runner_add_makes_a_runner_that_works_and_whose_token_has_one_purpose() 
     site.wait_until_merged(number).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stranger_is_refused_before_the_body_is_read() {
+    let site = Site::start("").await;
+    for path in ["/repos/default/app/flaky-tests", "/jobs/1/report", "/principals", "/tokens/revoke"] {
+        assert_eq!(site.status_as("sg_wrong", Method::POST, path, json!({"no": "such field"})).await, 401, "{path}");
+    }
+    let health = site.http.replace("/api/v1", "/healthz");
+    assert_eq!(reqwest::get(health).await.unwrap().status(), 200);
+}
+
 /// A lost laptop costs one key, and leaving a repository one role. Neither lives on in a connection that is open.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_removed_key_and_a_removed_member_are_out_at_once() {

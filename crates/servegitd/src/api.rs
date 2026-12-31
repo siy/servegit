@@ -20,7 +20,6 @@ use tokio::sync::mpsc;
 
 pub fn router(state: AppState) -> Router {
     Router::new()
-        .route("/healthz", get(healthz))
         // Principals, SSH keys, Tokens
         .route("/api/v1/principals", post(create_principal))
         .route("/api/v1/principals/me", get(whoami))
@@ -107,6 +106,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/repos/{org}/{repo}/jobs/{id}/log", get(get_job_log))
         // Events
         .route("/api/v1/events", get(events_handler))
+        .layer(middleware::from_fn_with_state(state.clone(), refuse_strangers))
+        .route("/healthz", get(healthz))
         .layer(middleware::from_fn_with_state(state.clone(), hold_gate))
         // Outside of the gate, which it takes for writing itself.
         .route("/api/v1/backup", post(backup))
@@ -180,6 +181,14 @@ fn extract_raw_token(headers: &HeaderMap) -> AppResult<String> {
 fn extract_auth(state: &AppState, headers: &HeaderMap) -> AppResult<AuthContext> {
     let token = extract_raw_token(headers)?;
     state.authenticate_token(&token)
+}
+
+/// Before anything of the body is read. What the caller may do, each handler looks at itself.
+async fn refuse_strangers(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    match extract_auth(&state, request.headers()) {
+        Ok(_) => next.run(request).await,
+        Err(e) => e.into_response(),
+    }
 }
 
 fn extract_idem_key(headers: &HeaderMap) -> Option<String> {

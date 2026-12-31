@@ -68,7 +68,7 @@ No call and no push moves a protected branch: only the merge queue does. The fir
 - `POST /api/v1/repos/{org}/{repo}/pulls/{number}/enqueue` *(write)* — `{ "priority": 10 }`
 - `POST /api/v1/repos/{org}/{repo}/pulls/{number}/dequeue` *(author or admin)*
 - `GET  /api/v1/repos/{org}/{repo}/queue?branch=main` *(read)*
-- `POST /api/v1/repos/{org}/{repo}/flaky-tests` *(land/admin)* — `{ "test_name": "...", "associated_paths": ["net/**"], "expires_in_secs": 86400 }`
+- `POST /api/v1/repos/{org}/{repo}/flaky-tests` *(role `land`, scope `repo:write`)* — `{ "test_name": "...", "associated_paths": ["net/**"], "expires_in_secs": 86400 }`
 - `GET  /api/v1/repos/{org}/{repo}/flaky-tests` *(read)*
 
 ### Trials & CI Worker Protocol
@@ -79,7 +79,7 @@ No call and no push moves a protected branch: only the merge queue does. The fir
 - `POST /api/v1/repos/{org}/{repo}/jobs/{id}/cancel` *(requester or admin)*
 - `POST /api/v1/jobs/claim` *(`ci:worker`)* — returns `200 ClaimedJob` or `204 No Content`.
 - `POST /api/v1/jobs/{id}/heartbeat` *(`ci:worker`)* — returns `{ "cancelled": bool, "lease_expires_at": i64 }`.
-- `POST /api/v1/jobs/{id}/report` *(`ci:worker`)* — `{ "worker_id", "lease_token", "outcome": "completed"|"infra_error"|"cancelled", "summary", "first_error", "variant_results": [...] }`.
+- `POST /api/v1/jobs/{id}/report` *(`ci:worker`)* — `{ "worker_id", "lease_token", "outcome": "completed"|"infra_error"|"cancelled", "summary", "first_error", "variant_results": [...] }`. If the job was cancelled meanwhile, any report ends it, and the answer has the state `cancelled`.
 
 ### Per-Repo Issues
 - `POST /api/v1/repos/{org}/{repo}/issues` *(write)*
