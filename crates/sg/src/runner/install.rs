@@ -43,7 +43,10 @@ pub fn install(folder: Option<PathBuf>, places: u16, memory: u16, command: &[Str
     let is_new = |from: &&PathBuf| from.join(SETTINGS).exists() || !Path::new(ACCESS).join(SETTINGS).exists();
     let new_access = folder.as_ref().filter(is_new).map(|from| Access::read(from).map(|access| (from, access))).transpose()?;
     if new_access.is_none() {
-        Access::read(Path::new(ACCESS))?;
+        Access::read(Path::new(ACCESS)).map_err(|e| match has_access(&ACCESSES) {
+            true => CliErr::usage(format!("{}\nIf a removal was broken off, end it first: sg server retire, or here sg runner remove", e.message)),
+            false => e,
+        })?;
     }
     let settings = Settings::read(new_access.as_ref().map_or(Path::new(ACCESS), |(from, _)| from.as_path()))?;
     let own = std::env::current_exe().map_err(|e| at("/proc/self/exe", e))?;
