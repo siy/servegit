@@ -547,6 +547,8 @@ async fn a_full_disk_uses_up_no_try_and_is_named_and_the_job_passes_when_there_i
         let end = site.verdict(&job).await;
         assert_eq!((&end["state"], &end["attempt"]), (&json!("passed"), &json!(1)), "{end} {}", site.said("r1"));
     }
+    let halves = ok(Command::new("find").arg(disk.path()).args(["-name", "tmp_*"]).output().unwrap());
+    assert_eq!(halves, "", "what git could not finish would fill the disk little by little");
 }
 
 #[tokio::test(flavor = "multi_thread")]
