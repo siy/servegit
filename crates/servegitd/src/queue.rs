@@ -1,7 +1,8 @@
 //! The merge queue. A group of approved PRs becomes one commit per PR on top of each other; only the last commit is built.
 //! Green: the branch moves over the whole group. Red: every member's group limit is halved, so the halves are built next
-//! (beside each other when two groups may be in flight), until the culprit is alone and leaves the queue. A PR that a
-//! compiler error names leaves at once; a group red only in tests known as unreliable is built once more.
+//! (beside each other when two groups may be in flight), until the culprit is alone and leaves the queue. When compiler
+//! errors name the file of one PR only, that PR is built alone and the others together: it leaves only if it is red alone,
+//! for another PR may have broken what its file uses. A group red only in tests known as unreliable is built once more.
 //! What a group is and what its PRs are changes in ONE transaction, always (`close_group_tx`, `finalize_land_op_committed`).
 
 use crate::db::{insert_event_tx, now_ms};
@@ -18,26 +19,41 @@ use std::collections::{HashMap, HashSet};
 const ENTRY: &str = "id, repo_id, branch, pr_number, priority, original_enqueued_at, state, waiting_reason, action_required_by,
     eviction_reason, eviction_details_json, batch_id, created_at, updated_at, group_max";
 
+/// What a red build means for the PRs of the group.
+enum Verdict<'a> {
+    NoneYet,
+    /// Every member's group limit is halved.
+    Halve,
+    /// This one's next group is itself, the others stay together.
+    Alone(i64),
+    Leaves(i64, &'a Value),
+}
+
 /// Ends a group: it takes `state`, its PRs and those of every group built on it go back to their places in the row, the
-/// builds of all of them are called off. `red`: the members' group limit is halved. `culprit` leaves the queue instead.
+/// builds of all of them are called off.
 fn close_group_tx(
     tx: &Transaction<'_>,
     repo_id: i64,
     batch_id: i64,
     state: &str,
     reason: &str,
-    red: bool,
-    culprit: Option<(i64, &Value)>,
+    verdict: Verdict<'_>,
 ) -> AppResult<()> {
     let now = now_ms();
-    if let Some((pr_number, details)) = culprit {
-        evict_tx(tx, repo_id, pr_number, reason, details)?;
-    } else if red {
-        tx.execute(
-            "UPDATE queue_entries SET group_max = (SELECT MAX(1, (COUNT(*) + 1) / 2) FROM queue_entries WHERE batch_id = ?1)
-             WHERE batch_id = ?1",
-            params![batch_id],
-        )?;
+    let again = matches!(verdict, Verdict::Halve | Verdict::Alone(_));
+    match verdict {
+        Verdict::NoneYet => {}
+        Verdict::Halve => {
+            tx.execute(
+                "UPDATE queue_entries SET group_max = (SELECT MAX(1, (COUNT(*) + 1) / 2) FROM queue_entries WHERE batch_id = ?1)
+                 WHERE batch_id = ?1",
+                params![batch_id],
+            )?;
+        }
+        Verdict::Alone(pr_number) => {
+            tx.execute("UPDATE queue_entries SET group_max = 1 WHERE batch_id = ?1 AND pr_number = ?2", params![batch_id, pr_number])?;
+        }
+        Verdict::Leaves(pr_number, details) => evict_tx(tx, repo_id, pr_number, reason, details)?,
     }
     let mut stmt = tx.prepare(
         "WITH RECURSIVE g(id) AS (SELECT ?1 UNION SELECT b.id FROM queue_batches b JOIN g ON b.parent_batch_id = g.id
@@ -54,8 +70,7 @@ fn close_group_tx(
              WHERE id = (SELECT job_id FROM queue_batches WHERE id = ?2) AND state IN ('pending_ref', 'queued', 'running')",
             params![now, id],
         )?;
-        let halved = id == batch_id && red && culprit.is_none();
-        let event = if halved { "queue.bisecting" } else { "queue.batch_invalidated" };
+        let event = if id == batch_id && again { "queue.bisecting" } else { "queue.batch_invalidated" };
         insert_event_tx(tx, Some(repo_id), None, event, "queue_batch", &id.to_string(),
             &json!({ "batch_id": id, "state": to, "reason": why }))?;
     }
@@ -174,7 +189,7 @@ impl AppState {
                 tx.execute("UPDATE queue_entries SET group_max = NULL WHERE id = ?1", params![id])?;
             }
             if let Some(group) = group {
-                close_group_tx(tx, repo.id, group, "invalidated", reason, false, None)?;
+                close_group_tx(tx, repo.id, group, "invalidated", reason, Verdict::NoneYet)?;
             }
             Ok(())
         })?;
@@ -230,7 +245,7 @@ impl AppState {
         let groups = self.list_active_batches(repo.id, branch)?;
         if let Some(root) = groups.iter().find(|b| b.parent_batch_id.is_none()) {
             if root.base_oid != live {
-                self.close_group(repo, root.id, "invalidated", "the branch moved", false, None)?;
+                self.close_group(repo, root.id, "invalidated", "the branch moved", Verdict::NoneYet)?;
                 return Ok(true);
             }
             let job = root.job_id.map(|id| self.get_job(id)).transpose()?;
@@ -245,14 +260,18 @@ impl AppState {
                             }
                         }
                     }
-                    let alone = (root.pr_specs.len() == 1).then(|| root.pr_specs[0].number);
-                    let suspect = alone.or_else(|| compile_suspect(root, result.as_ref()?));
+                    let suspect = result.as_ref().and_then(|r| compile_suspect(root, r));
                     let details = result.and_then(|r| serde_json::to_value(r).ok()).unwrap_or_default();
-                    self.close_group(repo, root.id, "failed", "check_failed", true, suspect.map(|n| (n, &details)))?;
+                    let verdict = match (&root.pr_specs[..], suspect) {
+                        ([only], _) => Verdict::Leaves(only.number, &details),
+                        (_, Some(named)) => Verdict::Alone(named),
+                        _ => Verdict::Halve,
+                    };
+                    self.close_group(repo, root.id, "failed", "check_failed", verdict)?;
                     return Ok(true);
                 }
                 None | Some(JobState::InfraError | JobState::Cancelled) => {
-                    self.close_group(repo, root.id, "invalidated", "the build gave no verdict", false, None)?;
+                    self.close_group(repo, root.id, "invalidated", "the build gave no verdict", Verdict::NoneYet)?;
                     return Ok(true);
                 }
                 _ => {}
@@ -295,8 +314,8 @@ impl AppState {
         Ok(again)
     }
 
-    fn close_group(&self, repo: &Repo, id: i64, state: &str, reason: &str, red: bool, culprit: Option<(i64, &Value)>) -> AppResult<()> {
-        self.db.with_immediate_tx(|tx| close_group_tx(tx, repo.id, id, state, reason, red, culprit))?;
+    fn close_group(&self, repo: &Repo, id: i64, state: &str, reason: &str, verdict: Verdict<'_>) -> AppResult<()> {
+        self.db.with_immediate_tx(|tx| close_group_tx(tx, repo.id, id, state, reason, verdict))?;
         self.notify_events();
         Ok(())
     }
@@ -365,7 +384,7 @@ impl AppState {
             return Ok(()); // a head had moved: that ended the group
         }
         if let Some(why) = self.may_become_main(repo, root).await? {
-            return self.close_group(repo, root.id, "invalidated", &why, false, None);
+            return self.close_group(repo, root.id, "invalidated", &why, Verdict::NoneYet);
         }
         let merged: Vec<LandPrSpec> = root
             .pr_specs

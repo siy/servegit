@@ -1605,11 +1605,11 @@ async fn m3_and_m4_speculative_queue_flaky_compile_suspect_and_issues() {
     assert!(qst.active_batches[0].parent_batch_id.is_none());
     assert_eq!(qst.active_batches[1].parent_batch_id, Some(qst.active_batches[0].id));
 
-    // A compiler error in a file only PR #2 changes: PR #2 falls out at once, PR #1 and PR #3 are built next.
+    // A compiler error in a file only PR #2 changes: PR #1 and PR #3 are built next, PR #2 alone.
     h.build("qrepo", &worker_tok, &["bad_mod.rs:1: syntax error"], &[]).await;
     let q = h.queue_pass("qrepo").await;
-    assert_eq!(q.entries.iter().map(|e| e.pr_number).collect::<Vec<_>>(), vec![1, 3]);
-    assert_eq!(q.active_batches[0].pr_specs.iter().map(|p| p.number).collect::<Vec<_>>(), vec![1, 3]);
+    let groups: Vec<Vec<i64>> = q.active_batches.iter().map(|b| b.pr_specs.iter().map(|p| p.number).collect()).collect();
+    assert_eq!(groups, [vec![1, 3], vec![2]]);
 
     // Red only in the known flaky test, whose code no PR here changes: the same commit is built once more.
     let first = h.build("qrepo", &worker_tok, &[], &["FlakyNet#timeout"]).await;
@@ -1626,6 +1626,10 @@ async fn m3_and_m4_speculative_queue_flaky_compile_suspect_and_issues() {
         .await
         .unwrap();
     assert_eq!(flk_list[0].hit_count, 1);
+
+    // PR #2 is red alone, which is its own matter once the group below it is settled.
+    h.build("qrepo", &worker_tok, &["bad_mod.rs:1: syntax error"], &[]).await;
+    assert_eq!(h.queue_pass("qrepo").await.entries.len(), 3);
 
     // The second build is green -> PR #1 lands on `main`,
     // Issue #1 AUTO-CLOSES (`Closes #1`), and Issue #2 becomes UNBLOCKED!
@@ -1667,6 +1671,9 @@ async fn m3_and_m4_speculative_queue_flaky_compile_suspect_and_issues() {
         .await
         .unwrap();
     assert_eq!(claim_i2.status(), StatusCode::OK);
+
+    // Then PR #2 leaves.
+    assert!(h.queue_pass("qrepo").await.entries.is_empty());
 
     // Verify `issue.unblocked` and `queue.evicted` (for PR #2) events were emitted!
     let events: Vec<Event> = h
@@ -2016,6 +2023,23 @@ impl TestHarness {
         }
         built
     }
+}
+
+/// `culprit` removes what a file of `innocent` uses: the compiler names the file of the innocent one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pr_that_a_compiler_error_names_is_built_alone_before_it_is_judged() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    h.configure(|c| c.queue.paused = true).await;
+    let culprit = h.ready_pr(&a, &b, "culprit").await;
+    let innocent = h.ready_pr(&a, &b, "innocent").await;
+    let other = h.ready_pr(&a, &b, "other").await;
+    h.configure(|c| c.queue.paused = false).await;
+    let error = |prs: &[i64]| if prs.contains(&culprit) { (vec!["innocent.txt:1: no such function"], vec![]) } else { (vec![], vec![]) };
+    let built = h.build_all(&runner, error).await;
+    assert_eq!(built[0], [culprit, innocent, other]);
+    assert_eq!((h.pr(innocent).state, h.pr(other).state, h.pr(culprit).state), (PrState::Merged, PrState::Merged, PrState::Open), "{built:?}");
 }
 
 /// What cannot be put together because of one PR is that PR's matter.
