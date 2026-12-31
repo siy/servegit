@@ -1,28 +1,37 @@
 # servegit
 
-A headless, agent-first Git server written in Rust, purpose-built for automated build pipelines.
+A Git server for repositories where many people and agents work at once and a build decides what enters `main`. One
+process (`servegitd`), one SQLite database, plain bare Git repositories, and a command line client (`sg`). No web pages.
 
-`servegit` replaces brittle scripts bolted onto web-first Git forges with a small, crash-safe daemon (`servegitd`) and a `gh`-like CLI (`sg`) that treat **stacked pull requests**, **content-tied approvals**, **standalone trial builds**, and a **two-stage speculative batched merge queue** as first-class primitives.
+**What it does**
 
-## Highlights
+- **A merge queue is the only way to `main`.** Approved pull requests are put together in groups, the group is built
+  once, and `main` moves to exactly the commit that was built. A red group is halved until the culprit is alone. Stages,
+  a next group built ahead, a second build when only known unreliable tests failed: [docs/queue.md](docs/queue.md).
+- **Stacked pull requests.** The child shows only its own change, and moves onto `main` by itself when its parent is
+  squashed into it.
+- **Approvals hold for the content.** A clean merge of `main` keeps them, a changed byte ends them. Rules by path; neither
+  the author nor anybody who pushed one of the commits can approve.
+- **Trial builds** of any commit without a pull request, also with several variants and with tests that must fail.
+- **A runner** that needs Python and git: [docs/runner.md](docs/runner.md).
+- **Issues** with labels, claims that expire, and `blocked_by`; a merged `Closes #12` closes them.
+- **Events** in one numbered stream, to read again from any number on: `sg events --since 0 --follow`.
+- **Merge drivers** for `pom.xml` and for files of unique lines, installed on the server, not taken from the repository.
+- **Backup while it runs**, mirror to a second server, repack at night: [docs/operation.md](docs/operation.md).
 
-- **Embedded SSH Git Transport (`russh`) + System `git` (>= 2.45)**: No OS user accounts or `authorized_keys` management. Public keys, scoped API tokens, and per-repo roles live in SQLite. Protected branches (`main`) and server-owned ref namespaces (`refs/pull/*`, `refs/trials/*`, `refs/merge-queue/*`) are read-only over SSH even for admins.
-- **Crash-Safe Storage & Lock Discipline**: Bare Git repos (`gc.auto=0`, `maintenance.auto=false`, `fetch.writeCommitGraph=false`) coordinated by a per-repo single-writer coordinator and a two-phase `ref_ops` intent log. Startup and periodic reconciliation heal crashes and drift automatically without wedged `.lock` files or stale PR heads.
-- **Stacked PRs That Survive Squash Merges**: Uses Git 2.45+ `git merge-tree --write-tree --merge-base=<V_tree>` where `V_tree = merge-tree(A_in_B, M_in_B)` so stacked PRs survive parent squash merges cleanly—even after `B` merges `main`. Never rewrites the author's branch (`refs/heads/<B>`); publishes restacked commits to `refs/pull/<B>/restacked` with `sg pr sync <B>`.
-- **Unbypassable Content-Tied Approvals**: Approvals survive clean merges of protected `main`, empty commits, and automatic restacks via exact tree-equivalence proof against the **original** approval using a **server-selected** trusted base. One byte changed by hand cancels approval and exposes only the resolution delta (`sg pr resolution-diff <n>`). Supports per-path approval rules and blocks self-approval.
-- **Server-Installed Custom Merge Drivers**: Configured strictly from protected `main` (never executing repository code):
-  - `pom_xml`: 3-way XML-aware merge for Maven `<modules>` and `<dependencies>` that respects deletions and verifies well-formed XML.
-  - `unique_lines`: 3-way line-set merge respecting deletions without duplicates.
-- **Standalone Trial Builds (No PR Clutter)**: Run single- or multi-variant trial builds on any commit without opening a PR, with `--expect-fail <test>` exact-set evaluation, per-agent quotas, priority clamping, `--supersede-key`, and reserved build capacity for the merge queue.
-- **Two-Stage Speculative Batched Merge Queue**: Batches PRs (and whole approved stacks in topological order) with a speculative next group on top, advances through configurable stages (e.g., `quick_compile` -> `full_build`), builds a single compile suspect alone before it is judged, retries known flaky tests (with mandatory expiry, hit count, and code-under-test exclusion), preserves original queue position on innocent displacement, and fast-forwards the exact tested commit onto `main`.
-- **Per-Repo Issues for Agent Coordination**: Labels, comments, `blocked_by` DAG validation (no cycles), optimistic claiming with TTL leases, and automatic closing via `Closes #N` / `Fixes #N` on PR merge with `issue.unblocked` events.
-- **Durable Catch-Up Events & Strict Idempotency**: Monotonic `seq` event log with `sg events --since <seq> --follow` (NDJSON) and `Idempotency-Key` enforcement (`409` on payload mismatch).
-- **Consistent Backup, Restore & Automated Restore-Test**: Coordinator write-barrier snapshots SQLite (`VACUUM INTO`) and all repos (`git bundle create --all`) from the exact same moment into a verified `.tar.gz` archive with `servegitd backup verify`.
+**What it is not**
+
+- Not a website: no code browser, no review comments on lines. Reviewers read the change with git.
+- Not a cluster: one process on one machine. When it is down, nobody pushes; the mirror and the backup are your way back.
+- Not a CI system: it hands out jobs and takes verdicts. The build is your command. The server believes the runner.
+- No TLS for HTTP. Leave it on the loopback address or put a proxy in front.
+- No protection against an admin.
 
 ## Requirements
 
-- **Git >= 2.45.0** on the server host (verified at daemon startup; required for `git merge-tree --write-tree --merge-base=<tree-oid>`)
-- **Rust** (edition 2024, only if building from source)
+- **git 2.45 or newer** on the server, checked at its start; `ps` and `tar`
+- Linux or macOS; the runner needs Linux
+- Rust, only to build it from source
 
 ## Install
 
@@ -50,79 +59,74 @@ By default, binaries are installed to `~/.local/bin` (or `/usr/local/bin` when r
 cargo build --release
 ```
 
-This produces two binaries in `target/release/`:
-- `servegitd` — the server daemon (HTTP API + SSH Git transport + hook client + backup CLI)
-- `sg` — the `gh`-like CLI client
+The programs are `target/release/servegitd` (the server) and `target/release/sg` (the client).
 
-## Quick Start
+## Start in five minutes
 
-### 1. Initialize an Admin Principal & Start the Server
+All of it on one machine. You need a repository with a branch `main` and an SSH key.
+
+**1. The server, with your repository in it.** Nobody can push to `main`, so its first content is imported before the start.
 
 ```bash
-export SERVEGIT_DATA_DIR=./servegit-data
-
-# Bootstrap initial admin principal and mint an admin bearer token
-servegitd init-admin --name admin
-
-# Start HTTP (:8080) and SSH (:2222)
-servegitd serve
+export SERVEGIT_DATA_DIR=$PWD/servegit-data
+servegitd init-admin                                       # prints the token of "admin"
+git clone --mirror /path/to/your/repository /tmp/demo.git
+servegitd import default/demo /tmp/demo.git
+servegitd serve                                            # API on 127.0.0.1:8080, git on 127.0.0.1:2222
 ```
 
-### 2. Configure `sg` and Create a Repository
+**2. A developer, and the rule that one approval is needed.** In a second terminal, as the admin:
 
 ```bash
-sg auth login --url http://127.0.0.1:8080 --token sg_<your-admin-token>
-sg auth status
-
-# Create a repository (multi-org ready: <org>/<repo>)
-sg repo create default/my-service
-
-# Create an agent principal, register its SSH key, mint a token, grant write access
-sg principal create agent-1 --kind agent
-sg principal add-key agent-1 --title laptop --file ~/.ssh/id_ed25519.pub
-sg principal mint-token agent-1 --token-name ci --scopes repo:write
-sg repo add-member agent-1 --role write -R default/my-service
+export TOKEN=sg_...                                        # the token of "admin"
+sg auth login --url http://127.0.0.1:8080 --token $TOKEN
+sg principal create dev
+sg principal add-key dev --title laptop --file ~/.ssh/id_ed25519.pub
+sg repo add-member dev --role write -R default/demo
+curl -sf -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+    http://127.0.0.1:8080/api/v1/repos/default/demo/config \
+    -d '{"approval_rules": [{"path_glob": "**", "required_count": 1}]}'
 ```
 
-### 3. Push, Open Stacked PRs, Approve, Enqueue, or Run Trials
+**3. A runner for the queue.** Here the build is `true`, which is always green. For real builds read
+[docs/runner.md](docs/runner.md) first: a build runs code that nobody may have read.
 
 ```bash
-# Push a seed branch over SSH and land initial `main` atomically
-git push ssh://git@127.0.0.1:2222/default/my-service.git HEAD:refs/heads/seed
-sg branch land main \
-  --from 0000000000000000000000000000000000000000 \
-  --to "$(git rev-parse HEAD)" \
-  -R default/my-service
+ssh-keygen -q -t ed25519 -N "" -f ./runner-key
+sg principal create queue1 --kind service
+sg principal add-key queue1 --title queue1 --file ./runner-key.pub
+sg repo add-member queue1 --role ci_worker -R default/demo
+sg --json principal mint-token queue1 --token-name queue1 --scopes ci:worker --kinds queue_stage \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' > ./runner-token
+chmod 600 ./runner-token
+python3 runner/servegit-runner.py --server http://127.0.0.1:8080 --git ssh://git@127.0.0.1:2222 \
+    --token-file ./runner-token --ssh-key ./runner-key --work ./runner-work --command-isolates -- true
+```
 
-# Create a PR (or stacked PR with --depends-on <parent>)
-sg pr create --title "Add parser" --head feat/parser --base main
-sg pr create --title "Wire parser into CLI" --head feat/cli --base main --depends-on 1
+**4. A pull request.** In a third terminal; the developer pushes, the admin approves:
 
-# Approve (as a different principal) and enqueue into the merge queue
+```bash
+git clone ssh://git@127.0.0.1:2222/default/demo.git && cd demo
+git switch -c feat/hello && echo hello > hello.txt && git add hello.txt && git commit -m "Say hello"
+git push origin feat/hello
+
+export DEV=$(sg --json principal mint-token dev --token-name laptop --scopes repo:write \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+sg --token $DEV pr create --title "Say hello" --head feat/hello
+sg --token $DEV pr enqueue 1
 sg pr approve 1
-sg pr enqueue 1 --priority 10
-sg queue status
 
-# Run a standalone trial build without creating a PR
-sg trial create --commit "$(git rev-parse HEAD)" --profile quick --expect-fail "ParserTest#invalidSyntax"
-
-# Follow events without polling
-sg events --since 0 --follow
-```
-
-### 4. Backup & Automated Restore Verification
-
-```bash
-# Stop servegitd first so the instance lock guarantees a clean offline cut
-servegitd backup create --output ./backup.tar.gz
-servegitd backup verify --archive ./backup.tar.gz
-servegitd backup restore --archive ./backup.tar.gz --target-dir ./restored-data
+sg pr view 1                                               # merged, a few seconds later
+git pull origin main
 ```
 
 ## Documentation
 
-- [Architecture & Invariants](docs/architecture.md) — crash-consistency (`ref_ops`), stack virtual-base formula, content-tied approval proofs, merge queue state machine, and security boundaries.
-- [HTTP API & CLI Reference](docs/api-and-cli.md) — endpoints, scopes/roles, worker protocol, deterministic CLI exit codes, and event types.
+- [Operation](docs/operation.md): all settings with their defaults, backup and restore, mirror, repack, after a crash
+- [The merge queue](docs/queue.md): approval, stages, unreliable tests, stacks, every state and reason
+- [The runner](docs/runner.md): set-up, and what a build can do and cannot
+- [API and client](docs/api-and-cli.md): endpoints, roles, exit codes, events
+- [Architecture](docs/architecture.md): how it works inside
 
 ## Workspace Layout
 
@@ -136,10 +140,11 @@ crates/
 ## Testing
 
 ```bash
-cargo test --workspace
+cargo test --workspace                                                       # needs git, ssh and python3
+cargo build --release && python3 scripts/kill.py target/release/servegitd /tmp/kill 300   # an hour of kill -9, in minutes
 ```
 
-The test suite includes unit tests (XML/POM merge driver, unique-lines driver, `expect_fail` exact-set verification, validation, word-boundary issue closing) and end-to-end integration tests exercising real SSH `git push`, `pre-receive` hooks, stacked PR squash-restacking after `main` merges, approval carry-over and anti-bypass checks, two-stage speculative merge queue, flaky-test retries, provisional suspect drops, issues, and backup/restore verification.
+The second one kills the server at random moments under load and looks from outside whether anything was lost.
 
 ## License
 

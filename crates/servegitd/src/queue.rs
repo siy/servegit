@@ -31,6 +31,20 @@ enum Verdict<'a> {
     Leaves(i64, &'a Value),
 }
 
+/// The nearest PR below `pr` that is in the row and not approved. `row`: number -> (its parent, is it approved).
+fn unapproved_below(row: &HashMap<i64, (Option<i64>, bool)>, pr: &PullRequest) -> Option<i64> {
+    let mut seen = HashSet::from([pr.number]);
+    let mut next = pr.depends_on_pr;
+    while let Some(number) = next.filter(|n| seen.insert(*n)) {
+        let (below, approved) = row.get(&number)?;
+        if !approved {
+            return Some(number);
+        }
+        next = *below;
+    }
+    None
+}
+
 /// Ends a group: it takes `state`, its PRs and those of every group built on it go back to their places in the row, the
 /// builds of all of them are called off.
 fn close_group_tx(
@@ -357,32 +371,37 @@ impl AppState {
         Ok(())
     }
 
-    /// `waiting` or `queued`, for every entry that is in no group: approved at its content, and its parent in the queue too.
+    /// `waiting` or `queued`, for every entry that is in no group: approved at its content, and everything below it in the queue
+    /// and approved too. All approvals are looked up first: a parent may stand behind its child in the row.
     async fn refresh_waiting_locked(&self, repo: &Repo, branch: &str) -> AppResult<()> {
         let all = self.entries(repo.id, branch, "'waiting', 'queued', 'in_batch'")?;
         let there: HashSet<i64> = all.iter().map(|e| e.pr_number).collect();
+        let mut seen: Vec<(&QueueEntry, PullRequest, bool)> = Vec::new();
         for e in all.iter().filter(|e| e.state != QueueEntryState::InBatch) {
             if e.waiting_reason.as_deref().is_some_and(|why| why == "conflict_with_upstream" || why.starts_with("error: ")) {
                 continue; // tried again by the next pass, and when a group ends or lands
             }
             let pr = self.get_pr_row(repo.id, e.pr_number)?;
-            let approved = match self.get_pr_approval_status(repo, pr.number).await {
-                Ok(status) => status.satisfied,
-                Err(fault) => {
-                    self.set_aside(e, &fault)?;
-                    continue;
-                }
-            };
+            match self.get_pr_approval_status(repo, pr.number).await {
+                Ok(status) => seen.push((e, pr, status.satisfied)),
+                Err(fault) => self.set_aside(e, &fault)?,
+            }
+        }
+        let below: HashMap<i64, (Option<i64>, bool)> = seen.iter().map(|(_, pr, approved)| (pr.number, (pr.depends_on_pr, *approved))).collect();
+        for (e, pr, approved) in &seen {
+            let unapproved = unapproved_below(&below, pr);
             let (state, why, by) = if pr.state != PrState::Open || pr.base_branch != branch {
                 ("dequeued", None, "none")
             } else if !approved {
-                ("waiting", Some("approval_required"), "reviewer")
+                ("waiting", Some("approval_required".to_string()), "reviewer")
             } else if pr.depends_on_pr.is_some_and(|p| !there.contains(&p)) {
-                ("waiting", Some("dependency_not_merged"), "author")
+                ("waiting", Some("dependency_not_merged".to_string()), "author")
+            } else if let Some(parent) = unapproved {
+                ("waiting", Some(format!("waits for approval of #{parent}")), "reviewer")
             } else {
                 ("queued", None, "none")
             };
-            if state != e.state.as_str() || why != e.waiting_reason.as_deref() {
+            if state != e.state.as_str() || why != e.waiting_reason {
                 self.db.with_immediate_tx(|tx| {
                     tx.execute(
                         "UPDATE queue_entries SET state = ?1, waiting_reason = ?2, action_required_by = ?3, updated_at = ?4 WHERE id = ?5",
