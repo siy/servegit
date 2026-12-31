@@ -1,7 +1,7 @@
 use crate::error::{AppError, AppResult};
 use crate::service::AppState;
 use serde::{Deserialize, Serialize};
-use servegit_core::validate_oid;
+use servegit_core::{ZERO_OID, validate_oid};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -36,6 +36,8 @@ pub struct HookRefUpdate {
 struct HookRequest {
     token: String,
     updates: Vec<HookRefUpdate>,
+    /// Every commit the push brings, the ones below its tips too.
+    commits: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -300,7 +302,7 @@ fn evaluate_pre_receive(state: &AppState, req: &HookRequest) -> HookResponse {
     }
 
     // Before any ref moves: a commit on a branch always has its pushers on record.
-    if let Err(e) = state.record_pushers(repo_id, principal_id, &req.updates) {
+    if let Err(e) = state.record_pushers(repo_id, principal_id, &req.updates, &req.commits) {
         return HookResponse { allowed: false, message: Some(format!("failed to record the push: {e}")) };
     }
 
@@ -355,6 +357,19 @@ pub fn run_pre_receive_client() -> i32 {
         });
     }
 
+    // Asked here and not in the daemon: until this hook says yes, only git's own children see the new objects.
+    let mut commits = Vec::new();
+    let tips: Vec<&str> = updates.iter().map(|u| u.new_oid.as_str()).filter(|o| *o != ZERO_OID).collect();
+    if !tips.is_empty() {
+        match std::process::Command::new("git").arg("rev-list").args(&tips).args(["--not", "--all"]).output() {
+            Ok(out) if out.status.success() => commits.extend(String::from_utf8_lossy(&out.stdout).lines().map(str::to_string)),
+            _ => {
+                eprintln!("servegit pre-receive: failed listing the pushed commits");
+                return 1;
+            }
+        }
+    }
+
     let mut stream = match StdUnixStream::connect(&sock_path) {
         Ok(s) => s,
         Err(e) => {
@@ -365,7 +380,7 @@ pub fn run_pre_receive_client() -> i32 {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(HOOK_READ_TIMEOUT_SECS)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(HOOK_READ_TIMEOUT_SECS)));
 
-    let req = HookRequest { token, updates };
+    let req = HookRequest { token, updates, commits };
     let mut payload = match serde_json::to_string(&req) {
         Ok(s) => s,
         Err(e) => {

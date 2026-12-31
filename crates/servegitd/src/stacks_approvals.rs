@@ -863,9 +863,15 @@ impl AppState {
         // A file no rule speaks of may be approved by nobody; with no rules at all that is every PR. One approval is the least.
         let covered = |path: &str| repo.config.approval_rules.iter().any(|r| glob_match(&r.path_glob, path));
         let open = changed.files.iter().find(|f| !covered(&f.path) || f.old_path.as_deref().is_some_and(|p| !covered(p)));
-        if open.is_some() || repo.config.approval_rules.is_empty() || valid_approvers.is_empty() {
+        // A list that was cut off may hide such a file.
+        let hidden = changed.truncated && !repo.config.approval_rules.iter().any(|r| r.path_glob == "**");
+        if open.is_some() || hidden || repo.config.approval_rules.is_empty() || valid_approvers.is_empty() {
             missing_rules.push(ApprovalMissingRule {
-                path_glob: open.map_or("**".into(), |f| format!("no rule covers {}", f.path)),
+                path_glob: match open {
+                    Some(f) => format!("no rule covers {}", f.path),
+                    None if hidden => "too many files to list: only a rule ** covers them".into(),
+                    None => "**".into(),
+                },
                 needed: 1,
                 have: valid_approvers.len() as u32,
                 missing_approvers: vec![],

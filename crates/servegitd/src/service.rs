@@ -2570,10 +2570,11 @@ impl AppState {
         });
     }
 
-    pub fn record_pushers(&self, repo_id: i64, principal_id: i64, updates: &[crate::hook::HookRefUpdate]) -> AppResult<()> {
+    pub fn record_pushers(&self, repo_id: i64, principal_id: i64, updates: &[crate::hook::HookRefUpdate], commits: &[String]) -> AppResult<()> {
         self.db.with_immediate_tx(|tx| {
-            for u in updates.iter().filter(|u| u.new_oid != ZERO_OID) {
-                tx.execute("INSERT OR IGNORE INTO pushes (repo_id, oid, principal_id) VALUES (?1, ?2, ?3)", params![repo_id, u.new_oid, principal_id])?;
+            let tips = updates.iter().map(|u| &u.new_oid).filter(|o| *o != ZERO_OID);
+            for oid in tips.chain(commits) {
+                tx.execute("INSERT OR IGNORE INTO pushes (repo_id, oid, principal_id) VALUES (?1, ?2, ?3)", params![repo_id, oid, principal_id])?;
             }
             Ok(())
         })

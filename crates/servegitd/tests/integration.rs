@@ -1658,3 +1658,126 @@ async fn m3_and_m4_speculative_queue_flaky_compile_suspect_and_issues() {
 
     h.server.shutdown();
 }
+
+// ---------------------------------------------------------------------------
+// Who may put what into the branch, and whose work is whose
+// ---------------------------------------------------------------------------
+
+/// A principal with the role `write`, a key of its own and a clone.
+struct Writer {
+    token: String,
+    key: PathBuf,
+    dir: PathBuf,
+    _tmp: TempDir,
+}
+
+impl Writer {
+    fn git(&self, args: &[&str]) -> bool {
+        let out = git_in(&self.dir, args, Some(&self.key));
+        if !out.status.success() {
+            eprintln!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        out.status.success()
+    }
+
+    /// One commit with this file on what is checked out.
+    fn commit(&self, file: &str, content: &str) -> String {
+        let path = self.dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+        assert!(self.git(&["add", "-A"]) && self.git(&["commit", "-q", "-m", file]));
+        rev(&self.dir, "HEAD")
+    }
+
+    /// `branch` from the imported main with one commit, pushed.
+    fn branch(&self, branch: &str, file: &str, content: &str) -> String {
+        assert!(self.git(&["checkout", "-q", "-b", branch, "origin/main"]));
+        let head = self.commit(file, content);
+        assert!(self.git(&["push", "-q", "origin", branch]));
+        head
+    }
+}
+
+impl TestHarness {
+    /// The repository `demo` with an imported main, and its writers.
+    async fn demo<const N: usize>(&self, config: RepoConfig, names: [&str; N]) -> [Writer; N] {
+        self.create_repo("demo", Some(config)).await;
+        let source = TempDir::new().unwrap();
+        init_local_repo_with_commit(source.path());
+        self.import("demo", source.path()).await;
+        let mut writers = Vec::new();
+        for name in names {
+            let token = self.create_principal_with_token(name, PrincipalKind::Agent, vec![TokenScope::RepoWrite]).await;
+            self.add_member("demo", name, RepoRole::Write).await;
+            let tmp = TempDir::new().unwrap();
+            let (key, public) = generate_ssh_keypair(tmp.path());
+            self.add_ssh_key(name, &public).await;
+            let dir = tmp.path().join("clone");
+            assert!(git_in(tmp.path(), &["clone", "-q", &self.ssh_url("default", "demo"), "clone"], Some(&key)).status.success());
+            writers.push(Writer { token, key, dir, _tmp: tmp });
+        }
+        writers.try_into().ok().unwrap()
+    }
+
+    async fn open_pr(&self, by: &Writer, branch: &str) -> i64 {
+        let pr = self.ok("POST", "repos/default/demo/pulls", &by.token, json!({ "title": branch, "head_branch": branch, "base_branch": "main" })).await;
+        pr["number"].as_i64().unwrap()
+    }
+
+    async fn approve(&self, by: &Writer, pr: i64) -> StatusCode {
+        self.call("POST", &format!("repos/default/demo/pulls/{pr}/approve"), &by.token, json!({})).await.0
+    }
+
+    async fn approved(&self, by: &Writer, pr: i64) -> bool {
+        self.ok("GET", &format!("repos/default/demo/pulls/{pr}/approvals"), &by.token, json!(null)).await["satisfied"] == true
+    }
+}
+
+/// Somebody else opening the PR, on the tip of a push or on a commit below it, does not make the pusher a reviewer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_pushed_a_commit_cannot_approve_it() {
+    let h = TestHarness::start().await;
+    let [a, b, c] = h.demo(one_approval(), ["a", "b", "c"]).await;
+
+    assert!(a.git(&["checkout", "-q", "-b", "work", "origin/main"]));
+    let below = a.commit("one.txt", "1\n");
+    a.commit("two.txt", "2\n");
+    assert!(a.git(&["push", "-q", "origin", "work"]));
+
+    let tip = h.open_pr(&b, "work").await;
+    assert_eq!(h.approve(&a, tip).await, StatusCode::FORBIDDEN);
+
+    assert!(b.git(&["fetch", "-q", "origin"]) && b.git(&["push", "-q", "origin", &format!("{below}:refs/heads/part")]));
+    let part = h.open_pr(&c, "part").await;
+    assert_eq!(h.approve(&a, part).await, StatusCode::FORBIDDEN);
+    assert_eq!(h.approve(&b, part).await, StatusCode::FORBIDDEN);
+    assert!(!h.approved(&c, part).await);
+    assert_eq!(h.approve(&c, tip).await, StatusCode::OK);
+    assert!(h.approved(&c, tip).await);
+}
+
+/// A file that the cut hides may be one no rule speaks of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_off_list_of_files_is_approved_only_under_a_rule_for_all() {
+    let h = TestHarness::start().await;
+    let docs = PathApprovalRule { path_glob: "docs/**".into(), required_count: 1, required_approvers: vec![] };
+    let config = RepoConfig { approval_rules: vec![docs.clone()], changed_files_limit: 1, ..RepoConfig::default() };
+    let [a, b] = h.demo(config, ["a", "b"]).await;
+
+    a.branch("one", "docs/a.txt", "1\n");
+    let one = h.open_pr(&a, "one").await;
+    assert_eq!(h.approve(&b, one).await, StatusCode::OK);
+    assert!(h.approved(&b, one).await);
+
+    assert!(a.git(&["checkout", "-q", "-b", "two"]));
+    a.commit("src/hidden.txt", "2\n");
+    assert!(a.git(&["push", "-q", "origin", "two"]));
+    let two = h.open_pr(&a, "two").await;
+    assert_eq!(h.approve(&b, two).await, StatusCode::OK);
+    assert!(!h.approved(&b, two).await);
+
+    let mut all = h.server.state.get_repo("default", "demo").unwrap().config;
+    all.approval_rules = vec![docs, PathApprovalRule { path_glob: "**".into(), required_count: 1, required_approvers: vec![] }];
+    h.ok("PATCH", "repos/default/demo/config", &h.admin_token, serde_json::to_value(&all).unwrap()).await;
+    assert!(h.approved(&b, two).await);
+}
