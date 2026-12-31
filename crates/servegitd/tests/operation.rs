@@ -543,12 +543,16 @@ async fn a_full_disk_uses_up_no_try_and_is_named_and_the_job_passes_when_there_i
         let why = waits["result"]["first_error"].as_str().unwrap();
         assert!(why.contains(" is full: ") && why.ends_with(&format!("git {step} failed")), "{why} {}", site.said("r1"));
 
+        // What git could not finish would keep the disk full, and the runner from ever getting well again.
+        let start = Instant::now();
+        while !ok(Command::new("find").arg(disk.path()).args(["-name", "tmp_*"]).output().unwrap()).is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(5), "the half of a pack is still there");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         std::fs::remove_file(&ballast).unwrap();
         let end = site.verdict(&job).await;
         assert_eq!((&end["state"], &end["attempt"]), (&json!("passed"), &json!(1)), "{end} {}", site.said("r1"));
     }
-    let halves = ok(Command::new("find").arg(disk.path()).args(["-name", "tmp_*"]).output().unwrap());
-    assert_eq!(halves, "", "what git could not finish would fill the disk little by little");
 }
 
 #[tokio::test(flavor = "multi_thread")]

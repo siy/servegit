@@ -349,6 +349,7 @@ impl Runner {
             println!("the folders of the last build stay until the next one: {why}");
         }
         self.empty_shared_folders();
+        let _ = remove_leftovers(&self.work.join("repos")); // the next build does it again, and says why it cannot
         report.outcome != WorkerOutcome::InfraError
     }
 
@@ -395,7 +396,6 @@ impl Runner {
         };
         let user = self.keepers.user.as_ref();
         let commit = &variant.commit_oid;
-        self.write(format!("{}: {commit}", variant.name))?;
         kill_left_behind(user.map(|u| u.uid));
         self.empty_shared_folders();
 
@@ -403,6 +403,7 @@ impl Runner {
         let repos = self.work.join("repos");
         std::fs::create_dir_all(&repos)?;
         remove_leftovers(&repos)?;
+        self.write(format!("{}: {commit}", variant.name))?;
         let bare = repos.join(format!("{}.git", job.repo));
         let alone = self.git_alone()?;
         output(Command::new("git").args(["init", "-q", "--bare"]).arg(&bare).envs(alone.clone()))?;
