@@ -600,7 +600,8 @@ fn words(words: &[&dyn AsRef<OsStr>]) -> Vec<OsString> {
 
 /// What a short program of our own says; its complaints go to ours.
 fn output(command: &mut Command) -> Result<String, Stop> {
-    let out = command.stderr(std::process::Stdio::inherit()).output()?;
+    let out = command.stderr(std::process::Stdio::inherit()).output();
+    let out = out.or_else(|e| fault(format!("{}: {e}", command.get_program().display())))?;
     if !out.status.success() {
         let argv: Vec<_> = std::iter::once(command.get_program()).chain(command.get_args()).map(OsStr::to_string_lossy).collect();
         return fault(format!("{}: {}", argv.join(" "), out.status));
@@ -728,11 +729,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_failed_program_is_named_without_the_settings_it_got() {
+    fn a_program_that_failed_or_is_not_there_is_named_without_the_settings_it_got() {
         let end = output(Command::new("sh").args(["-c", "exit 3"]).env("GIT_CONFIG_GLOBAL", "/dev/null"));
         assert!(matches!(&end, Err(Stop::Fault(why)) if why == "sh -c exit 3: exit status: 3"), "{:?}", end.map_err(|e| match e {
             Stop::Fault(why) => why,
             _ => "another end".into(),
         }));
+        let end = output(&mut Command::new("no-such-program"));
+        assert!(matches!(&end, Err(Stop::Fault(why)) if why.starts_with("no-such-program: No such file")));
     }
 }
