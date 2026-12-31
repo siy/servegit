@@ -629,8 +629,11 @@ fn check_server(server: &str) -> Result<(), CliErr> {
     }
     for at in url.socket_addrs(|| None).map_err(|e| wrong(e.to_string()))? {
         if std::net::TcpListener::bind((at.ip(), 0)).is_ok() {
-            let why = format!("a build could listen there while the server is away, and be told the token: use https or a port below {low}");
-            return Err(wrong(why));
+            let instead = match low {
+                0 => "use https, or take the ports below 1024 from the users: docker run --sysctl net.ipv4.ip_unprivileged_port_start=1024".into(),
+                _ => format!("use https or a port below {low}"),
+            };
+            return Err(wrong(format!("a build could listen there while the server is away, and be told the token: {instead}")));
         }
     }
     Ok(())

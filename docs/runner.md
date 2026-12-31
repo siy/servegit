@@ -66,7 +66,13 @@ The limits hold for the runner and its build together; 8G and 4000 are examples.
 add its service to `After=`. For a second runner make the user `build2` and enable `servegit-runner@2`.
 
 If the runner itself is in a container, start that one with an init process (`docker run --init`). Without it nobody
-removes the processes that a killed runner leaves dead, and thousands of them slow the machine down.
+removes the processes that a killed runner leaves dead, and thousands of them slow the machine down. Docker also opens
+the low ports to every user. With `--build-user` and a server at `http://` in the same container, take them back, or the
+runner does not start:
+
+```sh
+docker run --init --sysctl net.ipv4.ip_unprivileged_port_start=1024 ...
+```
 
 ## On a second machine
 
@@ -86,7 +92,8 @@ The server listens on `127.0.0.1` only, until its `servegit.toml` says otherwise
    `127.0.0.1` may be left in it.
 3. Move the folder to `/etc/servegit-runner` on the build machine, for example with `scp -rp`, and delete it here. It
    holds the token and the key.
-4. There go on as above from `ssh-keyscan`, with `git.example.org` for `127.0.0.1`.
+4. There make the user of the builds with `useradd`, then go on as above from `ssh-keyscan`, with `git.example.org` for
+   `127.0.0.1`.
 
 ## What a build can do, and what it cannot
 

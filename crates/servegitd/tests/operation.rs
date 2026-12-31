@@ -515,6 +515,40 @@ async fn a_file_name_that_speaks_of_a_full_disk_uses_up_tries() {
     assert!(end["result"]["first_error"].as_str().unwrap().contains("git checkout failed"), "{end}");
 }
 
+/// Once there is room for what git fetches but not for the working copy, once not even for the first.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs $SERVEGIT_SMALL_DISK, a folder on a disk of 300 MB: docker run --tmpfs /small:size=300m -e SERVEGIT_SMALL_DISK=/small"]
+async fn a_full_disk_uses_up_no_try_and_is_named_and_the_job_passes_when_there_is_room() {
+    let small = PathBuf::from(std::env::var("SERVEGIT_SMALL_DISK").expect("SERVEGIT_SMALL_DISK"));
+    let disk = tempfile::tempdir_in(&small).unwrap();
+    let site = Site::start("").await;
+    std::os::unix::fs::symlink(disk.path(), site.path("r1")).unwrap();
+    let _runner = site.runner("r1");
+    let ballast = disk.path().join("ballast");
+    for (step, file, room) in [("checkout", "head -c 100M /dev/zero | tr '\\0' x", 50), ("fetch", "head -c 60M /dev/urandom", 40)] {
+        ok(Command::new("sh").args(["-c", &format!("{file} > {step}.big")]).current_dir(site.path("work")).output().unwrap());
+        let fill = format!("fallocate -l $(($(stat -f -c '%a * %S' .) - {room} * 1024 * 1024)) ballast");
+        ok(Command::new("sh").args(["-c", &fill]).current_dir(disk.path()).output().unwrap());
+        let job = site.trial(step, "true", &[]).await;
+        let start = Instant::now();
+        let waits = loop {
+            let job = site.call(Method::GET, &job, json!({})).await;
+            if job["state"] == "queued" && !job["result"].is_null() {
+                break job;
+            }
+            assert!(start.elapsed() < Duration::from_secs(60), "{job} {}", site.said("r1"));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(waits["attempt"], 0, "{waits}");
+        let why = waits["result"]["first_error"].as_str().unwrap();
+        assert!(why.contains(" is full: ") && why.ends_with(&format!("git {step} failed")), "{why} {}", site.said("r1"));
+
+        std::fs::remove_file(&ballast).unwrap();
+        let end = site.verdict(&job).await;
+        assert_eq!((&end["state"], &end["attempt"]), (&json!("passed"), &json!(1)), "{end} {}", site.said("r1"));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
 async fn a_disabled_runner_says_so_once_and_works_again_when_it_is_enabled() {
