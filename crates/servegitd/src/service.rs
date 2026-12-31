@@ -2678,6 +2678,13 @@ fn validate_repo_config(cfg: &RepoConfig) -> AppResult<()> {
             "queue.max_speculative_batches must be 1..=8",
         ));
     }
+    let named = |s: &str| !s.trim().is_empty() && s.len() <= 64;
+    if !(1..=8).contains(&cfg.queue.stages.len()) || !cfg.queue.stages.iter().all(|s| named(&s.name) && named(&s.profile)) {
+        return Err(AppError::invalid("queue.stages must be 1..=8 stages, name and profile of each 1..=64 chars"));
+    }
+    if cfg.queue.max_flaky_retries > 10 {
+        return Err(AppError::invalid("queue.max_flaky_retries must be 0..=10"));
+    }
     for r in &cfg.approval_rules {
         if r.path_glob.trim().is_empty() || r.path_glob.len() > 256 {
             return Err(AppError::invalid("approval_rule path_glob must be 1..=256 chars"));

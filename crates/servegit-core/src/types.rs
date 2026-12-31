@@ -221,6 +221,13 @@ fn default_required_approvals() -> u32 {
     1
 }
 
+/// One build a group has to pass; `profile` is what a runner is asked to run for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueStageConfig {
+    pub name: String,
+    pub profile: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueConfig {
     #[serde(default = "default_true")]
@@ -231,9 +238,13 @@ pub struct QueueConfig {
     pub max_batch_size: u32,
     #[serde(default = "default_max_speculative_batches")]
     pub max_speculative_batches: u32,
-    /// What a runner is asked to run for a group.
-    #[serde(default = "default_queue_profile")]
-    pub profile: String,
+    /// Built one after the other, all on the same commit; the branch moves when the last one is green.
+    /// Default: one stage, `merge`.
+    #[serde(default = "default_queue_stages")]
+    pub stages: Vec<QueueStageConfig>,
+    /// How often a stage is built again when only tests known as flaky failed. Default: 1; 0 is never.
+    #[serde(default = "default_max_flaky_retries")]
+    pub max_flaky_retries: u32,
 }
 
 fn default_true() -> bool {
@@ -245,8 +256,11 @@ fn default_max_batch_size() -> u32 {
 fn default_max_speculative_batches() -> u32 {
     2
 }
-fn default_queue_profile() -> String {
-    "merge".into()
+fn default_queue_stages() -> Vec<QueueStageConfig> {
+    vec![QueueStageConfig { name: "merge".into(), profile: "merge".into() }]
+}
+fn default_max_flaky_retries() -> u32 {
+    1
 }
 
 impl Default for QueueConfig {
@@ -256,7 +270,8 @@ impl Default for QueueConfig {
             paused: false,
             max_batch_size: default_max_batch_size(),
             max_speculative_batches: default_max_speculative_batches(),
-            profile: default_queue_profile(),
+            stages: default_queue_stages(),
+            max_flaky_retries: default_max_flaky_retries(),
         }
     }
 }

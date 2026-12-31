@@ -3,6 +3,7 @@
 use crate::error::AppResult;
 use crate::git;
 use crate::merge;
+use crate::queue::Place;
 use crate::service::AppState;
 use servegit_core::*;
 
@@ -15,13 +16,16 @@ impl AppState {
         let path = self.repo_path(&repo.org, &repo.name);
         let secs = self.config.git_timeout_secs;
 
-        // A build of exactly this commit passed.
+        // A build of exactly this commit passed, and it was the last of the stages.
         let Some(job_id) = group.job_id else {
             return Ok(Some("no build".into()));
         };
         let job = self.get_job(job_id)?;
         if job.state != JobState::Passed || job.head_oid != group.head_oid || job.repo_id != repo.id {
             return Ok(Some(format!("no passed build of {}", group.head_oid)));
+        }
+        if !Place::of(&job).is_some_and(|p| p.is_last(&repo.config.queue)) {
+            return Ok(Some("the build was not of the last stage as the stages are now".into()));
         }
 
         // The branch stands where the group was built on.

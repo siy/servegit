@@ -2214,3 +2214,159 @@ async fn a_group_of_an_older_head_does_not_land() {
     assert_eq!(rev(&bare, "refs/heads/main"), built.head_oid);
     assert_eq!(rev(&bare, "main:work.txt"), rev(&bare, &format!("{changed}:work.txt")));
 }
+
+/// `one_approval` with these settings of the queue, as an administrator writes them.
+fn queue_settings(queue: serde_json::Value) -> RepoConfig {
+    let mut config = serde_json::to_value(one_approval()).unwrap();
+    for (key, value) in queue.as_object().unwrap() {
+        config["queue"][key] = value.clone();
+    }
+    serde_json::from_value(config).unwrap()
+}
+
+fn quick_and_full() -> serde_json::Value {
+    json!([{ "name": "quick", "profile": "compile" }, { "name": "full", "profile": "all-tests" }])
+}
+
+impl TestHarness {
+    /// The payloads of the events of one type, oldest first.
+    async fn events(&self, event_type: &str) -> Vec<serde_json::Value> {
+        let all = self.ok("GET", "events?since=0&repo=default/demo&limit=1000", &self.admin_token, json!(null)).await;
+        all.as_array().unwrap().iter().filter(|e| e["event_type"] == event_type).map(|e| e["payload"].clone()).collect()
+    }
+
+    /// A test that may fail anywhere; says how often it has excused a build.
+    async fn known_flaky(&self, name: &str) {
+        self.ok("POST", "repos/default/demo/flaky-tests", &self.admin_token, json!({ "test_name": name, "expires_in_secs": 3600 })).await;
+    }
+
+    async fn excused(&self) -> i64 {
+        self.ok("GET", "repos/default/demo/flaky-tests", &self.admin_token, json!(null)).await[0]["hit_count"].as_i64().unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_last_stage_moves_main() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(queue_settings(json!({ "stages": quick_and_full() })), ["a", "b"]).await;
+    let runner = h.runner().await;
+    let bare = h.server.state.repo_path("default", "demo");
+    let before = rev(&bare, "refs/heads/main");
+    let first = h.ready_pr(&a, &b, "first").await;
+
+    let claimed = h.claim("demo", &runner).await;
+    let lease = claimed.lease_token.clone();
+    let quick = h.report("demo", &runner, claimed, &[], &[]).await;
+    assert_eq!(quick.profile, "compile");
+    assert_eq!(rev(&bare, "refs/heads/main"), before);
+    assert_eq!(h.pr(first).state, PrState::Open);
+
+    // The first stage is over: its runner has nothing more to say, neither of its own build nor of the next one.
+    let claimed = h.claim("demo", &runner).await;
+    let full = claimed.job.clone();
+    assert_eq!((full.profile.as_str(), &full.head_oid), ("all-tests", &quick.head_oid));
+    for job in [quick.id, full.id] {
+        let verdict = json!({ "worker_id": "w1", "lease_token": lease, "outcome": "completed", "variant_results": [{ "index": 0,
+            "commit_oid": full.head_oid, "tree_oid": h.tree_of(&full), "compiler_errors": [], "test_runner_completed": true, "failed_tests": [] }] });
+        let (status, _) = h.call("POST", &format!("jobs/{job}/report"), &runner, verdict).await;
+        assert!(status.is_client_error(), "{status}");
+    }
+    h.queue_pass("demo").await;
+    assert_eq!(rev(&bare, "refs/heads/main"), before);
+
+    // Red in the last stage is red.
+    h.report("demo", &runner, claimed, &[], &["broken"]).await;
+    assert_eq!((h.queue_pass("demo").await.entries.len(), rev(&bare, "refs/heads/main")), (0, before));
+
+    let second = h.ready_pr(&a, &b, "second").await;
+    assert_eq!(h.build("demo", &runner, &[], &[]).await.profile, "compile");
+    let last = h.build("demo", &runner, &[], &[]).await;
+    assert_eq!((last.profile.as_str(), h.pr(second).state), ("all-tests", PrState::Merged));
+    assert_eq!(rev(&bare, "refs/heads/main"), last.head_oid);
+    let advanced = h.events("queue.stage_advanced").await;
+    assert_eq!(advanced.iter().map(|e| (e["stage"].as_str(), e["job_id"].as_i64())).collect::<Vec<_>>(), [(Some("full"), Some(full.id)), (Some("full"), Some(last.id))]);
+}
+
+/// The stages that count are those of the moment main moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stage_added_while_the_last_one_builds_is_built_too() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    let pr = h.ready_pr(&a, &b, "one").await;
+    let claimed = h.claim("demo", &runner).await;
+    h.configure(|c| *c = queue_settings(json!({ "stages": quick_and_full() }))).await;
+    h.report("demo", &runner, claimed, &[], &[]).await;
+    assert_eq!(h.pr(pr).state, PrState::Open);
+    for (profile, state) in [("compile", PrState::Open), ("all-tests", PrState::Merged)] {
+        assert_eq!(h.build("demo", &runner, &[], &[]).await.profile, profile);
+        assert_eq!(h.pr(pr).state, state);
+    }
+}
+
+/// The group behind goes on to its next stage beside the first one, and still lands after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_second_group_goes_through_its_stages_meanwhile() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(queue_settings(json!({ "stages": quick_and_full(), "max_batch_size": 1 })), ["a", "b"]).await;
+    let runner = h.runner().await;
+    let one = h.ready_pr(&a, &b, "one").await;
+    let two = h.ready_pr(&a, &b, "two").await;
+    for _ in [one, two] {
+        assert_eq!(h.build("demo", &runner, &[], &[]).await.profile, "compile");
+    }
+    let of_one = h.claim("demo", &runner).await;
+    let of_two = h.claim("demo", &runner).await;
+    assert_eq!((of_one.job.profile.as_str(), of_two.job.profile.as_str()), ("all-tests", "all-tests"));
+    h.report("demo", &runner, of_two, &[], &[]).await;
+    assert_eq!((h.pr(one).state, h.pr(two).state), (PrState::Open, PrState::Open));
+    h.report("demo", &runner, of_one, &[], &[]).await;
+    assert_eq!((h.pr(one).state, h.pr(two).state), (PrState::Merged, PrState::Merged));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retries_of_flaky_tests_end_at_the_number() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(queue_settings(json!({ "max_flaky_retries": 2 })), ["a", "b"]).await;
+    let runner = h.runner().await;
+    h.known_flaky("sometimes").await;
+    let red = h.ready_pr(&a, &b, "red").await;
+    let mut jobs = Vec::new();
+    for _ in 0..3 {
+        assert_eq!(h.queue_pass("demo").await.entries.len(), 1);
+        jobs.push(h.build("demo", &runner, &[], &["sometimes"]).await);
+    }
+    assert!(jobs[0].id < jobs[1].id && jobs[1].id < jobs[2].id && jobs.iter().all(|j| j.head_oid == jobs[0].head_oid));
+    assert_eq!((h.queue_pass("demo").await.entries.len(), h.pr(red).state, h.excused().await), (0, PrState::Open, 2));
+    let retries = h.events("queue.flaky_retry").await;
+    assert_eq!(retries.iter().map(|e| (e["retry"].as_i64(), e["job_id"].as_i64())).collect::<Vec<_>>(), [(Some(1), Some(jobs[1].id)), (Some(2), Some(jobs[2].id))]);
+
+    // None at all: the first red is the verdict.
+    h.configure(|c| *c = queue_settings(json!({ "max_flaky_retries": 0 }))).await;
+    h.ready_pr(&a, &b, "again").await;
+    h.build("demo", &runner, &[], &["sometimes"]).await;
+    assert_eq!((h.queue_pass("demo").await.entries.len(), h.excused().await), (0, 2));
+
+    // Each stage has the number for itself, and the retry stays in its stage.
+    h.configure(|c| *c = queue_settings(json!({ "stages": quick_and_full(), "max_flaky_retries": 1 }))).await;
+    let staged = h.ready_pr(&a, &b, "staged").await;
+    let mut profiles = Vec::new();
+    for red in [true, false, true, false] {
+        assert_eq!(h.pr(staged).state, PrState::Open);
+        profiles.push(h.build("demo", &runner, &[], if red { &["sometimes"] } else { &[] }).await.profile);
+    }
+    assert_eq!((profiles.join(" ").as_str(), h.pr(staged).state), ("compile compile all-tests all-tests", PrState::Merged));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queue_without_a_stage_is_refused() {
+    let h = TestHarness::start().await;
+    h.demo(one_approval(), ["a"]).await;
+    let nameless = json!([{ "name": "", "profile": "compile" }]);
+    for wrong in [json!({ "stages": [] }), json!({ "stages": nameless }), json!({ "max_flaky_retries": 11 })] {
+        let mut config = serde_json::to_value(one_approval()).unwrap();
+        config["queue"] = wrong;
+        let (status, _) = h.call("PATCH", "repos/default/demo/config", &h.admin_token, config).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+}
