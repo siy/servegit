@@ -661,6 +661,43 @@ async fn a_withdrawn_token_is_refused_and_its_job_goes_to_another() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_green_trial_of_the_very_commit_does_not_stand_in_for_the_build_of_the_queue() {
+    let mut site = Site::start(QUICK).await;
+    let reviewer = site.open_the_row().await;
+    let of_the_queue = site.worker.clone();
+    site.worker = site.worker_token("trials", json!({})).await;
+    let _trials = site.runner("r1");
+    let main = || ok(Command::new("git").arg("--git-dir").arg(site.repo()).args(["rev-parse", "main"]).output().unwrap());
+    let before = main();
+
+    let pull = site.send_into_row(&reviewer, "topic").await;
+    let start = Instant::now();
+    let waiting = loop {
+        let jobs = site.call(Method::GET, "/repos/default/app/jobs?kind=queue_stage", json!({})).await;
+        if let Some(job) = jobs.as_array().unwrap().first() {
+            break job.clone();
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "{}", site.log());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let head = ok(site.git(&["rev-parse", "HEAD"]));
+    for commit in [json!(head), waiting["head_oid"].clone()] {
+        let trial = site.call(Method::POST, "/repos/default/app/trials", json!({"commit_oid": commit})).await;
+        let trial = site.verdict(&format!("/repos/default/app/jobs/{}", trial["id"])).await;
+        assert_eq!((&trial["state"], &trial["head_oid"]), (&json!("passed"), &commit), "{trial}");
+    }
+    // Longer than from one pass of the queue to the next.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let queued = site.call(Method::GET, &format!("/repos/default/app/jobs/{}", waiting["id"]), json!({})).await;
+    assert_eq!((main(), &queued["state"]), (before, &json!("queued")), "{queued}");
+
+    std::fs::write(site.path("token-of-the-queue"), of_the_queue).unwrap();
+    let token = site.path("token-of-the-queue");
+    let _queue = site.runner_with("r2", &["--command-isolates", "--token-file", token.to_str().unwrap()]);
+    site.wait_until_merged(pull).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_disabled_principal_has_neither_tokens_nor_keys_nor_open_connections_until_it_is_enabled() {
     let site = Site::start(QUICK).await;
     let admin = |act: &str, who: &str| site.sg(&site.token, &["principal", act, who]);
