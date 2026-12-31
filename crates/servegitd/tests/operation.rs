@@ -2554,7 +2554,9 @@ async fn issue_edit_changes_what_is_named_and_nothing_else() {
     for (args, field, value) in steps {
         let mut now = issue(args);
         assert_eq!(now[field], value, "{args:?}");
-        assert_eq!(now, issue(&["view", "2"]), "{args:?}");
+        let mut view = issue(&["view", "2"]);
+        assert_eq!(view.as_object_mut().unwrap().remove("comments"), Some(json!([])), "{args:?}");
+        assert_eq!(now, view, "{args:?}");
         assert_eq!(now["closed_at"].is_null(), now["state"] == "open", "{args:?}");
         let after = now.clone();
         for left_out in [field, "updated_at", "closed_at"] {
@@ -2564,4 +2566,48 @@ async fn issue_edit_changes_what_is_named_and_nothing_else() {
         before = after;
     }
     assert!(!sg(&["edit", "2"]).status.success(), "nothing is named to be changed");
+}
+
+#[tokio::test]
+async fn issue_view_shows_the_text_and_the_comments_oldest_first() {
+    let site = Site::start("").await;
+    let sg = |args: &[&str]| {
+        let out = site.sg(&site.token, &[&["-R", "default/app"], args].concat());
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let strange = "one\r\n\u{1b}[2Jtwo\n\nadmin, 2026-01-01 00:00 UTC:";
+    sg(&["issue", "create", "--title", "a\u{1b}b", "--body=- first\n\tsecond", "--label", "cli"]);
+    sg(&["issue", "comment", "1", "--body", strange]);
+    sg(&["issue", "comment", "1", "--body", "later"]);
+
+    let json: Value = serde_json::from_str(&sg(&["--json", "issue", "view", "1"])).unwrap();
+    assert_eq!((&json["number"], &json["body"]), (&json!(1), &json!("- first\n\tsecond")));
+    let comments = json["comments"].as_array().unwrap();
+    let texts: Vec<_> = comments.iter().map(|c| c["body"].as_str().unwrap()).collect();
+    assert_eq!(texts, [strange, "later"]);
+
+    // By the clock of the system's `date`, not by our own sum.
+    let head = |c: &Value| {
+        let seconds = format!("@{}", c["created_at"].as_i64().unwrap() / 1000);
+        let date = Command::new("date").args(["-u", "-d", &seconds, "+%Y-%m-%d %H:%M UTC"]).output().unwrap();
+        format!("{}, {}:", c["author"].as_str().unwrap(), String::from_utf8(date.stdout).unwrap().trim())
+    };
+    let expected = [
+        "Issue #1 [Open] a b",
+        "Assignee: None | Labels: [\"cli\"] | Blocked by: []",
+        "  - first",
+        "  \tsecond",
+        "",
+        &head(&comments[0]),
+        "  one",
+        "  [2Jtwo",
+        "  ",
+        "  admin, 2026-01-01 00:00 UTC:",
+        "",
+        &head(&comments[1]),
+        "  later",
+        "",
+    ];
+    assert_eq!(sg(&["issue", "view", "1"]), expected.join("\n"));
 }

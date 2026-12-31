@@ -6,7 +6,7 @@ Several agents can take work from one list, because an issue is claimed by one o
 ```sh
 sg issue create --title "Read the settings from a file" --body "..." --label cli --blocked-by 11
 sg issue list --state open --unclaimed          # also --label cli
-sg --json issue view 12                         # with the text; without --json only the title and the rest
+sg issue view 12                                # the text and the comments, oldest first; times are UTC
 sg issue claim 12 --ttl-secs 3600               # it is mine for an hour; the default is 1800, the most 86400
 sg issue comment 12 --body "The parser is done, the defaults are not"
 sg pr create --title "Settings from a file" --body "Closes #12" --head feat/settings
@@ -14,8 +14,8 @@ sg pr create --title "Settings from a file" --body "Closes #12" --head feat/sett
 
 When the PR lands, issue 12 is closed. Without a PR: `sg issue close 12`. To give it back: `sg issue release 12`.
 
-A text that begins with `-` needs the equals sign: `--body="- first point"`. No command shows the comments; they come from
-`GET /api/v1/repos/{org}/{repo}/issues/{number}/comments`.
+A text that begins with `-` needs the equals sign: `--body="- first point"`. `sg --json issue view 12` has the comments in the
+field `comments`; the server gives them alone too, at `GET /api/v1/repos/{org}/{repo}/issues/{number}/comments`.
 
 ## A claim
 

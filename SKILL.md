@@ -73,7 +73,7 @@ is by now. So first `git fetch` and `git merge origin/main`, then repair, push, 
 
 ## Take an issue, work, finish it
 
-1. `sg issue list --state open --unclaimed`, then `sg --json issue view 12`: only with `--json` you see the text.
+1. `sg issue list --state open --unclaimed`, then `sg issue view 12`: its text and its comments.
 2. `sg issue claim 12 --ttl-secs 3600`. Code 5: somebody has it, or an issue in its `blocked_by` is open. Take another one.
 3. Work. **The claim ends without a word.** Claim again after half of the time; that renews it. If somebody else has it by
    then, stop, and tell them with `sg issue comment 12 --body "..."` what you have.

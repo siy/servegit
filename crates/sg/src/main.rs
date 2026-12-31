@@ -410,6 +410,34 @@ fn one_line(text: &str) -> String {
     text.split(char::is_control).filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
+/// What somebody has written, each line moved in, so that none of it looks like a line of `sg` itself.
+fn moved_in(text: &str) -> String {
+    let line = |line: &str| format!("\n  {}", line.replace(|c: char| c.is_control() && c != '\t', ""));
+    text.lines().map(line).collect()
+}
+
+/// Milliseconds since 1970 as `2026-01-31 18:05 UTC`.
+fn utc(ms: i64) -> String {
+    let (days, minutes) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000) / 60_000);
+    // Counted in years which begin in March, so that the day of a leap year is the last one.
+    let day = days + 719_468;
+    let of_era = day.rem_euclid(146_097);
+    let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year + year / 4 - year / 100);
+    let month = (5 * of_year + 2) / 153;
+    let (date, month) = (of_year - (153 * month + 2) / 5 + 1, if month < 10 { month + 3 } else { month - 9 });
+    let year = year + day.div_euclid(146_097) * 400 + i64::from(month <= 2);
+    format!("{year}-{month:02}-{date:02} {:02}:{:02} UTC", minutes / 60, minutes % 60)
+}
+
+/// An issue as `issue view` gives it.
+#[derive(Serialize)]
+struct IssueWithComments {
+    #[serde(flatten)]
+    issue: Issue,
+    comments: Vec<IssueComment>,
+}
+
 /// Of a job without a green verdict: the first error, and where the output of the build is.
 fn why(job: &Job) -> String {
     match job.result.as_ref().and_then(|r| r.first_error.as_ref()) {
@@ -1506,17 +1534,24 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                     });
                 }
                 IssueCmd::View { number } => {
-                    let issue: Issue = client
-                        .send(
-                            Method::GET,
-                            &format!("/api/v1/repos/{org}/{name}/issues/{number}"),
-                            None::<&()>,
-                        )
-                        .await?;
-                    print_output(cli.json, &issue, || {
+                    let path = format!("/api/v1/repos/{org}/{name}/issues/{number}");
+                    let issue: Issue = client.send(Method::GET, &path, None::<&()>).await?;
+                    let comments = client.send(Method::GET, &format!("{path}/comments"), None::<&()>).await?;
+                    let all = IssueWithComments { issue, comments };
+                    print_output(cli.json, &all, || {
+                        let issue = &all.issue;
+                        let comment =
+                            |c: &IssueComment| format!("\n\n{}, {}:{}", c.author, utc(c.created_at), moved_in(&c.body));
                         format!(
-                            "Issue #{} [{:?}] {}\nAssignee: {:?} | Labels: {:?} | Blocked by: {:?}",
-                            issue.number, issue.state, issue.title, issue.assignee, issue.labels, issue.blocked_by
+                            "Issue #{} [{:?}] {}\nAssignee: {:?} | Labels: {:?} | Blocked by: {:?}{}{}",
+                            issue.number,
+                            issue.state,
+                            one_line(&issue.title),
+                            issue.assignee,
+                            issue.labels,
+                            issue.blocked_by,
+                            moved_in(&issue.body),
+                            all.comments.iter().map(comment).collect::<String>()
                         )
                     });
                 }
@@ -1884,4 +1919,25 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::utc;
+
+    #[test]
+    fn a_time_is_the_right_day_at_the_edges_of_months_and_leap_years() {
+        for (seconds, text) in [
+            (0, "1970-01-01 00:00 UTC"),
+            (951_782_399, "2000-02-28 23:59 UTC"),
+            (951_782_400, "2000-02-29 00:00 UTC"),
+            (951_868_800, "2000-03-01 00:00 UTC"),
+            (1_798_761_599, "2026-12-31 23:59 UTC"),
+            (1_798_761_600, "2027-01-01 00:00 UTC"),
+            (1_835_395_200, "2028-02-29 00:00 UTC"),
+            (4_107_542_400, "2100-03-01 00:00 UTC"),
+        ] {
+            assert_eq!(utc(seconds * 1000), text);
+        }
+    }
 }
