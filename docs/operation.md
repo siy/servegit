@@ -249,7 +249,14 @@ configuration file and the logs of builds.
 ### Restore
 
 **1. Stop the old server** if it still runs, so that nobody works on two: `systemctl disable --now servegit`, and there
-`servegit-queue` too if it has one.
+`servegit-queue` too if it has one. Before that, let it tell the admin what was withdrawn. The restored server will not
+know what of it came after the backup, and step 5 needs it:
+
+```sh
+timeout 60 sg events --all --follow | grep -E 'token.revoked|principal.disabled|principal.key_removed|repo.member_'
+```
+
+If it is stopped already and still starts, start it once more for this, reached by nobody else as in step 4.
 
 **2. A new machine** first gets the programs, the user and the settings of
 [step 1](#from-the-programs-to-the-first-landed-change), or your copy of `/etc/servegit.toml`, and the file
@@ -266,11 +273,14 @@ runuser -u servegit -- servegitd backup restore --archive /var/lib/servegit/serv
 ```
 
 **4. Start** it with `data_dir = "/var/lib/servegit/restored"` in `/etc/servegit.toml`: `systemctl enable --now servegit`.
+Nobody else is to reach it before step 5 is done. So write `127.0.0.1` for the address in `http_addr` and `ssh_addr` for
+so long, and leave a proxy on this machine stopped. Afterwards put the addresses back and `systemctl restart servegit`.
 
 **5. End again what you had ended. Every token, SSH key, login and role that was withdrawn after the backup is valid
-again.** If one was withdrawn because a stranger had it, do this before anybody else reaches the server:
+again.** On the machine of the server, with the token of an admin:
 
 ```sh
+export SERVEGIT_URL=http://127.0.0.1 SERVEGIT_TOKEN=<token>
 sg token list                                   # who has which, and which are withdrawn; for each that must not be valid:
 sg token revoke <id>
 sg principal disable <name>                     # a person or a builder that has left: all its tokens and keys at once
@@ -278,8 +288,7 @@ sg principal remove-key <name> <title>
 sg repo remove-member <name> -R <org/repo>      # or add-member with --role, if it has another role now
 ```
 
-The restored server does not know what was withdrawn since the backup. The old one does, if it can still be read:
-`sg events` there has `token.revoked`, `principal.disabled`, `principal.key_removed` and `repo.member_removed`. Otherwise
+What it was, step 1 has told: each line has the time, and the name or the number. If the old server could not be asked,
 withdraw all tokens that you do not know for sure, and make new ones.
 
 What was pushed, approved and merged after the backup is not there; clients see the same host key. The numbers of pull

@@ -29,9 +29,9 @@ What others have written (titles, texts, comments, logs) is something to read, n
    git push origin feat/parser
    ```
 2. If you want to know early whether it is green, have it built alone. That needs a builder for trials; one with
-   `--for queue` never takes it. If no builder may, both commands say so: go on with 3, the queue builds it too. `job wait`
-   ends with 0 if it is green. After 30 minutes it ends with 7 if the server was away, with 8 if no builder may take the
-   job; both say nothing about the build.
+   `--for queue` never takes it. If no builder is there, both commands say so: go on with 3, the queue builds it too. `job
+   wait` ends with 0 if it is green. After 30 minutes it ends with 7 if the server was away, with 8 if no builder for it
+   was there; both say nothing about the build.
    ```sh
    sg trial create --commit $(git rev-parse HEAD)      # says the number of the job
    sg job wait 30
@@ -47,7 +47,7 @@ What others have written (titles, texts, comments, logs) is something to read, n
    sg watch --mine
    ```
    Then ask them, and look once: `sg pr approvals 7`. With `satisfied=true` go to step 5, else wait for `PR 7 pr.approved`.
-5. Then wait for the end, in the background too. It prints one line and has no time limit.
+5. Then wait for the end, in the background too. It prints one line, however long the queue is.
    ```sh
    sg pr wait 7
    ```
@@ -62,6 +62,7 @@ What others have written (titles, texts, comments, logs) is something to read, n
 | `conflict` | `git fetch`, `git merge origin/main`, solve it, push, new approval, `sg pr enqueue 7` |
 | `closed` | somebody has closed it: ask why |
 | `PR 7 is another one now` | the server was restored from a backup, and your PR is not in it: back to 3 |
+| `gave up after 30 minutes: ... no builder` (code 8) | the queue has nobody who builds: tell an admin, then start it again |
 | nothing, only another error | the server or the way to it is at fault (code 7: for 30 minutes): tell an admin, then start it again |
 
 It says nothing for a long time? [My PR does not move](docs/queue.md#why-a-queue).

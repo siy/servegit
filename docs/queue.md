@@ -164,11 +164,18 @@ line: exit code 0 for `merged`, 1 for `evicted`, `conflict`, `closed` and `needs
 `author` or an `admin`; within half a minute, because no event tells it). What was so before the call ends it at once.
 So while a review is awaited it is no help, but `sg watch --mine` is: it runs on, with a line for each event about your
 own PRs and jobs in this repository, `pr.approved` too. A build of the queue is yours if one of your PRs is in it.
-Neither has a time limit. Both connect again when the server was away, and go on after the last event seen; only the
+A long queue ends neither. Both connect again when the server was away, and go on after the last event seen; only the
 first call has to reach it. A connection on which nothing at all comes for 90 s, not even the server's sign of life, is
 made anew. When the event stream has brought nothing for 30 minutes in spite of that, they end with exit code 7. When
 the answer is one that waiting does not change, such as a 401 or 404 of a proxy, they end at once, with the exit code of
-that fault. Both faults stand on stderr, and no line is printed. If the server was restored from a backup and the last
+that fault. Both faults stand on stderr, and no line is printed.
+
+`sg pr wait` also says on stderr, once, when the PR waits for a build of the queue, its own or that of a group it
+conflicts with, and no builder for the queue has asked for work for 10 minutes. If it stays so for 30 minutes more, it
+gives up with exit code 8; when a builder asks, the 30 minutes begin anew. `sg job wait` does the same for a job that is
+queued. `sg watch --mine` does not look for builders.
+
+If the server was restored from a backup and the last
 event seen is not there any more, both say so once and go on from now, also when the server has come past that number
 again: they compare the time of that event. It makes no difference whether `servegitd backup restore` or a copy by hand
 brought the data back. `sg pr wait` then ends with `needs_action author` if the PR is not in the queue, and with an

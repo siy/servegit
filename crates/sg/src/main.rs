@@ -292,8 +292,8 @@ enum PrCmd {
     /// Prints one line and ends with 0 when it is merged, with 1 when it was evicted from the queue, is in conflict, was
     /// closed, or needs a reviewer, its author or an admin. A PR that was never put in the queue is waited for too.
     /// It looks when an event of the PR comes, and by itself every 30 s: no event tells that somebody is needed.
-    /// There is no time limit, and a restart of the server does not end it; after 30 minutes
-    /// without the event stream it ends with 7.
+    /// A long queue and a restart of the server do not end it. It gives up after 30 minutes without the event stream, with
+    /// 7, and after 30 minutes in which it waits for a build of the queue and no builder for that is there, with 8.
     Wait {
         number: i64,
     },
@@ -415,7 +415,8 @@ enum JobCmd {
     },
     /// Wait until a job has ended: 0 if it passed, 1 if not
     ///
-    /// A restart of the server does not end it; after 30 minutes without the server it ends with 7.
+    /// A restart of the server does not end it. It gives up after 30 minutes without the server, with 7, and after 30
+    /// minutes in which the job is queued and no builder for it is there, with 8.
     Wait {
         id: i64,
         #[arg(long, default_value_t = 2)]

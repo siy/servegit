@@ -32,7 +32,8 @@ New:
   a verdict does not hold the others up, and what waits says why.
 - **Issues and pull requests:** `sg issue edit` changes and reopens one, `sg issue view` shows its text and comments,
   `sg pr edit` changes title and text.
-- **A job that no builder may take says so:** `no_builder` in the API; `sg job wait` gives up after 30 minutes, with code 8.
+- **What waits for a builder that is not there says so:** `no_builder` in the API, for a job and for a pull request in the
+  queue; `sg job wait` and `sg pr wait` give up after 30 minutes, with code 8.
 - In the result of a job `failure_reason` is `build_failed` where 0.1.0 said `test_runner_incomplete`.
 - **Operation:** a backup while the server runs, mirrors, a nightly repack that holds up nobody, tokens and members that can
   be listed and taken away one by one.

@@ -31,8 +31,8 @@ All HTTP errors return:
 | `quota_exceeded` | 429 | `6` |
 | `git_error` / `internal` | 500 | `1` |
 
-Two codes stand for no answer of the server: `7`, a command that waits has not reached it for 30 minutes; `8`, `sg job
-wait` has waited for 30 minutes in which no builder might take the job.
+Two codes say nothing about the build: `7`, a command that waits has not reached the server for 30 minutes; `8`, `sg job
+wait` or `sg pr wait` has waited for 30 minutes in which no builder for it was there.
 
 ---
 
@@ -72,7 +72,7 @@ No call and no push moves a protected branch: only the merge queue does. The fir
 ### Merge Queue & Flaky Tests
 - `POST /api/v1/repos/{org}/{repo}/pulls/{number}/enqueue` *(write)* — `{ "priority": 10 }`
 - `POST /api/v1/repos/{org}/{repo}/pulls/{number}/dequeue` *(author or admin)*
-- `GET  /api/v1/repos/{org}/{repo}/pulls/{number}/queue-entry` *(read)* — the last entry of this PR in the queue, also when it was evicted or dequeued; 404 if it never was in it
+- `GET  /api/v1/repos/{org}/{repo}/pulls/{number}/queue-entry` *(read)* — the last entry of this PR in the queue, also when it was evicted or dequeued; 404 if it never was in it. `"no_builder": true` while it waits for a build and no builder for the queue is there, as for a job
 - `GET  /api/v1/repos/{org}/{repo}/queue?branch=main` *(read)*
 - `POST /api/v1/repos/{org}/{repo}/flaky-tests` *(role `land`, scope `repo:write`)* — `{ "test_name": "...", "associated_paths": ["net/**"], "expires_in_secs": 86400 }`
 - `GET  /api/v1/repos/{org}/{repo}/flaky-tests` *(read)*
@@ -80,7 +80,7 @@ No call and no push moves a protected branch: only the merge queue does. The fir
 ### Trials & CI Worker Protocol
 - `POST /api/v1/repos/{org}/{repo}/trials` *(write)* — single (`commit_oid` + optional `expect_fail`) or multi-variant (`variants: [{ name, commit_oid, expect_fail }]`), `base_ref`, `profile`, `priority`, `supersede_key`, `meta`.
 - `GET  /api/v1/repos/{org}/{repo}/jobs?kind=&state=&limit=` *(read)*
-- `GET  /api/v1/repos/{org}/{repo}/jobs/{id}` *(read)* — `"no_builder": true` while it is queued and no builder has a valid key for jobs of its kind in this repository: it waits until an admin adds one. The answer to a new trial has it too, the list has not. Left out otherwise, which does not say that a builder runs. The key of an admin, which may claim everything, is not one of a builder.
+- `GET  /api/v1/repos/{org}/{repo}/jobs/{id}` *(read)* — `"no_builder": true` while it is queued and no builder is there for it: none with a valid key for jobs of its kind in this repository has used that key for 10 minutes. The answer to a new trial has it too, the list has not. Left out otherwise. The key of an admin, which may claim everything, is not one of a builder.
 - `GET  /api/v1/repos/{org}/{repo}/jobs/{id}/log` *(read)* — what the runner sent, as text; `404` if there is none.
 - `POST /api/v1/repos/{org}/{repo}/jobs/{id}/cancel` *(requester or admin)*
 - `POST /api/v1/jobs/claim` *(`ci:worker`)* — returns `200 ClaimedJob` or `204 No Content`.
