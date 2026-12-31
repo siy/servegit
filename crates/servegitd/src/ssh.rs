@@ -3,9 +3,13 @@ use crate::error::{AppError, AppResult};
 use crate::git;
 use crate::hook::{HookSession, HookSessions};
 use crate::service::AppState;
-use russh::keys::{Algorithm, PrivateKey, ssh_key};
-use russh::server::{Auth, Handler, Msg, Server, Session};
-use russh::{Channel, ChannelId, CryptoVec};
+use rand::RngCore;
+use russh::keys::ssh_key::private::Ed25519Keypair;
+use russh::keys::{PrivateKey, ssh_key};
+use russh::server::{
+    Auth, ChannelOpenHandle, Handler, Msg, PublicKeyOffer, Server, Session, VerifiedPublicKey,
+};
+use russh::{Channel, ChannelId};
 use servegit_core::{Principal, parse_repo_slug};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -31,8 +35,9 @@ pub fn load_or_create_host_key(path: &Path) -> AppResult<PrivateKey> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let key = PrivateKey::random(&mut rand::rngs::OsRng, Algorithm::Ed25519)
-        .map_err(|e| AppError::internal(format!("failed generating SSH host key: {e}")))?;
+    let mut seed = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut seed);
+    let key = PrivateKey::from(Ed25519Keypair::from_seed(&seed));
     let encoded = key
         .to_openssh(ssh_key::LineEnding::LF)
         .map_err(|e| AppError::internal(format!("failed encoding SSH host key: {e}")))?;
@@ -48,17 +53,15 @@ pub fn load_or_create_host_key(path: &Path) -> AppResult<PrivateKey> {
 
 pub async fn run_ssh_server(listener: TcpListener, state: AppState) -> AppResult<()> {
     let host_key = load_or_create_host_key(&state.config.ssh_host_key_path())?;
-    let config = Arc::new(russh::server::Config {
-        inactivity_timeout: Some(Duration::from_secs(300)),
-        auth_rejection_time: Duration::from_millis(200),
-        auth_rejection_time_initial: Some(Duration::from_millis(0)),
-        keys: vec![host_key],
-        ..Default::default()
-    });
+    let mut config = russh::server::Config::default();
+    config.inactivity_timeout = Some(Duration::from_secs(300));
+    config.auth_rejection_time = Duration::from_millis(200);
+    config.auth_rejection_time_initial = Some(Duration::from_millis(0));
+    config.keys = vec![host_key];
 
     let mut server = SshServer { state };
     server
-        .run_on_socket(config, &listener)
+        .run_on_socket(Arc::new(config), &listener)
         .await
         .map_err(|e| AppError::internal(format!("SSH server error: {e}")))
 }
@@ -170,7 +173,7 @@ fn extract_key_type_and_blob(key: &russh::keys::PublicKey) -> Option<(String, St
 
 fn reject_exec(session: &mut Session, channel: ChannelId, msg: &str) {
     let _ = session.channel_success(channel);
-    let _ = session.extended_data(channel, 1, CryptoVec::from(format!("servegit: {msg}\n")));
+    let _ = session.extended_data(channel, 1, format!("servegit: {msg}\n"));
     let _ = session.exit_status_request(channel, 1);
     let _ = session.eof(channel);
     let _ = session.close(channel);
@@ -182,9 +185,9 @@ impl Handler for SshSessionHandler {
     async fn auth_publickey_offered(
         &mut self,
         _user: &str,
-        public_key: &russh::keys::PublicKey,
+        offer: PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
-        let Some((ktype, kblob)) = extract_key_type_and_blob(public_key) else {
+        let Some((ktype, kblob)) = extract_key_type_and_blob(offer.public_key) else {
             return Ok(Auth::reject());
         };
         match self.state.authenticate_ssh_key(&ktype, &kblob) {
@@ -196,9 +199,9 @@ impl Handler for SshSessionHandler {
     async fn auth_publickey(
         &mut self,
         _user: &str,
-        public_key: &russh::keys::PublicKey,
+        verified: VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
-        let Some((ktype, kblob)) = extract_key_type_and_blob(public_key) else {
+        let Some((ktype, kblob)) = extract_key_type_and_blob(verified.public_key) else {
             return Ok(Auth::reject());
         };
         match self.state.authenticate_ssh_key(&ktype, &kblob) {
@@ -213,9 +216,14 @@ impl Handler for SshSessionHandler {
     async fn channel_open_session(
         &mut self,
         _channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<bool, Self::Error> {
-        Ok(self.principal.is_some())
+    ) -> Result<(), Self::Error> {
+        // An unanswered request is refused when `reply` is dropped.
+        if self.principal.is_some() {
+            reply.accept().await;
+        }
+        Ok(())
     }
 
     async fn env_request(
@@ -453,7 +461,7 @@ impl Handler for SshSessionHandler {
                         match sout.read(&mut buf).await {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
-                                if h_out.data(channel, CryptoVec::from_slice(&buf[..n])).await.is_err() {
+                                if h_out.data(channel, buf[..n].to_vec()).await.is_err() {
                                     break;
                                 }
                             }
@@ -471,7 +479,7 @@ impl Handler for SshSessionHandler {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
                                 if h_err
-                                    .extended_data(channel, 1, CryptoVec::from_slice(&buf[..n]))
+                                    .extended_data(channel, 1, buf[..n].to_vec())
                                     .await
                                     .is_err()
                                 {
