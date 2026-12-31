@@ -40,6 +40,8 @@ All HTTP errors return:
 - `POST /api/v1/principals` *(admin)*
 - `POST /api/v1/principals/{name}/ssh-keys` *(admin)*
 - `POST /api/v1/principals/{name}/tokens` *(admin)*
+- `GET  /api/v1/tokens` *(admin)* — name, principal, scopes, last use (right to the minute); never the token itself.
+- `POST /api/v1/tokens/revoke` *(admin)* — `{ "id": 7 }` or `{ "name": "..." }`. The token is refused from the next request on. A job it had claimed gets no more heartbeats and no verdict from it, so the job goes back when its lease ends. SSH keys of the principal stay. A server restored from an older backup knows the token as valid again: withdraw it once more.
 - `POST /api/v1/repos` *(admin)*
 - `GET  /api/v1/repos/{org}/{repo}` *(read)*
 - `PATCH /api/v1/repos/{org}/{repo}/config` *(admin)*
@@ -93,7 +95,7 @@ All HTTP errors return:
 ### Durable Events
 - `GET /api/v1/events?since=<seq>&repo=<org/repo>&follow=<bool>&limit=<n>` *(read)*
 
-Key event types: `push.received`, `pr.created`, `pr.updated`, `pr.approved`, `approval.carried_over`, `approval.cancelled`, `pr.restacked`, `pr.restack_conflict`, `pr.merged`, `branch.landed`, `job.created`, `job.claimed`, `job.requeued`, `job.cancel_requested`, `job.finished`, `queue.enqueued`, `queue.dequeued`, `queue.batch_created`, `queue.stage_advanced`, `queue.provisional_drop`, `queue.provisional_restored`, `queue.flaky_retry`, `queue.bisecting`, `queue.batch_invalidated`, `queue.evicted`, `issue.created`, `issue.updated`, `issue.claimed`, `issue.released`, `issue.commented`, `issue.closed`, `issue.unblocked`.
+Key event types: `token.revoked` (admins only), `push.received`, `pr.created`, `pr.updated`, `pr.approved`, `approval.carried_over`, `approval.cancelled`, `pr.restacked`, `pr.restack_conflict`, `pr.merged`, `branch.landed`, `job.created`, `job.claimed`, `job.requeued`, `job.cancel_requested`, `job.finished`, `queue.enqueued`, `queue.dequeued`, `queue.batch_created`, `queue.stage_advanced`, `queue.provisional_drop`, `queue.provisional_restored`, `queue.flaky_retry`, `queue.bisecting`, `queue.batch_invalidated`, `queue.evicted`, `issue.created`, `issue.updated`, `issue.claimed`, `issue.released`, `issue.commented`, `issue.closed`, `issue.unblocked`.
 
 ---
 
@@ -108,6 +110,8 @@ sg auth status
 sg principal create <name> --kind <user|agent|service> [--admin]
 sg principal add-key <name> --title <t> --file <pub>
 sg principal mint-token <name> --token-name <n> --scopes repo:write
+sg token list
+sg token revoke <id|name>
 
 sg repo create <org/repo> [--default-branch main]
 sg repo view

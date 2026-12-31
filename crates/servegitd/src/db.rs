@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS api_tokens (
     scopes_json  TEXT NOT NULL,
     expires_at   INTEGER,
     revoked_at   INTEGER,
+    last_used_at INTEGER,
     created_at   INTEGER NOT NULL
 );
 
@@ -300,6 +301,19 @@ CREATE TABLE IF NOT EXISTS issue_comments (
 );
 "#;
 
+/// For a database that was made before the column.
+fn add_column(conn: &Connection, table: &str, column: &str, kind: &str) -> AppResult<()> {
+    let there: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        params![table, column],
+        |r| r.get(0),
+    )?;
+    if !there {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
@@ -317,6 +331,7 @@ impl Db {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000i64)?;
         conn.execute_batch(SCHEMA_SQL)?;
+        add_column(&conn, "api_tokens", "last_used_at", "INTEGER")?;
 
         let now = now_ms();
         conn.execute(

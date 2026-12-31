@@ -461,6 +461,77 @@ async fn verdict_about_another_tree_is_refused_and_a_second_one_changes_nothing(
     assert_eq!(site.call(Method::GET, &format!("{job}/log"), json!({})).await, "first");
 }
 
+// ---- tokens ----------------------------------------------------------------------------------
+
+impl Site {
+    async fn status_as(&self, token: &str, method: Method, path: &str, body: Value) -> u16 {
+        let req = reqwest::Client::new().request(method, format!("{}{path}", self.http));
+        req.bearer_auth(token).json(&body).send().await.unwrap().status().as_u16()
+    }
+
+    /// A token for a runner of `default/app`; `more` is added to the request for it.
+    async fn worker_token(&self, name: &str, more: Value) -> String {
+        let new = json!({"name": name, "kind": "service"});
+        self.status_as(&self.token, Method::POST, "/principals", new).await;
+        let member = format!("/repos/default/app/members/{name}");
+        self.call(Method::PUT, &member, json!({"role": "ci_worker"})).await;
+        let mut token = json!({"name": name, "scopes": ["ci:worker"]});
+        token.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let made = self.call(Method::POST, &format!("/principals/{name}/tokens"), token).await;
+        made["token"].as_str().unwrap().to_string()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawn_token_is_refused_and_its_job_goes_to_another() {
+    let site = Site::start(QUICK).await;
+    let config = json!({"lease_timeout_secs": 12});
+    site.call(Method::PATCH, "/repos/default/app/config", config).await;
+    let lost = site.worker_token("lost", json!({})).await;
+    let other = site.worker_token("other", json!({})).await;
+    let job = site.trial("topic", "true", &[]).await;
+    let claimed = site.call_as(&lost, Method::POST, "/jobs/claim", json!({"worker_id": "w"})).await;
+    let at = format!("/jobs/{}", claimed["job"]["id"]);
+    let who = json!({"worker_id": "w", "lease_token": claimed["lease_token"]});
+    assert_eq!(site.status_as(&lost, Method::POST, &format!("{at}/heartbeat"), who.clone()).await, 200);
+
+    assert_eq!(site.sg(&lost, &["token", "list"]).status.code(), Some(3));
+    assert_eq!(site.sg(&lost, &["token", "revoke", "other"]).status.code(), Some(3));
+    ok(site.sg(&site.token, &["token", "revoke", "lost"]));
+    ok(site.sg(&site.token, &["token", "revoke", "2"]));
+    assert_eq!(site.sg(&site.token, &["token", "revoke", "nobody"]).status.code(), Some(4));
+
+    assert_eq!(site.status_as(&lost, Method::POST, &format!("{at}/heartbeat"), who.clone()).await, 401);
+    let mut verdict = who;
+    let tree = ok(site.git(&["rev-parse", "HEAD^{tree}"]));
+    let built = json!({"index": 0, "commit_oid": claimed["job"]["head_oid"], "tree_oid": tree, "test_runner_completed": true});
+    verdict["outcome"] = json!("completed");
+    verdict["variant_results"] = json!([built]);
+    assert_eq!(site.status_as(&lost, Method::POST, &format!("{at}/report"), verdict).await, 401);
+    assert_eq!(site.call(Method::GET, &job, json!({})).await["state"], "running");
+    site.wait_for_state(&job, &["queued"]).await;
+    let again = site.call_as(&other, Method::POST, "/jobs/claim", json!({"worker_id": "o"})).await;
+    assert_eq!(again["job"]["id"], claimed["job"]["id"]);
+
+    let list = ok(site.sg(&site.token, &["--json", "token", "list"]));
+    assert!(!list.contains(&lost) && !list.contains("hash"), "{list}");
+    let list: Value = serde_json::from_str(&list).unwrap();
+    let row = &list[1];
+    assert_eq!((&row["principal"], &row["name"], &row["scopes"]), (&json!("lost"), &json!("lost"), &json!(["ci:worker"])));
+    assert!(row["last_used_at"].is_i64() && row["revoked_at"].is_i64(), "{row}");
+    assert!(list[2]["last_used_at"].is_i64() && list[2]["revoked_at"].is_null(), "{list}");
+    assert!(ok(site.sg(&site.token, &["token", "list"])).contains("lost\tci:worker"));
+
+    let events = site.call(Method::GET, "/events?since=0&limit=500", json!({})).await;
+    let events: Vec<&Value> = events.as_array().unwrap().iter().filter(|e| e["event_type"] == "token.revoked").collect();
+    assert_eq!(events.len(), 1, "a second withdrawal is none: {events:?}");
+    assert_eq!((&events[0]["payload"]["name"], &events[0]["actor"]), (&json!("lost"), &json!("admin")));
+
+    // Two tokens of one name: which one is meant has to be said.
+    site.worker_token("other", json!({})).await;
+    assert_eq!(site.sg(&site.token, &["token", "revoke", "other"]).status.code(), Some(5));
+}
+
 // ---- the row to `main`, and saving it --------------------------------------------------------
 
 const QUICK: &str = "reconcile_interval_secs = 1\n";

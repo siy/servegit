@@ -191,6 +191,28 @@ pub struct CreatedToken {
     pub created_at: i64,
 }
 
+/// What the server tells about a token. The token itself is shown once, when it is made.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiToken {
+    pub id: i64,
+    pub principal: String,
+    pub name: String,
+    pub scopes: Vec<TokenScope>,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+    /// Right to the minute.
+    pub last_used_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevokeTokenRequest {
+    Id(i64),
+    /// Refused when several valid tokens have this name.
+    Name(String),
+}
+
 // ---------------------------------------------------------------------------
 // Repositories
 // ---------------------------------------------------------------------------

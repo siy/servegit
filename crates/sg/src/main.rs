@@ -53,6 +53,10 @@ enum Commands {
         #[command(subcommand)]
         cmd: PrincipalCmd,
     },
+    Token {
+        #[command(subcommand)]
+        cmd: TokenCmd,
+    },
     Repo {
         #[command(subcommand)]
         cmd: RepoCmd,
@@ -138,6 +142,18 @@ enum PrincipalCmd {
         scopes: Vec<String>,
         #[arg(long)]
         expires_in_secs: Option<u64>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TokenCmd {
+    /// All tokens, never the secret itself (admin).
+    List,
+    /// Withdraw a token by its id or name (admin).
+    Revoke {
+        // Not named "token": that is the global option.
+        #[arg(value_name = "ID or NAME")]
+        which: String,
     },
 }
 
@@ -342,6 +358,11 @@ enum WorkerCmd {
         #[arg(long)]
         file: PathBuf,
     },
+}
+
+fn ago(ms: i64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    format!("{} min ago", (now.as_millis() as i64 - ms).max(0) / 60_000)
 }
 
 struct Client {
@@ -736,6 +757,30 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                 print_output(cli.json, &t, || format!("Token: {}", t.token));
             }
         },
+
+        Commands::Token { cmd: TokenCmd::List } => {
+            let tokens: Vec<ApiToken> = client.send(Method::GET, "/api/v1/tokens", None::<&()>).await?;
+            print_output(cli.json, &tokens, || {
+                let line = |t: &ApiToken| {
+                    let scopes: Vec<&str> = t.scopes.iter().map(|s| s.as_str()).collect();
+                    format!(
+                        "{}\t{}\t{}\t{}\tlast used {}{}",
+                        t.id,
+                        t.principal,
+                        t.name,
+                        scopes.join(","),
+                        t.last_used_at.map_or("never".into(), ago),
+                        t.revoked_at.map_or(String::new(), |at| format!("\twithdrawn {}", ago(at))),
+                    )
+                };
+                tokens.iter().map(line).collect::<Vec<_>>().join("\n")
+            });
+        }
+        Commands::Token { cmd: TokenCmd::Revoke { which } } => {
+            let req = which.parse().map_or(RevokeTokenRequest::Name(which.clone()), RevokeTokenRequest::Id);
+            let t: ApiToken = client.send(Method::POST, "/api/v1/tokens/revoke", Some(&req)).await?;
+            print_output(cli.json, &t, || format!("Token {} '{}' of {} is withdrawn", t.id, t.name, t.principal));
+        }
 
         Commands::Repo { cmd } => match cmd {
             RepoCmd::Create {

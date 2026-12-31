@@ -26,6 +26,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/principals/me", get(whoami))
         .route("/api/v1/principals/{name}/ssh-keys", post(add_ssh_key))
         .route("/api/v1/principals/{name}/tokens", post(create_token))
+        .route("/api/v1/tokens", get(list_tokens))
+        .route("/api/v1/tokens/revoke", post(revoke_token))
         // Repos & Members
         .route("/api/v1/repos", post(create_repo))
         .route("/api/v1/repos/{org}/{repo}", get(get_repo))
@@ -348,6 +350,21 @@ async fn create_token(
         state.create_api_token(Some(auth.principal.id), &name, req)
     })
     .await
+}
+
+async fn list_tokens(State(state): State<AppState>, headers: HeaderMap) -> AppResult<Json<Vec<ApiToken>>> {
+    extract_auth(&state, &headers)?.require_admin()?;
+    Ok(Json(state.list_api_tokens()?))
+}
+
+async fn revoke_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> AppResult<Json<ApiToken>> {
+    let auth = extract_auth(&state, &headers)?;
+    auth.require_admin()?;
+    Ok(Json(state.revoke_api_token(auth.principal.id, &parse_json(&body)?)?))
 }
 
 // ---------------------------------------------------------------------------

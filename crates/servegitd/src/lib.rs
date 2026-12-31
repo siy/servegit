@@ -16,6 +16,7 @@ pub mod repack;
 pub mod service;
 pub mod ssh;
 pub mod stacks_approvals;
+pub mod tokens;
 
 use crate::config::ServerConfig;
 use crate::db::Db;

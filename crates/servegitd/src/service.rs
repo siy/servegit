@@ -105,7 +105,7 @@ impl AppState {
             let row = conn
                 .query_row(
                     "SELECT p.id, p.name, p.kind, p.is_admin, p.created_at,
-                            t.scopes_json, t.expires_at, t.revoked_at
+                            t.scopes_json, t.expires_at, t.revoked_at, t.id
                      FROM api_tokens t
                      JOIN principals p ON p.id = t.principal_id
                      WHERE t.token_hash = ?1",
@@ -120,13 +120,23 @@ impl AppState {
                             r.get::<_, String>(5)?,
                             r.get::<_, Option<i64>>(6)?,
                             r.get::<_, Option<i64>>(7)?,
+                            r.get::<_, i64>(8)?,
                         ))
                     },
                 )
                 .optional()?;
 
-            let Some((id, name, kind_s, is_admin, created_at, scopes_json, expires_at, revoked_at)) =
-                row
+            let Some((
+                id,
+                name,
+                kind_s,
+                is_admin,
+                created_at,
+                scopes_json,
+                expires_at,
+                revoked_at,
+                token_id,
+            )) = row
             else {
                 return Err(AppError::unauthenticated("invalid bearer token"));
             };
@@ -143,6 +153,7 @@ impl AppState {
             let kind = PrincipalKind::parse(&kind_s)
                 .ok_or_else(|| AppError::internal("corrupt principal kind"))?;
             let scopes: Vec<TokenScope> = serde_json::from_str(&scopes_json)?;
+            crate::tokens::note_use(conn, token_id, now)?;
             Ok(AuthContext {
                 principal: Principal {
                     id,
