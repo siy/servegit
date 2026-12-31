@@ -1,3 +1,5 @@
+mod common;
+
 use reqwest::{Client, StatusCode};
 use serde_json::json;
 use servegit_core::*;
@@ -446,31 +448,29 @@ async fn e2e_ssh_push_pr_queue_isolation_and_events() {
     assert!(outsider_events.is_empty(), "outsider must see zero events from private repo");
 
     // 8. Verify `sg` CLI binary works against this server.
-    let sg_bin = Path::new(env!("CARGO_BIN_EXE_servegitd")).with_file_name("sg");
-    if sg_bin.exists() {
-        let sg_out = Command::new(&sg_bin)
-            .args([
-                "--url",
-                &h.base_url,
-                "--token",
-                &agent_tok,
-                "--repo",
-                "default/demo",
-                "--json",
-                "pr",
-                "list",
-            ])
-            .output()
-            .expect("failed executing sg");
-        assert!(
-            sg_out.status.success(),
-            "sg stderr: {}",
-            String::from_utf8_lossy(&sg_out.stderr)
-        );
-        let cli_prs: Vec<PullRequest> = serde_json::from_slice(&sg_out.stdout).unwrap();
-        assert_eq!(cli_prs.len(), 1);
-        assert_eq!(cli_prs[0].state, PrState::Merged);
-    }
+    let sg_bin = common::sg_program();
+    let sg_out = Command::new(&sg_bin)
+        .args([
+            "--url",
+            &h.base_url,
+            "--token",
+            &agent_tok,
+            "--repo",
+            "default/demo",
+            "--json",
+            "pr",
+            "list",
+        ])
+        .output()
+        .expect("failed executing sg");
+    assert!(
+        sg_out.status.success(),
+        "sg stderr: {}",
+        String::from_utf8_lossy(&sg_out.stderr)
+    );
+    let cli_prs: Vec<PullRequest> = serde_json::from_slice(&sg_out.stdout).unwrap();
+    assert_eq!(cli_prs.len(), 1);
+    assert_eq!(cli_prs[0].state, PrState::Merged);
 
     h.server.shutdown().await;
 }

@@ -1,5 +1,7 @@
 //! The daemon as an operator meets it: the real program, started and stopped by signals.
 
+mod common;
+
 use reqwest::Method;
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
@@ -588,4 +590,54 @@ async fn a_backup_under_load_is_one_moment_and_a_server_starts_on_it() {
     let _runner = restored.runner("r1");
     let new = restored.send_into_row(&reviewer, "after").await;
     restored.wait_until_merged(new).await;
+}
+
+impl Site {
+    fn sg(&self, token: &str, args: &[&str]) -> Output {
+        Command::new(common::sg_program())
+            .args(["--url", self.http.trim_end_matches("/api/v1"), "--token", token])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn servegitd(&self, args: &[&str]) -> Output {
+        Self::command(self.dir.path()).args(args).output().unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_backup_commands_write_for_their_owner_only_and_a_cut_archive_is_refused() {
+    let mut site = Site::start("").await;
+    let reviewer = site.open_the_row().await;
+    let (online, offline) = (site.path("online.tar"), site.path("offline.tar"));
+    let mode = |file: &Path| std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+
+    let save = ["backup", "--output", online.to_str().unwrap()];
+    assert!(!site.sg(&reviewer, &save).status.success());
+    assert!(!online.exists() && !site.path("online.tar.part").exists());
+    ok(site.sg(&site.token, &save));
+    assert_eq!(mode(&online), 0o600);
+
+    let create = ["backup", "create", "--output", offline.to_str().unwrap()];
+    let refused = site.servegitd(&create);
+    assert!(!refused.status.success() && !offline.exists());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("sg backup"), "{refused:?}");
+    site.signal(libc::SIGTERM);
+    assert!(site.wait_for_end().await.success());
+    ok(site.servegitd(&create));
+    assert_eq!(mode(&offline), 0o600);
+
+    for archive in [&online, &offline] {
+        ok(site.servegitd(&["backup", "verify", "--archive", archive.to_str().unwrap()]));
+        let whole = std::fs::read(archive).unwrap();
+        let manifest = whole.windows(14).rposition(|w| w == b"manifest.json\0").unwrap();
+        for (n, end) in [512, whole.len() / 2, manifest, manifest + 512].into_iter().enumerate() {
+            let cut = site.path(&format!("cut{n}.tar"));
+            std::fs::write(&cut, &whole[..end]).unwrap();
+            let target = archive.with_extension(n.to_string());
+            let restore = ["backup", "restore", "--archive", cut.to_str().unwrap(), "--target-dir", target.to_str().unwrap()];
+            assert!(!site.servegitd(&restore).status.success(), "cut at {end} of {}", whole.len());
+        }
+    }
 }
