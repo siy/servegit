@@ -61,13 +61,13 @@ struct Server {
 }
 
 impl Server {
-    /// Returns status and text of the answer; an error means that the server cannot be reached.
+    /// Returns status and text of the answer; an error means that the server was not reached or did not get it all.
     fn post(&self, path: &str, body: &impl Serialize, limit: Duration) -> Result<(u16, String), String> {
         let send = || {
             let to = self.http.post(format!("{}/api/v1/jobs/{path}", self.url));
             let answer = to.bearer_auth(&self.token).json(body).timeout(limit).send()?;
             let status = answer.status();
-            if status.is_server_error() {
+            if status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT {
                 answer.error_for_status_ref()?;
             }
             Ok((status.as_u16(), answer.text()?))

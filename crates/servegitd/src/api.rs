@@ -4,7 +4,7 @@ use crate::service::{AppState, AuthContext, IdempotencyCheck};
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
     http::{HeaderMap, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -106,9 +106,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/repos/{org}/{repo}/jobs/{id}/log", get(get_job_log))
         // Events
         .route("/api/v1/events", get(events_handler))
-        .layer(middleware::from_fn_with_state(state.clone(), refuse_strangers))
-        .route("/healthz", get(healthz))
         .layer(middleware::from_fn_with_state(state.clone(), hold_gate))
+        // Before the gate, so that a body which does not arrive holds up neither a backup nor the server's end.
+        .layer(middleware::from_fn(read_body))
+        .layer(middleware::from_fn_with_state(state.clone(), refuse_strangers))
+        .route("/healthz", get(healthz).layer(middleware::from_fn_with_state(state.clone(), hold_gate)))
         // Outside of the gate, which it takes for writing itself.
         .route("/api/v1/backup", post(backup))
         .with_state(state)
@@ -119,6 +121,21 @@ const MAX_REPORT_BYTES: usize = 32 * 1024 * 1024;
 
 /// How long a request waits for a snapshot to end before it is refused.
 const GATE_WAIT: Duration = Duration::from_secs(10);
+
+/// How long the body of a request may take to arrive.
+const BODY_WAIT: Duration = Duration::from_secs(60);
+
+async fn read_body(request: Request, next: Next) -> Response {
+    let (parts, body) = request.into_parts();
+    let mut whole = Request::new(body);
+    // The largest that any route takes. Each looks at its own limit after this.
+    DefaultBodyLimit::max(MAX_REPORT_BYTES).apply(&mut whole);
+    match tokio::time::timeout(BODY_WAIT, Bytes::from_request(whole, &())).await {
+        Ok(Ok(body)) => next.run(Request::from_parts(parts, Body::from(body))).await,
+        Ok(Err(refusal)) => refusal.into_response(),
+        Err(_) => AppError::request_timeout("the body of the request did not arrive within 60 seconds").into_response(),
+    }
+}
 
 /// Refuse new work while the server is stopping or taking a snapshot.
 async fn hold_gate(State(state): State<AppState>, req: Request, next: Next) -> Response {

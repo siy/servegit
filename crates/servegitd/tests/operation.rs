@@ -1130,6 +1130,30 @@ async fn a_stranger_is_refused_before_the_body_is_read() {
     assert_eq!(reqwest::get(health).await.unwrap().status(), 200);
 }
 
+/// A caller that went away in the middle of its request holds up neither a backup nor the server's end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_that_does_not_arrive_holds_nothing_up_and_is_given_up_after_a_minute() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let site = Site::start("").await;
+    let address = site.http.trim_start_matches("http://").trim_end_matches("/api/v1");
+    let mut caller = tokio::net::TcpStream::connect(address).await.unwrap();
+    let head = format!(
+        "POST /api/v1/repos HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{{\"name\"",
+        site.token
+    );
+    caller.write_all(head.as_bytes()).await.unwrap();
+    let start = Instant::now();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    site.save(&site.path("saved.tar")).await;
+    assert!(start.elapsed() < Duration::from_secs(8), "the backup waited for it");
+
+    let mut answer = [0; 1024];
+    let read = tokio::time::timeout(Duration::from_secs(80), caller.read(&mut answer)).await.expect("no answer").unwrap();
+    let answer = String::from_utf8_lossy(&answer[..read]).to_string();
+    assert!(answer.starts_with("HTTP/1.1 408") && answer.contains("request_timeout"), "{answer}");
+    assert!(start.elapsed() > Duration::from_secs(55), "given up too early");
+}
+
 /// A lost laptop costs one key, and leaving a repository one role. Neither lives on in a connection that is open.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_removed_key_and_a_removed_member_are_out_at_once() {

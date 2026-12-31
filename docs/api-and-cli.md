@@ -26,6 +26,7 @@ All HTTP errors return:
 | `invalid_input` | 400 | `2` |
 | `unauthenticated` / `forbidden` | 401 / 403 | `3` |
 | `not_found` | 404 | `4` |
+| `request_timeout` (the body did not arrive within 60 seconds) | 408 | `1` |
 | `conflict` / `idempotency_key_conflict` / `idempotency_in_progress` | 409 | `5` |
 | `quota_exceeded` | 429 | `6` |
 | `git_error` / `internal` | 500 | `1` |

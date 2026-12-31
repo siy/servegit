@@ -8,6 +8,7 @@ pub enum ErrorCode {
     Unauthenticated,
     Forbidden,
     NotFound,
+    RequestTimeout,
     Conflict,
     IdempotencyKeyConflict,
     IdempotencyInProgress,
@@ -23,6 +24,7 @@ impl ErrorCode {
             Self::Unauthenticated => 401,
             Self::Forbidden => 403,
             Self::NotFound => 404,
+            Self::RequestTimeout => 408,
             Self::Conflict | Self::IdempotencyKeyConflict | Self::IdempotencyInProgress => 409,
             Self::QuotaExceeded => 429,
             Self::GitError | Self::Internal => 500,
@@ -37,7 +39,7 @@ impl ErrorCode {
             Self::NotFound => 4,
             Self::Conflict | Self::IdempotencyKeyConflict | Self::IdempotencyInProgress => 5,
             Self::QuotaExceeded => 6,
-            Self::GitError | Self::Internal => 1,
+            Self::RequestTimeout | Self::GitError | Self::Internal => 1,
         }
     }
 }

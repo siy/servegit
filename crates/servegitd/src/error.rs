@@ -59,6 +59,10 @@ impl AppError {
         Self::new(ErrorCode::GitError, msg)
     }
 
+    pub fn request_timeout(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::RequestTimeout, msg)
+    }
+
     pub fn internal(msg: impl Into<String>) -> Self {
         Self::new(ErrorCode::Internal, msg)
     }

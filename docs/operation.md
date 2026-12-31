@@ -227,7 +227,7 @@ runuser -u servegit -- servegitd --config /etc/servegit.toml backup create --out
 
 An archive has the database, all repositories and the SSH host key as they were at one moment. New work waits until that
 moment is taken, not until the archive is written. If running work does not end within 10 seconds, the backup says so:
-try it again. **Whoever has the archive can pretend to be your server**, so keep it like a key. Not in it: the
+try it again. A request whose body has not arrived holds nothing up; after 60 seconds it is answered with `408`. **Whoever has the archive can pretend to be your server**, so keep it like a key. Not in it: the
 configuration file and the logs of builds.
 
 `verify` needs the space of the whole archive, unpacked. An archive that was cut off is refused.
