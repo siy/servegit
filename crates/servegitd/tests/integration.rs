@@ -2190,3 +2190,27 @@ async fn database_objects_and_refs_are_forced_to_the_disk() {
         assert!(trace.contains("hardware-flush"), "{args:?}: {trace}");
     }
 }
+
+/// Killed after a new head was written down and before its group ended: what was built is not what the PR is now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_of_an_older_head_does_not_land() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    let bare = h.server.state.repo_path("default", "demo");
+    let before = rev(&bare, "refs/heads/main");
+    let pr = h.ready_pr(&a, &b, "work").await;
+    let build = h.claim("demo", &runner).await;
+    let changed = a.commit("work.txt", "something else\n");
+    assert!(a.git(&["push", "-q", bare.to_str().unwrap(), "work"]));
+    assert!(git_in(&bare, &["update-ref", &format!("refs/pull/{pr}/head"), &changed], None).status.success());
+    h.sql(&format!("UPDATE pull_requests SET head_oid = '{changed}' WHERE number = {pr}"));
+    assert_eq!(h.approve(&b, pr).await, StatusCode::OK);
+    h.report("demo", &runner, build, &[], &[]).await;
+    assert_eq!(rev(&bare, "refs/heads/main"), before);
+    assert_eq!(h.pr(pr).state, PrState::Open);
+
+    let built = h.build("demo", &runner, &[], &[]).await;
+    assert_eq!(rev(&bare, "refs/heads/main"), built.head_oid);
+    assert_eq!(rev(&bare, "main:work.txt"), rev(&bare, &format!("{changed}:work.txt")));
+}
