@@ -399,6 +399,9 @@ enum JobCmd {
     Cancel {
         id: i64,
     },
+    /// Wait until a job has ended: 0 if it passed, 1 if not
+    ///
+    /// A restart of the server does not end it; after 30 minutes without the server it ends with 7.
     Wait {
         id: i64,
         #[arg(long, default_value_t = 2)]
@@ -1503,7 +1506,7 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                         )
                         .await?;
                     print_output(cli.json, &issue, || {
-                        format!("Created issue #{}: {}", issue.number, issue.title)
+                        format!("Created issue #{}: {}", issue.number, one_line(&issue.title))
                     });
                 }
                 IssueCmd::List {
@@ -1533,7 +1536,7 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                             .map(|i| {
                                 format!(
                                     "#{} [{:?}] {} (assignee={:?}, blocked_by={:?})",
-                                    i.number, i.state, i.title, i.assignee, i.blocked_by
+                                    i.number, i.state, one_line(&i.title), i.assignee, i.blocked_by
                                 )
                             })
                             .collect::<Vec<_>>()
@@ -1567,7 +1570,7 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                     let change = UpdateIssueRequest { title, body, state, labels, blocked_by, meta: None };
                     let path = format!("/api/v1/repos/{org}/{name}/issues/{number}");
                     let issue: Issue = client.send(Method::PATCH, &path, Some(&change)).await?;
-                    print_output(cli.json, &issue, || format!("Changed issue #{}: {}", issue.number, issue.title));
+                    print_output(cli.json, &issue, || format!("Changed issue #{}: {}", issue.number, one_line(&issue.title)));
                 }
                 IssueCmd::Close { number } => {
                     let issue: Issue = client
@@ -1736,24 +1739,11 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                     });
                 }
                 JobCmd::Wait { id, poll_secs } => {
-                    loop {
-                        let job: Job = client
-                            .send(
-                                Method::GET,
-                                &format!("/api/v1/repos/{org}/{name}/jobs/{id}"),
-                                None::<&()>,
-                            )
-                            .await?;
-                        if job.state.is_terminal() {
-                            print_output(cli.json, &job, || {
-                                format!("Job #{} finished: {:?}{}", job.id, job.state, why(&job))
-                            });
-                            if job.state != JobState::Passed {
-                                std::process::exit(1);
-                            }
-                            break;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_secs(poll_secs.max(1))).await;
+                    let poll = std::time::Duration::from_secs(poll_secs.max(1));
+                    let job = watch::job_wait(&client, (org, name), id, poll).await?;
+                    print_output(cli.json, &job, || format!("Job #{} finished: {:?}{}", job.id, job.state, why(&job)));
+                    if job.state != JobState::Passed {
+                        std::process::exit(1);
                     }
                 }
             }

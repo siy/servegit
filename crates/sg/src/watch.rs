@@ -80,13 +80,20 @@ impl Tail {
         }
     }
 
+    /// For a wait without the event stream: here the answer itself shows that the server is there.
+    async fn ask_only<T: DeserializeOwned>(&mut self, path: &str) -> Result<T, CliErr> {
+        let answer = self.ask(path).await?;
+        (self.heard, self.told) = (Instant::now(), false);
+        Ok(answer)
+    }
+
     /// An error if another try is in vain: the answer will not change, or it has gone on for too long.
     fn hope(&self, fault: CliErr) -> Result<(), CliErr> {
         if !fault.passing {
             return Err(fault);
         }
         if self.heard.elapsed() >= AWAY {
-            let message = format!("gave up: no event stream from the server for {} minutes; {}", AWAY.as_secs() / 60, fault.message);
+            let message = format!("gave up after {} minutes without the server; {}", AWAY.as_secs() / 60, fault.message);
             return Err(CliErr { exit_code: LOST, ..CliErr::generic(message) });
         }
         Ok(())
@@ -138,11 +145,11 @@ impl Tail {
                     (self.stream, self.buf) = (None, Vec::new());
                     if end.is_err_and(|e| e.is_timeout()) {
                         let silent = SILENCE.as_secs();
-                        let why = format!("it was silent for {silent} s: a proxy holds it back, or the server is older than this sg");
+                        let why = format!("the event stream was silent for {silent} s: a proxy holds it back, or the server is older than this sg");
                         self.pause(CliErr::no_answer(why)).await?;
                     } else {
                         // Nothing to speak of, if the server is there again after the pause.
-                        self.hope(CliErr::no_answer("it breaks off"))?;
+                        self.hope(CliErr::no_answer("the event stream breaks off"))?;
                         tokio::time::sleep(PAUSE).await;
                     }
                     return Ok(Next::Quiet);
@@ -223,6 +230,19 @@ pub async fn pr_wait(client: &Client, repo: (String, String), number: i64, json:
     Ok(())
 }
 
+/// The job when it has ended.
+pub async fn job_wait(client: &Client, repo: (String, String), id: i64, poll: Duration) -> Result<Job, CliErr> {
+    let mut tail = Tail::start(client, repo, Some(0)).await?;
+    let path = format!("jobs/{id}");
+    // A fault of the first request ends the command: the address may be wrong.
+    let mut job: Job = tail.client.send(Method::GET, &format!("/api/v1/repos/{}/{path}", tail.repo), None::<&()>).await?;
+    while !job.state.is_terminal() {
+        tokio::time::sleep(poll).await;
+        job = tail.ask_only(&path).await?;
+    }
+    Ok(job)
+}
+
 /// Who the caller is, and what is known to be theirs or not. Each PR and job is asked for once.
 struct Mine {
     name: String,
@@ -261,7 +281,12 @@ pub async fn watch(client: &Client, repo: (String, String), since: Option<i64>, 
     let me: WhoAmI = tail.client.send(Method::GET, "/api/v1/principals/me", None::<&()>).await?;
     let mut mine = Mine { name: me.principal.name, pulls: HashMap::new(), jobs: HashMap::new() };
     loop {
-        let read_on = match tail.next().await? {
+        let next = tail.next().await?;
+        if let Next::Gone(_) = next {
+            // The restored server gives the same numbers again, to other things.
+            (mine.pulls, mine.jobs) = (HashMap::new(), HashMap::new());
+        }
+        let read_on = match next {
             Next::Quiet => true,
             Next::Gone(seq) if json => say(format_args!("{}", json!({ "seq": tail.seq, "gone": seq }))),
             Next::Gone(seq) => say(format_args!(
@@ -355,7 +380,7 @@ mod tests {
         tail.heard = long_ago();
         let end = tokio::time::timeout(Duration::from_secs(1), tail.ask::<Value>("pulls/7")).await;
         let end = end.expect("it waits on").expect_err("no fault");
-        assert_eq!(end.message, "gave up: no event stream from the server for 30 minutes; HTTP 502: ");
+        assert_eq!(end.message, "gave up after 30 minutes without the server; HTTP 502: ");
         assert_eq!(end.exit_code, LOST);
     }
 
@@ -374,6 +399,16 @@ mod tests {
         tail.heard = long_ago();
         let end = tail.next().await.err().map(|e| (e.exit_code, e.message)).expect("it waits on");
         assert!(end.0 == LOST && end.1.contains("silent for 90 s: a proxy holds it back"), "{end:?}");
+    }
+
+    /// A job may run for longer than that.
+    #[tokio::test]
+    async fn without_the_event_stream_every_answer_counts() {
+        let client = server(&[("200 OK", "1"), ("502 Bad Gateway", ""), ("404 Not Found", "")]).await;
+        let mut tail = Tail::start(&client, ("o".into(), "r".into()), None).await.ok().unwrap();
+        tail.heard = long_ago();
+        assert_eq!(tail.ask_only::<Value>("jobs/7").await.ok(), Some(json!(1)));
+        assert_eq!(tail.ask_only::<Value>("jobs/7").await.expect_err("no fault").message, "HTTP 404: ");
     }
 
     fn long_ago() -> Instant {

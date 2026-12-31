@@ -2700,3 +2700,50 @@ async fn a_followed_stream_gives_a_sign_of_life_though_only_others_have_events()
     let after = start.elapsed().as_secs();
     assert!((18..30).contains(&after), "after {after} s");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_server_gives_numbers_again_and_a_running_watch_tells_what_is_mine_now() {
+    let mut site = Site::start("").await;
+    let first = ok(site.git(&["rev-parse", "HEAD"]));
+    let me = site.token.clone();
+    site.call(Method::POST, "/principals", json!({"name": "other", "kind": "agent"})).await;
+    site.call(Method::PUT, "/repos/default/app/members/other", json!({"role": "write"})).await;
+    let other = json!({"name": "t", "scopes": ["repo:write"]});
+    let other = site.call(Method::POST, "/principals/other/tokens", other).await["token"].as_str().unwrap().to_string();
+    let (data, saved) = (site.path("data"), site.path("saved"));
+    let copy = |from: &Path, to: &Path| ok(Command::new("cp").arg("-a").args([from, to]).output().unwrap());
+
+    site.signal(libc::SIGTERM);
+    site.daemon.wait().unwrap();
+    copy(&data, &saved);
+    site.daemon = Site::spawn(site.dir.path());
+    site.wait_until_up().await;
+    let watcher = site.waiting(&me, &["watch", "--mine"]).await;
+    let theirs = site.strange_pull(&other, "theirs", &first, &[("f", "")], None).await;
+    let commit = ok(site.git(&["rev-parse", "HEAD"]));
+    let job = site.call(Method::POST, "/repos/default/app/trials", json!({"commit_oid": commit})).await["id"].clone();
+    watcher.until(&format!("job {job} job.created")).await;
+    assert!(!watcher.said().contains(" PR "), "{}", watcher.said());
+
+    // A job that is waited for outlives a server that is away.
+    let mut wait = site.waiting(&me, &["job", "wait", &job.to_string()]).await;
+    site.signal(libc::SIGKILL);
+    site.daemon.wait().unwrap();
+    wait.until("the server does not answer, trying again\n").await;
+    site.daemon = Site::spawn(site.dir.path());
+    site.wait_until_up().await;
+    site.call(Method::POST, &format!("/repos/default/app/jobs/{job}/cancel"), json!({})).await;
+    let (code, said) = wait.end().await;
+    assert!(code == 1 && said.ends_with(&format!("Job #{job} finished: Cancelled\n")), "{code} {said}");
+
+    site.signal(libc::SIGKILL);
+    site.daemon.wait().unwrap();
+    std::fs::remove_dir_all(&data).unwrap();
+    copy(&saved, &data);
+    site.daemon = Site::spawn(site.dir.path());
+    site.wait_until_up().await;
+    watcher.until("going on from now").await;
+    let mine = site.strange_pull(&me, "mine", &first, &[("f", "")], None).await;
+    assert_eq!(mine, theirs);
+    watcher.until(&format!(" PR {mine} pr.created")).await;
+}
