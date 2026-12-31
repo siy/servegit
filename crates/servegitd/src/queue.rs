@@ -642,11 +642,6 @@ impl AppState {
 
         let mut max_size = max_size;
         for entry in entries {
-            // A member of a red group brings its own, halved, limit along.
-            let own = entry.group_max.map_or(max_size, |m| (m.max(1) as usize).min(max_size));
-            if !selected.is_empty() && own <= selected.len() {
-                continue;
-            }
             if selected.len() >= max_size {
                 break;
             }
@@ -669,7 +664,9 @@ impl AppState {
                 chain.push(num);
                 cur = parent_of.get(&num).copied().flatten();
             }
-            if !valid {
+            // A member of a red group brings its own, smaller, limit along, also when only its child asks for it.
+            let own = chain.iter().filter_map(|n| by_pr[n].group_max).map(|m| m.max(1) as usize).fold(max_size, usize::min);
+            if !valid || (!selected.is_empty() && own <= selected.len()) {
                 continue;
             }
             chain.reverse();

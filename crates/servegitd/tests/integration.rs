@@ -2149,6 +2149,23 @@ async fn a_pr_that_a_compiler_error_names_is_built_alone_before_it_is_judged() {
     assert_eq!((h.pr(innocent).state, h.pr(other).state, h.pr(culprit).state), (PrState::Merged, PrState::Merged, PrState::Open), "{built:?}");
 }
 
+/// Its child asks for it: that does not bring it back into the group it was taken out of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pr_to_be_built_alone_is_not_drawn_in_again_by_its_child() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    h.configure(|c| c.queue.paused = true).await;
+    let first = h.ready_pr(&a, &b, "first").await;
+    let (broken, child) = h.stack(&a, &b).await;
+    h.enqueue(&a, broken).await;
+    h.enqueue(&b, child).await;
+    h.configure(|c| c.queue.paused = false).await;
+    let error = |prs: &[i64]| if prs.contains(&broken) { (vec!["parent.txt:1: no such function"], vec![]) } else { (vec![], vec![]) };
+    let built = h.build_all(&runner, error).await;
+    assert_eq!((h.pr(first).state, h.pr(broken).state, h.pr(child).state), (PrState::Merged, PrState::Open, PrState::Open), "{built:?}");
+}
+
 /// What cannot be put together because of one PR is that PR's matter.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_pr_that_git_cannot_take_does_not_stop_the_others() {
