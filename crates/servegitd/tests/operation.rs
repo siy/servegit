@@ -5,6 +5,7 @@ mod common;
 use reqwest::Method;
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -546,6 +547,60 @@ impl Site {
         site.wait_until_up().await;
         site
     }
+}
+
+impl Site {
+    /// The next landing kills the server: `moved` says whether `main` has moved by then or not.
+    fn kill_at_landing(&self, moved: bool) {
+        let git = ok(Command::new("sh").args(["-c", "command -v git"]).output().unwrap());
+        let (file, input) = (self.path("bin/git"), self.path("input"));
+        let (input, first) = (input.display(), if moved { format!("{git} \"$@\" < $in; ") } else { String::new() });
+        std::fs::write(
+            &file,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *\" update-ref \"*) ;; *) exec {git} \"$@\";; esac\nin={input}.$$; cat > $in\n\
+                 if grep -aq refs/heads/main $in; then {first}kill -9 $PPID; exit 1; fi\nexec {git} \"$@\" < $in\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// Between the intent of a landing and its record are a few milliseconds: kills at random moments do not show them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_landing_cut_off_by_a_kill_is_recorded_if_main_moved_and_done_again_if_not() {
+    let mut site = Site::start(QUICK).await;
+    let reviewer = site.open_the_row().await;
+    let _runner = site.runner("r1");
+    let main = |site: &Site| ok(Command::new("git").arg("--git-dir").arg(site.repo()).args(["rev-parse", "main"]).output().unwrap());
+    for moved in [true, false] {
+        let before = main(&site);
+        site.kill_at_landing(moved);
+        let number = site.send_into_row(&reviewer, &format!("moved-{moved}")).await;
+        assert_eq!(site.wait_for_end().await.signal(), Some(libc::SIGKILL));
+        let at_the_kill = main(&site);
+        assert_eq!(at_the_kill != before, moved);
+
+        std::fs::remove_file(site.path("bin/git")).unwrap();
+        site.daemon = Site::spawn(site.dir.path());
+        site.wait_until_up().await;
+        site.wait_until_merged(number).await;
+        let pull = site.call(Method::GET, &format!("/repos/default/app/pulls/{number}"), json!({})).await;
+        assert_eq!(pull["merged_commit_oid"], main(&site), "{pull}");
+        if moved {
+            assert_eq!(main(&site), at_the_kill, "landed twice");
+        }
+    }
+}
+
+/// `scripts/kill.py` kills the server at random moments under load and looks from outside at what must hold; its head says how to run it longer.
+#[test]
+fn twenty_kills_lose_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/kill.py");
+    let out = Command::new("python3").arg("-B").arg(script).arg(DAEMON).arg(dir.path().join("kill")).args(["20", "1"]).output().unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
