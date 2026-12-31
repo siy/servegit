@@ -147,7 +147,7 @@ pub fn install(folder: Option<PathBuf>, places: u16, memory: u16, command: &[Str
 struct Found {
     users: BTreeSet<String>,
     present: BTreeSet<String>,
-    /// At work, and started with the machine.
+    /// At work, and started with the machine. One that is only one of both may still have a build.
     up: BTreeSet<String>,
     /// Its access was changed after its start.
     stale: BTreeSet<String>,
@@ -168,7 +168,7 @@ enum Step {
 fn install_steps(found: &Found, places: u16, new_files: bool) -> Vec<Step> {
     let wanted: Vec<u16> = (1..=places).collect();
     let is_wanted = |name: &String| wanted.iter().any(|number| place(*number) == *name);
-    let to_end = |name: &&String| new_files || !is_wanted(name) || found.stale.contains(*name);
+    let to_end = |name: &&String| new_files || !is_wanted(name) || !found.up.contains(*name) || found.stale.contains(*name);
     let ending: Vec<String> = found.present.iter().filter(to_end).cloned().collect();
     let new_users = wanted.iter().map(|number| user(*number)).filter(|name| !found.users.contains(name));
     let old_users = found.users.iter().filter(|name| !is_wanted(&place_of(name))).cloned();
@@ -262,8 +262,11 @@ impl Access {
 
     fn write(&self) -> Result<(), CliErr> {
         let new = Path::new(NEW_ACCESS);
-        gone(new)?;
-        std::fs::DirBuilder::new().mode(0o700).create(new).map_err(|e| at(ACCESS, e))?;
+        // It is there already when an `install` was killed, and then it may hold what is of somebody else, see below.
+        for name in FILES {
+            gone(&new.join(name))?;
+        }
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(new).map_err(|e| at(NEW_ACCESS, e))?;
         for (name, text) in &self.0 {
             let made = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(new.join(name));
             made.and_then(|mut file| file.write_all(text)).map_err(|e| at(name, e))?;
@@ -635,11 +638,11 @@ mod tests {
     }
 
     #[test]
-    fn a_place_that_is_down_starts_and_one_with_an_old_access_starts_again() {
+    fn a_place_that_is_not_as_it_should_be_or_has_an_old_access_ends_its_build_before_it_starts() {
         let mut found = at_work(&[1, 2, 3]);
         found.up.remove(&place(1));
         found.stale.insert(place(3));
         let steps = install_steps(&found, 3, false);
-        assert_eq!(steps, [Step::End(vec![place(3)]), Step::Files, Step::Start(place(1)), Step::Start(place(3))]);
+        assert_eq!(steps, [Step::End(vec![place(1), place(3)]), Step::Files, Step::Start(place(1)), Step::Start(place(3))]);
     }
 }
