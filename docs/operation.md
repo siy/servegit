@@ -277,9 +277,10 @@ half-received pushes that git left behind, and completes or drops the landing th
 
 - **It refuses to start while a git process still works on its repositories.** Those end by themselves in moments. Let
   the service manager start it again (`Restart=always` above).
-- **A call without an answer.** After a kill it may have been done: look before you repeat it. An `Idempotency-Key`
-  (`sg --idempotency-key`) keeps a call from being done twice while the server runs, not across a kill: the work and
-  its answer are written one after the other. Repeating a push or an enqueue does no harm in any case.
+- **A call without an answer.** After a kill it may have been done: look before you repeat it. Repeated with the same
+  `Idempotency-Key` (`sg --idempotency-key`) it is not done again: you get the kept answer, or `409` if the server ended
+  before it had one. Then look, and if nothing was done, repeat it with a new key. This holds for `idempotency_ttl_secs`.
+  Repeating a push or an enqueue does no harm in any case.
 - A runner goes on with its build and reports when the server is back. A lease that ended meanwhile gives the job to
   another runner.
 

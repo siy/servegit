@@ -3,7 +3,7 @@
 ## Authentication & Authorization
 
 - **Header**: `Authorization: Bearer <token>`
-- **Idempotency**: Mutating endpoints accept `Idempotency-Key: <key>`. Replaying the same key with the same `(method, path+query, body)` replays the stored response; reusing the same key with a different request returns `409 Conflict` (`idempotency_key_conflict`). Concurrent in-flight duplicates return `409` (`idempotency_in_progress`). A token is never kept: repeating the request that made one returns `409` (`conflict`); revoke that token and make another one. A kill of the server ends this: look [before you repeat](operation.md#after-a-crash).
+- **Idempotency**: Mutating endpoints accept `Idempotency-Key: <key>`. Replaying the same key with the same `(method, path+query, body)` replays the stored response; reusing the same key with a different request returns `409 Conflict` (`idempotency_key_conflict`). Concurrent in-flight duplicates return `409` (`idempotency_in_progress`). A token is never kept: repeating the request that made one returns `409` (`conflict`); revoke that token and make another one. If the server was killed before it answered, the same key returns `409` (`conflict`): the call may have been done, so [look before you repeat it](operation.md#after-a-crash) with a new key.
 - **Token scopes**: `repo:read`, `repo:write`, `ci:worker`, `admin`. `branch:land` is still accepted and opens no more than `repo:read`.
 - **Repo roles**: `read`, `ci_worker`, `write`, `land` (`write`, and may name flaky tests), `admin`. Effective permission is the intersection of token scopes and repo role.
 

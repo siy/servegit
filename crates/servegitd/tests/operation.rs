@@ -1582,6 +1582,51 @@ async fn a_server_from_a_backup_leaves_a_newer_mirror_alone_until_an_admin_says_
     same_within(&restored, 40).await;
 }
 
+/// Work and answer are two transactions, so after a kill nobody knows whether the call was done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_cut_off_by_a_kill_is_not_done_again_under_its_key() {
+    let mut site = Site::start("").await;
+    ok(site.push("HEAD:refs/heads/topic"));
+    let http = site.http.clone();
+    let post = |path: &str, key: &str, body: Value| {
+        let request = reqwest::Client::new().post(format!("{http}/repos/default/app/{path}")).bearer_auth(&site.token);
+        let request = request.header("Idempotency-Key", key).json(&body);
+        async move {
+            let resp = request.send().await?;
+            Ok::<_, reqwest::Error>((resp.status().as_u16(), resp.json::<Value>().await?))
+        }
+    };
+    let issue = json!({"title": "once"});
+    assert_eq!(post("issues", "done", issue.clone()).await.unwrap().0, 201);
+
+    site.slow_ref_updates(60);
+    let hanging = tokio::spawn(post("pulls", "cut", new_pull("topic")));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (status, said) = post("pulls", "cut", new_pull("topic")).await.unwrap();
+    assert_eq!((status, &said["error"]["code"]), (409, &json!("idempotency_in_progress")));
+    site.signal(libc::SIGKILL);
+    ok(Command::new("pkill").args(["-9", "-f"]).arg(site.repo()).output().unwrap());
+    assert!(hanging.await.unwrap().is_err());
+    assert_eq!(site.daemon.wait().unwrap().signal(), Some(libc::SIGKILL));
+    std::fs::remove_file(site.path("bin/git")).unwrap();
+    // As if the kill had come between the issue and its answer.
+    let db = rusqlite::Connection::open(site.path("data/servegit.db")).unwrap();
+    let undo = "UPDATE idempotency_keys SET state = 'in_progress', status_code = NULL, response_body = NULL WHERE key = 'done'";
+    assert_eq!(db.execute(undo, []).unwrap(), 1);
+    drop(db);
+
+    site.daemon = Site::spawn(site.dir.path());
+    site.wait_until_up().await;
+    for (path, key, body) in [("issues", "done", issue.clone()), ("pulls", "cut", new_pull("topic"))] {
+        let (status, said) = post(path, key, body).await.unwrap();
+        assert_eq!((status, &said["error"]["code"]), (409, &json!("conflict")), "{said}");
+        assert!(said["error"]["message"].as_str().unwrap().contains("new Idempotency-Key"), "{said}");
+    }
+    let issues = site.call(Method::GET, "/repos/default/app/issues", json!({})).await;
+    assert_eq!(issues.to_string().matches("\"once\"").count(), 1, "{issues}");
+    assert_eq!(post("issues", "again", issue).await.unwrap().0, 201);
+}
+
 /// What a killed push or repack leaves can be as large as all it was sent, and git never removes it by itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_removes_what_killed_git_processes_left() {
