@@ -143,7 +143,7 @@ docker run --rm --init --name "$name" --user "$(id -u):$(id -g)" \
     debian:bookworm-slim sh ci/build.sh &
 wait $!
 code=$?
-[ $code = 125 ] && exit 75                  # docker itself failed: another runner takes the job
+[ $code = 125 ] && exit 75                  # docker itself failed: try again, 3 times at most
 exit $code
 ```
 
@@ -170,18 +170,27 @@ sg runner add queue1 /etc/servegit-queue --for queue -R default/demo
 The server holds to this whatever the runner asks for, and only the build of a queue stage moves `main`: a green trial,
 even of the very same commit, does not stand in for it.
 
-## When the machine is at fault
+## When there is no verdict
 
-A job goes back into the row if the runner cannot fetch or check out, if its disk is full, or if the command ends with exit
-code 75. After `default_max_attempts` such attempts it is red, and in the merge queue it costs the pull request its place. So that one broken machine does
-not use up all attempts, a runner takes no job for 10 seconds after a fault, for twice as long after each more in a
-row, up to 5 minutes, and none before git can read the repository again. It says so in its output.
+**The runner's own fault:** it does not reach git, its disk is full, its folder cannot be used, or it is stopped. The job
+goes back into the row, and none of its tries is used up, however often it happens. In the merge queue the pull requests
+wait; `sg queue status` has a line for each group with the last error. So that a machine at fault does not take each job
+away from the others, the runner takes none for 10 seconds, for twice as long after each more fault in a row, up to 5
+minutes, and none before git can read the repository again. It says so in its output.
+
+**A try is used up** when the build ends with exit code 75, its word for "not the commit, the machine"; when the runner
+dies in the middle of a build, because it may be the build that takes the machine down; and when git answers but the
+commit cannot be fetched or checked out. Then the runner goes on at once. After `default_max_attempts` such tries (3) the
+job is red, and in the merge queue it costs the pull request its place.
+
+If the server does not let the runner in (401: its login is disabled, its token withdrawn), the runner says so once and
+asks once a minute, without end.
 
 ## Ending a runner
 
 | | the present job | exit code |
 |---|---|---|
-| `SIGTERM`, `SIGINT` | the build is stopped, the job goes to another runner; it counts as one of its attempts | 0 |
+| `SIGTERM`, `SIGINT` | the build is stopped, the job goes back into the row; no try is used up | 0 |
 | `SIGUSR1` | ends with its verdict | 0 |
 | `--until 2030-01-31T18:00` | ends with its verdict | 0 |
 
@@ -193,6 +202,6 @@ systemctl kill --kill-whom=main --signal=USR1 servegit-runner@1
 ```
 
 systemd does not start it again after that, because of `Restart=on-failure`. A runner that is killed (`SIGKILL`, power)
-leaves no process behind, and its job goes to another one when its lease ends.
+leaves no process behind, and its job goes to another one when its lease ends; that uses up a try.
 
 To take a machine away for good: `sg principal disable builder1`. Its tokens and its key are void at once.

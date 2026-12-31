@@ -80,7 +80,7 @@ No call and no push moves a protected branch: only the merge queue does. The fir
 - `POST /api/v1/repos/{org}/{repo}/jobs/{id}/cancel` *(requester or admin)*
 - `POST /api/v1/jobs/claim` *(`ci:worker`)* — returns `200 ClaimedJob` or `204 No Content`.
 - `POST /api/v1/jobs/{id}/heartbeat` *(`ci:worker`)* — returns `{ "cancelled": bool, "lease_expires_at": i64 }`.
-- `POST /api/v1/jobs/{id}/report` *(`ci:worker`)* — `{ "worker_id", "lease_token", "outcome": "completed"|"infra_error"|"cancelled", "summary", "first_error", "variant_results": [...] }`. If the job was cancelled meanwhile, any report ends it, and the answer has the state `cancelled`.
+- `POST /api/v1/jobs/{id}/report` *(`ci:worker`)* — `{ "worker_id", "lease_token", "outcome": "completed"|"infra_error"|"cancelled", "summary", "first_error", "variant_results": [...] }`. `infra_error` is a fault of the runner itself: the job waits for another and no attempt is used up. `completed` with `"infra_error": true` in a variant is a build without a verdict: it counts as an attempt. If the job was cancelled meanwhile, any report ends it, and the answer has the state `cancelled`.
 
 ### Per-Repo Issues
 - `POST /api/v1/repos/{org}/{repo}/issues` *(write)*

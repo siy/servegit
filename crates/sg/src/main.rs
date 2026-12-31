@@ -391,7 +391,7 @@ enum RunnerCmd {
     ///
     /// COMMAND runs in a new working copy of the commit. Its end is the verdict:
     ///   0      green
-    ///   75     the machine is at fault, not the commit: the job goes to another runner
+    ///   75     the machine is at fault, not the commit: another try, 3 at most (the setting default_max_attempts)
     ///   other  red, and so is a build that passes the time limit
     /// Its environment is PATH, HOME, LANG, SERVEGIT_JOB, SERVEGIT_KIND, SERVEGIT_PROFILE, SERVEGIT_BASE, SERVEGIT_COMMIT,
     /// SERVEGIT_FAILED_TESTS and with --cache SERVEGIT_CACHE, nothing else. With --build-user HOME is an empty folder, new
@@ -402,7 +402,7 @@ enum RunnerCmd {
     /// --build-user or --command-isolates has to be said. Git goes over ssh with the key of the runner and no other;
     /// $GIT_SSH_COMMAND may say more about how.
     ///
-    /// SIGTERM ends the present build without a verdict, and its job goes to another runner. SIGUSR1, and the moment
+    /// SIGTERM ends the present build without a verdict, and its job goes back into the row. SIGUSR1, and the moment
     /// --until, let the present job end with its verdict and take no new one. All three end the runner with exit code 0.
     ///
     /// A runner builds one job at a time; start as many as the machine can bear, each with a --work of its own.
