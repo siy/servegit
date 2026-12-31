@@ -23,6 +23,11 @@ RestartSec=2
 while HTTP is served. HTTP is not encrypted, and tokens travel in it: leave it on the loopback address, or put a proxy
 with TLS or a private network in front.
 
+**A newer version.** Stop the server, take a [backup](#backup), put the new programs in place, start it. The first start
+brings the database up to date; there is no way back but the backup. Coming from 0.1.0: branches that were there belong to
+the admins until one [hands them over](#first-content), and a runner of the merge queue needs a new token, one with the
+kind `queue_stage`.
+
 ## First content
 
 Nobody can push to `main`, so a repository gets its first one from a bare repository on this machine, while the server is

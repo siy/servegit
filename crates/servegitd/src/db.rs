@@ -346,6 +346,7 @@ impl Db {
         add_column(&conn, "principals", "disabled_at", "INTEGER")?;
         add_column(&conn, "api_tokens", "last_used_at", "INTEGER")?;
         add_column(&conn, "api_tokens", "kinds_json", "TEXT")?;
+        add_column(&conn, "queue_entries", "group_max", "INTEGER")?;
         forget_kept_tokens(&conn)?;
 
         let now = now_ms();
