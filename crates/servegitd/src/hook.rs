@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::OwnedRwLockReadGuard;
 
 const MAX_HOOK_PAYLOAD_BYTES: u64 = 1024 * 1024; // 1 MiB cap
 const HOOK_READ_TIMEOUT_SECS: u64 = 10;
@@ -23,6 +24,8 @@ pub struct HookSession {
     pub principal_name: String,
     pub evaluated: bool,
     pub pushed_updates: Vec<HookRefUpdate>,
+    /// `AppState.gate`, held from the hook until the push is recorded.
+    pub gate: Option<Arc<OwnedRwLockReadGuard<()>>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +77,13 @@ impl HookSessions {
         }
         sess.evaluated = true;
         Some((sess.repo_id, sess.principal_id, sess.principal_name.clone()))
+    }
+
+    pub fn hold_gate(&self, token: &str, guard: OwnedRwLockReadGuard<()>) {
+        let mut map = self.inner.lock().expect("hook sessions mutex poisoned");
+        if let Some(sess) = map.get_mut(token) {
+            sess.gate = Some(Arc::new(guard));
+        }
     }
 
     pub fn record_updates(&self, token: &str, updates: Vec<HookRefUpdate>) {
@@ -196,6 +206,8 @@ async fn handle_hook_connection(stream: UnixStream, state: AppState) -> AppResul
         }
     };
 
+    let guard = state.gate.clone().read_owned().await;
+    state.hook_sessions.hold_gate(&req.token, guard);
     let resp = evaluate_pre_receive(&state, &req);
     let mut out = serde_json::to_string(&resp)?;
     out.push('\n');

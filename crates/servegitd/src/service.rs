@@ -10,7 +10,7 @@ use servegit_core::*;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, RwLock};
 
 #[derive(Clone)]
 pub struct AuthContext {
@@ -50,6 +50,9 @@ pub struct AppState {
     pub coordinator: RepoCoordinator,
     pub hook_sessions: HookSessions,
     pub events_notify: Arc<Notify>,
+    /// Whatever changes refs or rows holds this for reading, taken once at its outermost point.
+    /// Stopping and the snapshot of a backup hold it for writing: then nothing is half done.
+    pub gate: Arc<RwLock<()>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -74,6 +77,7 @@ impl AppState {
             coordinator: RepoCoordinator::new(),
             hook_sessions: HookSessions::default(),
             events_notify: Arc::new(Notify::new()),
+            gate: Arc::new(RwLock::new(())),
         }
     }
 

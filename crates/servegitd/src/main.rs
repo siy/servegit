@@ -4,6 +4,7 @@ use servegitd::config::ServerConfig;
 use servegitd::db::Db;
 use servegitd::service::AppState;
 use std::path::{Path, PathBuf};
+use tokio::signal::unix::{SignalKind, signal};
 
 #[derive(Parser)]
 #[command(name = "servegitd", about = "Headless agent-first Git server")]
@@ -101,11 +102,13 @@ fn main() {
                 let server = servegitd::start_server(cfg)
                     .await
                     .map_err(|e| e.to_string())?;
-                tokio::signal::ctrl_c()
-                    .await
-                    .map_err(|e| format!("ctrl_c error: {e}"))?;
-                tracing::info!("shutting down servegitd");
-                server.shutdown();
+                let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+                tracing::info!("stopping servegitd");
+                server.shutdown().await;
                 Ok(())
             }
             Commands::InitAdmin { name } => {
@@ -200,6 +203,9 @@ fn main() {
             Commands::Hook { .. } => unreachable!(),
         }
     });
+
+    // Drops what still runs, and with it kills its git processes: the next start needs them gone.
+    rt.shutdown_timeout(std::time::Duration::from_secs(2));
 
     if let Err(e) = res {
         eprintln!("servegitd error: {e}");

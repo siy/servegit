@@ -357,6 +357,7 @@ impl Handler for SshSessionHandler {
                     principal_name: principal.name.clone(),
                     evaluated: false,
                     pushed_updates: Vec::new(),
+                    gate: None,
                 },
             );
             cmd.env("SERVEGIT_HOOK_SOCKET", self.state.config.hook_socket_path());

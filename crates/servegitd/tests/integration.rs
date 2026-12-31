@@ -461,7 +461,7 @@ async fn e2e_ssh_push_pr_land_isolation_and_events() {
         assert_eq!(cli_prs[0].state, PrState::Merged);
     }
 
-    h.server.shutdown();
+    h.server.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -809,7 +809,7 @@ async fn trials_multivariant_expect_fail_quotas_capacity_supersede_and_idempoten
         .unwrap();
     assert_eq!(passed.state, JobState::Passed);
 
-    h.server.shutdown();
+    h.server.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -941,7 +941,7 @@ async fn crash_recovery_heals_pending_ref_ops_stale_locks_and_drifted_prs() {
         .unwrap();
     assert_eq!(pending_ops, 0);
 
-    h.server.shutdown();
+    h.server.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1375,7 +1375,7 @@ async fn m2_stacks_survive_squash_after_main_merge_approvals_drivers_and_backup(
     assert_eq!(verify.repos_verified, 1);
     assert_eq!(verify.open_prs_verified, 1);
 
-    h.server.shutdown();
+    h.server.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1898,5 +1898,5 @@ async fn m3_and_m4_two_stage_speculative_queue_flaky_provisional_drop_and_issues
     assert!(events.iter().any(|e| e.event_type == "issue.unblocked" && e.entity_id == "2"));
     assert!(events.iter().any(|e| e.event_type == "queue.evicted" && e.entity_id == "2"));
 
-    h.server.shutdown();
+    h.server.shutdown().await;
 }

@@ -22,6 +22,8 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
+const STOP_WAIT: Duration = Duration::from_secs(15);
+
 pub struct RunningServer {
     pub http_addr: SocketAddr,
     pub ssh_addr: SocketAddr,
@@ -31,7 +33,13 @@ pub struct RunningServer {
 }
 
 impl RunningServer {
-    pub fn shutdown(self) {
+    /// Take no new work, wait for the running work, end. What does not end within `STOP_WAIT`
+    /// is cut off; the next start recovers it as after a crash.
+    pub async fn shutdown(self) {
+        let idle = tokio::time::timeout(STOP_WAIT, self.state.gate.write()).await;
+        if idle.is_err() {
+            tracing::warn!("work still running after {STOP_WAIT:?}, stopping without it");
+        }
         for t in self.tasks {
             t.abort();
         }
@@ -86,6 +94,7 @@ pub async fn start_server(config: ServerConfig) -> AppResult<RunningServer> {
         ticker.tick().await;
         loop {
             ticker.tick().await;
+            let _gate = rec_state.gate.read().await;
             if let Err(e) = rec_state.run_reconcile_pass().await {
                 tracing::warn!("periodic reconcile pass failed: {e}");
             }

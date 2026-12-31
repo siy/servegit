@@ -4,8 +4,9 @@ use crate::service::{AppState, AuthContext, IdempotencyCheck, LandIdempotencyFin
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{Path, Query, State},
+    extract::{Path, Query, Request, State},
     http::{HeaderMap, Method, StatusCode, Uri, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, patch, post, put},
 };
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use servegit_core::*;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 pub fn router(state: AppState) -> Router {
@@ -95,7 +97,20 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/jobs/{id}/report", post(report_job))
         // Events
         .route("/api/v1/events", get(events_handler))
+        .layer(middleware::from_fn_with_state(state.clone(), hold_gate))
         .with_state(state)
+}
+
+/// How long a request waits for a snapshot to end before it is refused.
+const GATE_WAIT: Duration = Duration::from_secs(10);
+
+/// Refuse new work while the server is stopping or taking a snapshot.
+async fn hold_gate(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let Ok(_gate) = tokio::time::timeout(GATE_WAIT, state.gate.read()).await else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "the server is stopping or busy, try again\n")
+            .into_response();
+    };
+    next.run(req).await
 }
 
 async fn healthz() -> impl IntoResponse {
