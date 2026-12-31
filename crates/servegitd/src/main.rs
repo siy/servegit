@@ -124,7 +124,7 @@ fn main() {
                 Ok(())
             }
             Commands::InitAdmin { name } => {
-                std::fs::create_dir_all(&cfg.data_dir).map_err(|e| e.to_string())?;
+                servegitd::own_data_dir(&cfg.data_dir).map_err(|e| e.to_string())?;
                 let db = Db::open(&cfg.db_path(), &cfg.default_org).map_err(|e| e.to_string())?;
                 let state = AppState::new(cfg, db);
                 let principal = match state.get_principal_by_name(&name) {
@@ -172,6 +172,7 @@ fn main() {
             }
             Commands::Import { repo, source, approvals, default_branch } => {
                 let (org, name) = repo.split_once('/').ok_or("the repository is named <org>/<name>")?;
+                servegitd::own_data_dir(&cfg.data_dir).map_err(|e| e.to_string())?;
                 let _lock = servegitd::git::acquire_instance_lock(&cfg.pid_lock_path())
                     .map_err(|e| format!("{e} (stop servegitd before an import)"))?;
                 let db = Db::open(&cfg.db_path(), &cfg.default_org).map_err(|e| e.to_string())?;
@@ -183,6 +184,7 @@ fn main() {
             Commands::Backup { cmd } => match cmd {
                 BackupCmd::Create { output } => {
                     // Acquire instance lock so offline backup never races with a live servegitd daemon (H6).
+                    servegitd::own_data_dir(&cfg.data_dir).map_err(|e| e.to_string())?;
                     let _lock = servegitd::git::acquire_instance_lock(&cfg.pid_lock_path())
                         .map_err(|e| format!("{e} (use `sg backup` while servegitd runs)"))?;
                     let db = Db::open(&cfg.db_path(), &cfg.default_org)

@@ -1403,6 +1403,57 @@ async fn both_backup_commands_write_for_their_owner_only_and_a_cut_archive_is_re
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_user_of_the_server_can_look_into_its_data_folder() {
+    let mut site = Site::start("").await;
+    let mode = |folder: &Path| std::fs::metadata(folder).unwrap().permissions().mode() & 0o777;
+    let open = |folder: &Path| std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let data = site.path("data");
+    assert_eq!(mode(&data), 0o700);
+    open(&data);
+    site.restart_with("").await;
+    assert_eq!(mode(&data), 0o700);
+
+    let (archive, target) = (site.path("saved.tar"), site.path("target"));
+    site.save(&archive).await;
+    std::fs::create_dir(&target).unwrap();
+    open(&target);
+    let restore = ["backup", "restore", "--archive", archive.to_str().unwrap(), "--target-dir", target.to_str().unwrap()];
+    ok(site.servegitd(&restore));
+    assert_eq!(mode(&target), 0o700);
+    // A folder in use, named by mistake, stays as it is.
+    open(&target);
+    assert!(!site.servegitd(&restore).status.success());
+    assert_eq!(mode(&target), 0o755);
+}
+
+/// What another user writes into the folder, the server can neither change nor save.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root: cargo test --test operation -- --ignored"]
+async fn no_command_works_in_the_data_folder_of_another_user() {
+    let mut site = Site::start("").await;
+    let (archive, target, new) = (site.path("saved.tar"), site.path("target"), site.path("new.tar"));
+    site.save(&archive).await;
+    site.signal(libc::SIGTERM);
+    assert!(site.wait_for_end().await.success());
+    std::fs::create_dir(&target).unwrap();
+    for folder in [&site.path("data"), &target] {
+        std::os::unix::fs::chown(folder, Some(12345), None).unwrap();
+    }
+    let (archive, target, new) = (archive.to_str().unwrap(), target.to_str().unwrap(), new.to_str().unwrap());
+    for args in [
+        &["serve"][..],
+        &["init-admin", "--name", "second"],
+        &["import", "default/other", "/nowhere"],
+        &["backup", "create", "--output", new],
+        &["backup", "restore", "--archive", archive, "--target-dir", target],
+    ] {
+        let out = Command::new("timeout").arg("10").arg(DAEMON).arg("--config").arg(site.path("servegit.toml")).args(args).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && said.contains("belongs to user 12345"), "{args:?}: {said}");
+    }
+}
+
 fn branches_and_tags_of(repo: &Path) -> String {
     ok(Command::new("git").arg("--git-dir").arg(repo).args(["for-each-ref", "refs/heads", "refs/tags"]).output().unwrap())
 }

@@ -149,10 +149,10 @@ pub async fn create_backup(state: &AppState, output: &Path) -> AppResult<BackupM
 /// Unpack an archive into an empty folder; a server can be started on it. The repositories come with
 /// their git configuration, so an archive is trusted as much as the server it is from.
 pub async fn restore_backup(archive: &Path, target: &Path) -> AppResult<BackupManifest> {
-    std::fs::create_dir_all(target)?;
-    if std::fs::read_dir(target)?.next().is_some() {
+    if target.exists() && std::fs::read_dir(target)?.next().is_some() {
         return Err(AppError::conflict("the target folder is not empty"));
     }
+    crate::own_data_dir(target)?;
     // First of all: a mirror may be newer than the archive, and no server on this folder may push to it unasked.
     std::fs::write(target.join(RESTORED), "")?;
     let tar = Command::new("tar").arg("-xpf").arg(archive).arg("-C").arg(target).output().await?;
