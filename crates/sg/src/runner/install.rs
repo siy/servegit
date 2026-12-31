@@ -2,7 +2,7 @@
 //! the token is checked by `sg runner start` at each start of a place, and not here.
 
 use super::start::{ANSWER, ssh_with_key};
-use super::{KNOWN_HOSTS, Settings};
+use super::{ACCESS, KNOWN_HOSTS, PROGRAM, Settings};
 use crate::*;
 use nix::sys::stat::{Mode, umask};
 use nix::unistd::{User, geteuid};
@@ -13,16 +13,14 @@ use std::path::Path;
 use std::thread::sleep;
 use std::time::Duration;
 
-const ACCESS: &str = "/etc/servegit-runner";
 const WORK: &str = "/var/lib/servegit-runner";
 const UNITS: &str = "/etc/systemd/system";
 const UNIT: &str = "servegit-runner@";
 const ALL_UNITS: &str = "servegit-runner@*";
-const PROGRAM: &str = "/usr/local/bin/sg";
 /// In the account of each user made here: `remove` deletes no other one.
 const MARK: &str = "servegit build user";
 
-pub fn install(folder: Option<PathBuf>, places: u16, command: &[String]) -> Result<(), CliErr> {
+pub fn install(folder: Option<PathBuf>, places: u16, memory: u16, command: &[String]) -> Result<(), CliErr> {
     of_this_machine()?;
     for (program, version, package) in [("git", "--version", "git"), ("ssh", "-V", "openssh-client")] {
         if Command::new(program).arg(version).output().is_err() {
@@ -36,11 +34,12 @@ pub fn install(folder: Option<PathBuf>, places: u16, command: &[String]) -> Resu
     if new_access.is_none() {
         Access::read(Path::new(ACCESS))?;
     }
+    let settings = Settings::read(new_access.as_ref().map_or(Path::new(ACCESS), |(from, _)| from))?;
     let own = std::env::current_exe().map_err(|e| at("/proc/self/exe", e))?;
     // A program in a folder of somebody else must not become one that root starts.
     let program = if own.starts_with("/usr") { own.clone() } else { PROGRAM.into() };
     let new_program = own != program && std::fs::read(&own).ok() != std::fs::read(&program).ok();
-    let unit = unit(&program, places, command);
+    let unit = unit(&program, settings.name.as_deref(), places, memory, command);
     let unit_file = Path::new(UNITS).join(format!("{UNIT}.service"));
     let new_unit = std::fs::read_to_string(&unit_file).ok().as_ref() != Some(&unit);
 
@@ -119,7 +118,6 @@ pub fn install(folder: Option<PathBuf>, places: u16, command: &[String]) -> Resu
         return Err(CliErr::generic(format!("{name} does not stay up: {}\nThen type the same line again", last_word(name))));
     }
     println!("Places at work: {places}, {UNIT}1 and up, each with a build user of its own. A build runs: {}", command.join(" "));
-    let settings = Settings::read(Path::new(ACCESS))?;
     ask_server(&settings)?;
     println!(
         "Server and git let them in: they take jobs of {}\nLook: sg job list, and here journalctl -fu '{ALL_UNITS}'\n\
@@ -367,8 +365,9 @@ fn ask_server(settings: &Settings) -> Result<(), CliErr> {
     }
 }
 
-/// The limits hold for a runner and its build together. The places share nine tenths of the memory.
-fn unit(program: &Path, places: u16, command: &[String]) -> String {
+/// The limits hold for a runner and its build together. `sg server list` finds the jobs of a builder by the --name.
+fn unit(program: &Path, name: Option<&str>, places: u16, memory: u16, command: &[String]) -> String {
+    let name = name.map_or("%H".into(), |name| name.replace('%', "%%"));
     let command: Vec<String> = command.iter().map(|word| quoted(word)).collect();
     format!(
         "# Written by `sg runner install`, which replaces it. Settings of your own: systemctl edit {UNIT}.service
@@ -378,7 +377,7 @@ Wants=network-online.target
 After=network-online.target
 
 [Service]
-ExecStart={} runner start {ACCESS} --name %H-%i --work {WORK}/%i --build-user build%i -- {}
+ExecStart={} runner start {ACCESS} --name {name}-%i --work {WORK}/%i --build-user build%i -- {}
 Restart=on-failure
 RestartSec=10
 # Only the runner gets the signal; it ends its build, which has ten seconds for it.
@@ -395,7 +394,7 @@ WantedBy=multi-user.target
 ",
         program.display(),
         command.join(" "),
-        (90 / places).max(1)
+        (memory / places).max(1)
     )
 }
 
@@ -422,8 +421,8 @@ mod tests {
     #[test]
     fn the_unit_hands_each_word_of_the_command_on_as_it_is() {
         let words = ["sh", "-c", "echo \"$HOME\" 100% \\ ;\nend"].map(String::from);
-        let unit = unit(Path::new(PROGRAM), 4, &words);
+        let unit = unit(Path::new(PROGRAM), Some("builder1"), 4, 90, &words);
         assert!(unit.contains(" -- \"sh\" \"-c\" \"echo \\\"$$HOME\\\" 100%% \\\\ ;\\nend\"\n"), "{unit}");
-        assert!(unit.contains("MemoryMax=22%\n"), "{unit}");
+        assert!(unit.contains(" --name builder1-%i ") && unit.contains("MemoryMax=22%\n"), "{unit}");
     }
 }

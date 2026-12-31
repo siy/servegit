@@ -4,6 +4,7 @@ macro_rules! println {
 }
 
 mod runner;
+mod server;
 
 use clap::{Parser, Subcommand};
 use reqwest::Method;
@@ -100,6 +101,10 @@ enum Commands {
     Runner {
         #[command(subcommand)]
         cmd: RunnerCmd,
+    },
+    Server {
+        #[command(subcommand)]
+        cmd: ServerCmd,
     },
     /// Save the running server, all repositories and its host key, as one tar archive (admin)
     Backup {
@@ -471,9 +476,12 @@ enum RunnerCmd {
     Install {
         /// The folder of `sg runner add`, which is moved to /etc/servegit-runner; without it that one is used
         folder: Option<PathBuf>,
-        /// How many builds at the same moment. Each place gets an equal share of nine tenths of the memory at most
+        /// How many builds at the same moment
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..=90))]
         places: u16,
+        /// Percent of the machine's memory for all places together; each gets an equal share at most
+        #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u16).range(1..=100))]
+        memory: u16,
         /// What builds a commit, see `sg runner start --help`
         #[arg(last = true, default_values = ["sh", "ci/build.sh"])]
         command: Vec<String>,
@@ -494,6 +502,48 @@ enum RunnerCmd {
         #[arg(last = true, required = true)]
         command: Vec<OsString>,
     },
+}
+
+#[derive(Subcommand)]
+enum ServerCmd {
+    /// Make a machine a builder for the repository of -R, over ssh with your own login there (admin)
+    ///
+    /// It needs Linux, systemd, git, and root or sudo for you. Its login at the server gets the name of the machine.
+    /// Type the same line again to repair or update it, or with another number of places; running builds end first.
+    #[command(verbatim_doc_comment)]
+    Add {
+        #[arg(value_name = "[USER@]HOST")]
+        host: String,
+        /// How many builds at the same moment
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=90))]
+        places: u16,
+        /// Percent of the machine's memory for all places together; each gets an equal share at most
+        #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u16).range(1..=100))]
+        memory: u16,
+        /// trials: trials and checks of pull requests. queue: builds of the merge queue, for a machine that has never
+        /// run unlanded code. A builder keeps what it was made for: to change it, retire it first
+        #[arg(long = "for", value_name = "trials|queue", default_value = "trials")]
+        purpose: String,
+        /// Where the builder fetches from; without it ssh://git@HOST:2222, with the host of the server's URL
+        #[arg(long)]
+        git: Option<String>,
+        /// The sg for that machine, if this one does not run there
+        #[arg(long, value_name = "FILE")]
+        program: Option<PathBuf>,
+        /// What builds a commit, see `sg runner start --help`
+        #[arg(last = true, default_values = ["sh", "ci/build.sh"])]
+        command: Vec<String>,
+    },
+    /// Let its running builds end, take the runner away there and its login here (admin)
+    Retire {
+        #[arg(value_name = "[USER@]HOST")]
+        host: String,
+        /// Do not wait: running builds are stopped, and their jobs go to another builder. Also for a machine that is gone
+        #[arg(long)]
+        now: bool,
+    },
+    /// All builders: what they may take, what they build in the repository of -R, when they were last heard (admin)
+    List,
 }
 
 #[derive(Subcommand)]
@@ -1036,6 +1086,21 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
             print_output(cli.json, &made, || made.text());
         }
         Commands::Runner { .. } => unreachable!("main runs these"),
+
+        Commands::Server { cmd } => {
+            let repo = resolve_repo(cli.repo.as_deref());
+            match cmd {
+                ServerCmd::Add { host, places, memory, purpose, git, program, command } => {
+                    let setup = server::Setup { places, memory, purpose, git, program, command };
+                    server::add(&client, repo, &host, setup).await?
+                }
+                ServerCmd::Retire { host, now } => server::retire(&client, &host, now).await?,
+                ServerCmd::List => {
+                    let servers = server::list(&client, repo).await?;
+                    print_output(cli.json, &servers, || servers.iter().map(|s| s.text()).collect::<Vec<_>>().join("\n"));
+                }
+            }
+        }
 
         Commands::Repo { cmd } => match cmd {
             RepoCmd::Create {

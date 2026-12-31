@@ -142,8 +142,11 @@ sg trial create --commit <oid> [--base main] [--expect-fail <test>]... [--profil
 sg trial create --variants-file variants.json [--profile quick]
 sg job list [--kind k] [--state s] [--limit 50] | view <id> | cancel <id> | wait <id> [--poll-secs 2]
 
+sg server add [<user>@]<host> --places <number> [--memory 90] [--for trials|queue] [--git ssh://git@host:2222] [--program <file>] [-- <command>...]
+sg server list | retire [<user>@]<host> [--now]
+
 sg runner add <name> <new folder> --for <queue|trials> [--git ssh://git@host:2222]
-sg runner install [<folder>] --places <number> [-- <command>...]
+sg runner install [<folder>] --places <number> [--memory 90] [-- <command>...]
 sg runner remove [--now]
 sg runner start <folder> (--build-user <user> | --command-isolates) [--work <folder>] [--name <name>] [--time-limit 3600] [--cache <folder>] [--until 2030-01-31T18:00] [--server <url>] [--git <url>] [--token-file <file>] [--ssh-key <file>] -- <command>...
 sg worker claim --worker-id <id> [--kinds queue_stage,trial] [--profiles merge]

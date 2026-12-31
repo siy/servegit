@@ -11,6 +11,10 @@ use super::*;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 
+/// Where `sg runner install` puts them.
+pub const ACCESS: &str = "/etc/servegit-runner";
+pub const PROGRAM: &str = "/usr/local/bin/sg";
+
 const PURPOSES: &str = "say what the runner is for: `--for queue` (builds of the merge queue) or `--for trials` (trials and \
     checks of pull requests); they are apart because whoever runs unlanded code must not hold a token whose word lets a change land";
 
@@ -44,7 +48,7 @@ pub fn run(cmd: RunnerCmd, repo: Option<String>) -> Result<(), CliErr> {
         RunnerCmd::Keep { limit, log, build_user, command } => {
             keeper::keep(std::time::Duration::from_secs(limit), &log, build_user.as_deref(), &command)
         }
-        RunnerCmd::Install { folder, places, command } => install::install(folder, places, &command),
+        RunnerCmd::Install { folder, places, memory, command } => install::install(folder, places, memory, &command),
         RunnerCmd::Remove { now } => install::remove(now),
         start => start::start(start, repo),
     }

@@ -5,34 +5,51 @@ The runner claims a job, checks its commit out, runs one command on it and repor
 ## Add a builder
 
 A builder is a machine with Linux, systemd, git and ssh; no compiler and no container engine is needed for the runner.
-It has to reach the server: [the addresses](#the-addresses-of-the-server). First, wherever you are logged in to the server
-as an admin (`sg auth login`):
+It has to reach the server: [the addresses](#the-addresses-of-the-server). You need a login there with ssh, as root or
+with sudo, and here one as an admin of the server (`sg auth login`). With the number of builds it can bear at the same
+moment:
 
 ```sh
-sg runner add builder1 ./builder1 --for trials -R default/demo
-scp -rp sg builder1 root@BUILDER: && rm -r builder1
-```
-
-`sg` is the program for Linux. The folder holds the token and the key of this builder, so no copy stays here. Then on the
-builder, as root, with the number of builds it can bear at the same moment:
-
-```sh
-./sg runner install ./builder1 --places 4
+sg server add ops@build1.example.org --places 4 -R default/demo
 ```
 
 That takes seconds, says what it has changed, and ends with `Server and git let them in: they take jobs of default/demo`.
-Each build runs `sh ci/build.sh` of its commit; another command goes to the end of the line, `-- make test`. `sg job list`
-shows the jobs, `journalctl -fu 'servegit-runner@*'` on the builder what its runners do. **The same line again** repairs
-or updates; running builds end first if something has to change.
+Each build runs `sh ci/build.sh` of its commit; another command goes to the end of the line, `-- make test`. **The same
+line again** repairs or updates, or changes the number of places; running builds end first if something has to change.
+
+```sh
+sg server list -R default/demo                  # what each may take, what it builds now, when it was last heard
+sg server retire ops@build1.example.org         # waits for its running builds; --now stops them, another builder takes their jobs
+```
+
+`retire` takes everything away there but `sg` itself, and the server lets this builder in no more. If the machine is
+gone, `retire --now` does the second half alone. A machine that comes back gets a new login, `build1.example.org_2`.
+
+It takes trials and checks of pull requests; `--for queue` makes one for [the merge queue](#the-merge-queue). All places
+together may use 90 percent of the machine's memory, each an equal share; `--memory 60` makes it 60. The builder gets
+your own `sg`. If that does not run there, because you sit at a Mac or the processor is another one, take the `sg` of a
+release for the builder: `--program FILE`.
 
 | It says | Do this, then type the line again |
 |---|---|
-| `the server does not answer`, `git cannot read` | the addresses in `/etc/servegit-runner/runner.toml` have to be right from the builder: no `127.0.0.1` if the server is another machine |
+| `the server does not answer`, `git cannot read` | the addresses in `/etc/servegit-runner/runner.toml` on the builder have to be right from there: no `127.0.0.1` if the server is another machine |
+| `the server refuses their token` | somebody has disabled its login: `sg server retire` first |
 | `does not stay up:` and a reason | the reason is a way for a build to reach the token. Mostly: use `https`, or a port below 1024 |
 | `git is not installed` | install git and the client of ssh |
 
-**Retire it:** on the builder `sg runner remove`. It waits for the running builds; with `--now` they are stopped and
-their jobs go to another builder. Then, as an admin, `sg principal disable builder1`: token and key are void.
+Why does a builder take no work? `sg server list` says what it may take and when it was last heard, `sg job list` whether
+there is work of that kind, and `journalctl -fu 'servegit-runner@*'` on the builder what its runners do. And however many
+places there are, the server lets 4 trials of a repository run at once, until
+[`max_concurrent_trials`](operation.md#settings) says another number.
+
+**By hand**, when you cannot reach the builder with ssh from here:
+
+```sh
+sg runner add builder1 ./builder1 --for trials -R default/demo      # here: the folder holds its token and its key
+sg runner install ./builder1 --places 4                             # there, as root, with the folder and sg copied to it
+sg runner remove                                                    # there, to retire it; it waits, --now does not
+sg principal disable builder1                                       # here, after that: token and key are void
+```
 
 ## What the installation is
 
@@ -42,8 +59,8 @@ their jobs go to another builder. Then, as an admin, `sg principal disable build
 - The program at `/usr/local/bin/sg`, unless it was started from below `/usr`. `sg runner remove` leaves it there.
 - For each place a user, `build1` and so on, and a service, `servegit-runner@1` and so on, with its files in
   `/var/lib/servegit-runner/1`. The runner is started by root, the builds are not.
-- The unit `/etc/systemd/system/servegit-runner@.service`. A runner and its build together get 4000 processes and an equal
-  share of nine tenths of the memory at most. Other limits, or other options of `sg runner start`:
+- The unit `/etc/systemd/system/servegit-runner@.service`. A runner and its build together get 4000 processes and their
+  share of the memory at most. Other limits, or other options of `sg runner start`:
   `systemctl edit servegit-runner@.service`, then `systemctl restart 'servegit-runner@*'`, which stops running builds.
 
 `--for trials` lets a runner claim `trial` and `pr_check`, `--for queue` only `queue_stage`; no runner gets both this way,
@@ -88,11 +105,11 @@ The server listens on `127.0.0.1` only, until its `servegit.toml` says otherwise
    are logged in at. The one of git gets the same host, if `--git` does not say another:
 
    ```sh
-   sg --url https://git.example.org runner add builder2 ./builder2 --for trials -R default/demo
+   sg --url https://git.example.org server add ops@build2.example.org --places 4 -R default/demo
    ```
 
-   The option `--url` is for this one command; the token is still the one of your login. Look into `runner.toml`: no
-   `127.0.0.1` may be left in it.
+   The option `--url` is for this one command; the token is still the one of your login. No `127.0.0.1` may be
+   left in `/etc/servegit-runner/runner.toml` on the builder.
 
 ## What a build can do, and what it cannot
 
@@ -181,7 +198,7 @@ The runner of the queue is one of its own, with its own build user:
 sg runner add queue1 /etc/servegit-queue --for queue -R default/demo
 ```
 
-To build on a machine of its own, [add a builder](#add-a-builder) with `--for queue` and a new name. It must be one that
+To build on a machine of its own, [add a builder](#add-a-builder) with `--for queue`. It must be one that
 has never built unlanded code. If the server has a runner of the queue itself, end that one first:
 `systemctl disable --now servegit-queue`.
 
