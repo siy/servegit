@@ -2169,3 +2169,24 @@ async fn one_pr_that_git_cannot_take_does_not_stop_the_others() {
     h.sql(&format!("UPDATE pull_requests SET title = 'fine' WHERE number = {bad}"));
     assert_eq!(h.build_all(&runner, |_| (vec![], vec![])).await, [[bad]]);
 }
+
+/// What was answered outlives a power cut only if it was forced to the disk: the database, the objects and the refs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn database_objects_and_refs_are_forced_to_the_disk() {
+    let h = TestHarness::start().await;
+    h.demo(one_approval(), ["a"]).await;
+    let full: i64 = h.server.state.db.with_conn(|c| Ok(c.query_row("PRAGMA synchronous", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(full, 2);
+
+    let bare = h.server.state.repo_path("default", "demo");
+    let trace = bare.join("trace");
+    let main = rev(&bare, "refs/heads/main");
+    for args in [vec!["update-ref", "refs/heads/forced", &main], vec!["commit-tree", "-m", "forced", &format!("{main}^{{tree}}")]] {
+        let _ = std::fs::remove_file(&trace);
+        let done = Command::new("git").current_dir(&bare).args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]).args(&args)
+            .env("GIT_TRACE2_EVENT", &trace).output().unwrap();
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        let trace = std::fs::read_to_string(&trace).unwrap();
+        assert!(trace.contains("hardware-flush"), "{args:?}: {trace}");
+    }
+}

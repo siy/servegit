@@ -215,6 +215,8 @@ pub async fn configure_bare_repo(
 ) -> AppResult<()> {
     let max_bytes_str = max_push_bytes.to_string();
     let settings = [
+        // Forced to the disk before git answers: loose objects, packs and refs. Git's default leaves out the first and the last.
+        ("core.fsync", "committed,reference"),
         ("gc.auto", "0"),
         ("receive.autogc", "false"),
         ("maintenance.auto", "false"),
