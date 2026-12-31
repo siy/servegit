@@ -5,6 +5,7 @@
 
 use super::start::Stop;
 use crate::*;
+use nix::errno::Errno;
 use nix::sys::prctl;
 use nix::sys::signal::{SigSet, Signal, kill};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
@@ -14,6 +15,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
@@ -48,7 +50,7 @@ pub fn become_user(command: &mut Command, user: &User, groups: Vec<Gid>) {
     unsafe { command.pre_exec(change) };
 }
 
-/// The descendants of this process, and every process of the build user.
+/// The descendants of this process, and every process of the build user. The dead do not count.
 pub fn left_behind(user: Option<Uid>) -> HashSet<Pid> {
     let (mut children, mut found) = (HashMap::<i32, Vec<i32>>::new(), HashSet::new());
     // Without /proc nobody can say that nothing is left: rather end than go on.
@@ -57,10 +59,13 @@ pub fn left_behind(user: Option<Uid>) -> HashSet<Pid> {
         let Ok(status) = std::fs::read(entry.path().join("status")) else { continue };
         let status = String::from_utf8_lossy(&status);
         let field = |name: &str| status.lines().find_map(|l| l.strip_prefix(name)).unwrap_or_default().trim();
+        if is_dead(&status) {
+            continue;
+        }
         let Ok(parent) = field("PPid:").parse() else { continue };
         children.entry(parent).or_default().push(pid);
         let of_user = |uid: Uid| field("Uid:").split_whitespace().any(|u| u == uid.to_string());
-        if user.is_some_and(of_user) && !field("State:").starts_with('Z') {
+        if user.is_some_and(of_user) {
             found.insert(Pid::from_raw(pid));
         }
     }
@@ -73,19 +78,40 @@ pub fn left_behind(user: Option<Uid>) -> HashSet<Pid> {
     found
 }
 
+/// One whose first thread has ended looks dead too, but its other threads run on.
+fn is_dead(status: &str) -> bool {
+    status.contains("\nState:\tZ") && status.contains("\nThreads:\t1\n")
+}
+
+/// Is a process of this user alive? Quicker than `left_behind`: the owner of its folder tells the user of a process, and
+/// only with a user's own processes it reads on. A machine can have thousands of others, dead ones too.
+fn is_active(uid: Uid) -> bool {
+    std::fs::read_dir("/proc").expect("/proc is readable").flatten().any(|entry| {
+        entry.metadata().is_ok_and(|folder| folder.uid() == uid.as_raw())
+            && std::fs::read(entry.path().join("status")).is_ok_and(|status| !is_dead(&String::from_utf8_lossy(&status)))
+    })
+}
+
+/// Kill all of them, and return when they are dead.
 pub fn kill_left_behind(user: Option<Uid>) {
     loop {
-        let found = left_behind(user);
-        if found.is_empty() {
-            return;
-        }
         if let Some(uid) = user {
             kill_all_of(uid);
         }
-        for pid in found {
+        // Whoever loses its parent becomes a child of ours: without a child there is no descendant either.
+        let no_child = loop {
+            match waitpid(None, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL)) {
+                Ok(WaitStatus::StillAlive) => break false,
+                Err(Errno::ECHILD) => break true,
+                _ => {}
+            }
+        };
+        if no_child && !user.is_some_and(is_active) {
+            return;
+        }
+        for pid in left_behind(user) {
             let _ = kill(pid, Signal::SIGKILL);
         }
-        while waitpid(None, Some(WaitPidFlag::WNOHANG)).is_ok_and(|s| s != WaitStatus::StillAlive) {}
         sleep(Duration::from_millis(20));
     }
 }
@@ -214,7 +240,7 @@ impl Keepers {
         unsafe { keeper.pre_exec(move || Ok(deaf.thread_block()?)) };
         let started = keeper.spawn();
         drop(keeper); // and with it our copy of the keeper's end of the link
-        started?;
+        let mut keeper = started?;
 
         let mut word = [0; 4096];
         let end = loop {
@@ -233,13 +259,43 @@ impl Keepers {
             let _ = link.set_read_timeout(None);
             let _ = link.read(&mut word); // until the keeper has cleared up
         }
-        kill_left_behind(user.map(|u| u.uid)); // the keeper itself, and its children if it was killed
-        let word = end?;
-        match word.parse() {
+        let _ = (keeper.kill(), keeper.wait()); // it has said its last word
+        let end = end.map(|word| (word.parse(), word));
+        let cleared_up = matches!(&end, Ok((code, word)) if code.is_ok() || word == "limit");
+        kill_left_behind(user.map(|u| u.uid).filter(|_| !cleared_up));
+        let (code, word) = end?;
+        match code {
             Ok(code) => Ok(Some(code)),
             Err(_) if word == "limit" => Ok(None),
             Err(_) if word.is_empty() => Err(Stop::Fault("the keeper of the build was killed".into())),
             Err(_) => Err(Stop::Fault(word)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_dead_do_not_count_but_a_process_without_its_first_thread_does() {
+        let two_threads = "import ctypes, threading, time
+threading.Thread(target=time.sleep, args=(98769,)).start()
+ctypes.CDLL(None).pthread_exit(None)";
+        let looks_dead = Command::new("python3").args(["-c", two_threads]).spawn().unwrap();
+        let dead = Command::new("true").spawn().unwrap();
+        let state = |of: &std::process::Child| {
+            let status = std::fs::read_to_string(format!("/proc/{}/status", of.id())).unwrap();
+            status.lines().find_map(|l| l.strip_prefix("State:")).unwrap().trim().to_string()
+        };
+        while !(state(&looks_dead).starts_with('Z') && state(&dead).starts_with('Z')) {
+            sleep(Duration::from_millis(10));
+        }
+        assert_eq!(left_behind(None), HashSet::from([Pid::from_raw(looks_dead.id() as i32)]));
+        let status = |of: &std::process::Child| std::fs::read_to_string(format!("/proc/{}/status", of.id())).unwrap();
+        assert!(is_dead(&status(&dead)) && !is_dead(&status(&looks_dead)));
+
+        kill_left_behind(None);
+        assert_eq!(waitpid(None, Some(WaitPidFlag::WNOHANG)), Err(Errno::ECHILD));
     }
 }

@@ -665,6 +665,11 @@ git config core.fsmonitor $DIR/left/evil
 
 # Not a child of the runner any more, and /proc does not tell who owns it.
 setsid python3 -c 'import ctypes, time; ctypes.CDLL(None).prctl(4, 0); time.sleep(98766)' &
+# And one that looks dead, because its first thread has ended.
+setsid python3 -c 'import ctypes, os, threading, time
+threading.Thread(target=lambda: [os.utime("'$DIR'/left/beat", None) or time.sleep(0.1) for _ in range(987650)]).start()
+ctypes.CDLL(None).pthread_exit(None)' &
+touch $DIR/left/beat; chmod 666 $DIR/left/beat; sleep 1
 ln -sf $DIR/token $SERVEGIT_FAILED_TESTS || ln -sf $DIR/key $SERVEGIT_FAILED_TESTS
 echo tried as $(id -un)
 exit 1
@@ -693,6 +698,11 @@ async fn a_hostile_build_gets_neither_the_token_nor_the_next_build() {
     }
     if processes("98766") > 0 {
         got += "process-left\n";
+    }
+    let beat = |within: u64| std::fs::metadata(site.path("left/beat")).unwrap().modified().unwrap().elapsed().unwrap() < Duration::from_secs(within);
+    assert!(beat(60), "the process that looks dead has not run");
+    if beat(1) {
+        got += "process-that-looks-dead-left\n";
     }
     // Started by something else than the build, `cron` say, while no build runs.
     let mut stray = Command::new("sleep").arg("98767").uid(5).gid(60).spawn().unwrap();
