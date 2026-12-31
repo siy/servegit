@@ -126,4 +126,25 @@ To follow all of it: `sg events --since 0 --follow`. The queue writes `queue.enq
 `queue.batch_created`, `queue.stage_advanced`, `queue.flaky_retry`, `queue.bisecting`, `queue.batch_invalidated`,
 `queue.evicted` and `queue.dequeued`; a landing writes `branch.landed` and `pr.merged`.
 
+## Waiting without asking again and again
+
+An agent starts one of two commands in the background and is woken by what it prints. `sg pr wait <n>` ends with one line:
+exit code 0 for `merged`, 1 for `evicted`, `conflict`, `closed` and `needs_action` (of the `reviewer`, the `author` or an
+`admin`; within half a minute, because no event tells it). What was so before the call ends it at once. So while a review is
+awaited it is no help, but `sg watch --mine` is: it runs on, with a line for each event about your own PRs and jobs in
+this repository, `pr.approved` too. A build of the queue is yours if one of your PRs is in it. Neither has a time limit.
+Both connect again when the server was away, and go on after the last event seen; only the first call has to reach it. If the server was
+restored from a backup and is behind the last event seen, `watch` says so and goes on from now. The lines hold only
+numbers, words of servegit and commit ids, never a title, a branch name, a comment or a log.
+
+```
+$ sg pr enqueue 7 && sg pr wait 7
+PR 7 evicted check_failed
+$ sg watch --mine
+412 PR 7 queue.enqueued
+415 job 31 job.created
+419 job 31 job.finished failed
+421 PR 7 queue.evicted check_failed
+```
+
 All settings with their defaults: [operation.md](operation.md#settings). Setting up a runner: [runner.md](runner.md).

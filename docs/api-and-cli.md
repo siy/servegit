@@ -69,6 +69,7 @@ No call and no push moves a protected branch: only the merge queue does. The fir
 ### Merge Queue & Flaky Tests
 - `POST /api/v1/repos/{org}/{repo}/pulls/{number}/enqueue` *(write)* — `{ "priority": 10 }`
 - `POST /api/v1/repos/{org}/{repo}/pulls/{number}/dequeue` *(author or admin)*
+- `GET  /api/v1/repos/{org}/{repo}/pulls/{number}/queue-entry` *(read)* — the last entry of this PR in the queue, also when it was evicted or dequeued; 404 if it never was in it
 - `GET  /api/v1/repos/{org}/{repo}/queue?branch=main` *(read)*
 - `POST /api/v1/repos/{org}/{repo}/flaky-tests` *(role `land`, scope `repo:write`)* — `{ "test_name": "...", "associated_paths": ["net/**"], "expires_in_secs": 86400 }`
 - `GET  /api/v1/repos/{org}/{repo}/flaky-tests` *(read)*
@@ -95,6 +96,8 @@ No call and no push moves a protected branch: only the merge queue does. The fir
 
 ### Durable Events
 - `GET /api/v1/events?since=<seq>&repo=<org/repo>&follow=<bool>&limit=<n>` *(read)*
+
+Every answer has the header `servegit-newest-event`: the number of the server's newest event. If it is lower than the one you ask from, the server was restored from a backup.
 
 Key event types: `token.revoked`, `principal.disabled`, `principal.enabled`, `principal.key_removed` (admins only), `repo.member_removed`, `push.received`, `pr.created`, `pr.updated`, `pr.approved`, `approval.carried_over`, `approval.cancelled`, `pr.restacked`, `pr.restack_conflict`, `pr.merged`, `branch.landed`, `job.created`, `job.claimed`, `job.requeued`, `job.cancel_requested`, `job.finished`, `queue.enqueued`, `queue.dequeued`, `queue.batch_created`, `queue.stage_advanced`, `queue.flaky_retry`, `queue.bisecting`, `queue.batch_invalidated`, `queue.evicted`, `issue.created`, `issue.updated`, `issue.claimed`, `issue.released`, `issue.commented`, `issue.closed`, `issue.unblocked`.
 
@@ -133,6 +136,7 @@ sg pr resolution-diff <n>
 sg pr sync <n> [--remote origin]
 sg pr enqueue <n> [--priority 10]
 sg pr dequeue <n>
+sg pr wait <n>
 
 sg queue status [--branch main]
 sg flaky add <test_name> --path <glob> [--expires-in-secs 604800]
@@ -152,6 +156,7 @@ sg issue create --title "..." [--body "..."] [--label l] [--blocked-by 1]
 sg issue list [--state open] [--label l] [--unclaimed]
 sg issue view <n> | close <n> | claim <n> --ttl-secs 1800 | release <n> | comment <n> --body "..."
 
+sg watch --mine [--since <seq>]
 sg events [--since 0] [--limit 100] [--follow] [--all]
 
 sg backup --output <file>
