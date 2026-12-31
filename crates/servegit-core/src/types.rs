@@ -222,12 +222,6 @@ fn default_required_approvals() -> u32 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QueueStageConfig {
-    pub name: String,
-    pub profile: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -237,10 +231,9 @@ pub struct QueueConfig {
     pub max_batch_size: u32,
     #[serde(default = "default_max_speculative_batches")]
     pub max_speculative_batches: u32,
-    #[serde(default = "default_queue_stages")]
-    pub stages: Vec<QueueStageConfig>,
-    #[serde(default = "default_max_flaky_retries")]
-    pub max_flaky_retries: u32,
+    /// What a runner is asked to run for a group.
+    #[serde(default = "default_queue_profile")]
+    pub profile: String,
 }
 
 fn default_true() -> bool {
@@ -252,20 +245,8 @@ fn default_max_batch_size() -> u32 {
 fn default_max_speculative_batches() -> u32 {
     2
 }
-fn default_max_flaky_retries() -> u32 {
-    2
-}
-fn default_queue_stages() -> Vec<QueueStageConfig> {
-    vec![
-        QueueStageConfig {
-            name: "quick_compile".into(),
-            profile: "quick_compile".into(),
-        },
-        QueueStageConfig {
-            name: "full_build".into(),
-            profile: "full_build".into(),
-        },
-    ]
+fn default_queue_profile() -> String {
+    "merge".into()
 }
 
 impl Default for QueueConfig {
@@ -275,8 +256,7 @@ impl Default for QueueConfig {
             paused: false,
             max_batch_size: default_max_batch_size(),
             max_speculative_batches: default_max_speculative_batches(),
-            stages: default_queue_stages(),
-            max_flaky_retries: default_max_flaky_retries(),
+            profile: default_queue_profile(),
         }
     }
 }
@@ -756,6 +736,9 @@ pub struct QueueEntry {
     pub eviction_details: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub batch_id: Option<i64>,
+    /// Largest group this entry may be in; halved with every red group it was part of.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_max: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -779,13 +762,9 @@ pub struct QueueBatch {
     pub head_oid: String,
     pub target_ref: String,
     pub pr_specs: Vec<BatchPrSpec>,
-    pub stage_index: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub job_id: Option<i64>,
     pub state: String,
-    pub flaky_retries: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub provisional_suspect_pr: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -939,6 +918,8 @@ pub struct UpdatePullRequest {
 pub struct LandPrSpec {
     pub number: i64,
     pub expected_head_oid: String,
+    /// The commit this PR became.
+    pub commit_oid: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -50,20 +50,15 @@ pub struct AppState {
     pub coordinator: RepoCoordinator,
     pub hook_sessions: HookSessions,
     pub events_notify: Arc<Notify>,
+    /// Wakes the queue's own task (lib.rs).
+    pub queue_wake: Arc<Notify>,
+    pub(crate) pr_facts: Arc<std::sync::Mutex<std::collections::HashMap<crate::stacks_approvals::FactsKey, Arc<crate::stacks_approvals::PrFacts>>>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct LandDomainPayload {
-    actor_id: i64,
+    batch_id: i64,
     merged_prs: Vec<LandPrSpec>,
-    #[serde(default)]
-    idempotency: Option<LandIdempotencyFinalize>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct LandIdempotencyFinalize {
-    pub principal_id: i64,
-    pub key: String,
 }
 
 impl AppState {
@@ -74,6 +69,8 @@ impl AppState {
             coordinator: RepoCoordinator::new(),
             hook_sessions: HookSessions::default(),
             events_notify: Arc::new(Notify::new()),
+            queue_wake: Arc::new(Notify::new()),
+            pr_facts: Arc::default(),
         }
     }
 
@@ -985,9 +982,7 @@ impl AppState {
         }
         if closing {
             // Invalidate any active queue batch containing this closed PR and dequeue it (C3)!
-            let _ = self
-                .invalidate_batch_for_pr_locked(repo, number, "pr_closed", true)
-                .await;
+            self.take_out_locked(repo, number, "pr_closed", true)?;
         }
         if reopening {
             // CRITICAL (C1): Re-evaluate approvals on reopen (closes Close -> Push -> Reopen bypass!).
@@ -1141,9 +1136,7 @@ impl AppState {
                 self.delete_restacked_ref_locked(repo, pr.number).await;
 
                 // Invalidate any active queue batch containing this updated PR (C3)!
-                let _ = self
-                    .invalidate_batch_for_pr_locked(repo, pr.number, "pr_head_updated", false)
-                    .await;
+                self.take_out_locked(repo, pr.number, "pr_head_updated", false)?;
 
                 // Re-evaluate content-tied approvals whenever PR head changes (fail-closed on error, C1)!
                 if let Err(e) = self.reevaluate_pr_approvals_locked(repo, pr.number).await {
@@ -1163,195 +1156,6 @@ impl AppState {
     // -----------------------------------------------------------------------
     // Atomic Branch Land (2PC ref_ops)
     // -----------------------------------------------------------------------
-
-    pub async fn land_branch(
-        &self,
-        actor: &Principal,
-        role: RepoRole,
-        repo: &Repo,
-        req: LandBranchRequest,
-        idempotency: Option<LandIdempotencyFinalize>,
-    ) -> AppResult<LandBranchResponse> {
-        validate_branch_name(&req.branch).map_err(AppError::invalid)?;
-        validate_oid(&req.expected_old_oid).map_err(AppError::invalid)?;
-        validate_oid(&req.target_oid).map_err(AppError::invalid)?;
-        if req.target_oid == ZERO_OID {
-            return Err(AppError::invalid("target_oid must be a valid commit OID"));
-        }
-        if req.expected_old_oid == req.target_oid {
-            return Err(AppError::invalid(
-                "target_oid must differ from expected_old_oid",
-            ));
-        }
-        if req.allow_non_ff && !role.is_admin() {
-            return Err(AppError::forbidden("allow_non_ff requires repo admin role"));
-        }
-
-        let mut seen_prs = HashSet::new();
-        for spec in &req.merged_prs {
-            validate_oid(&spec.expected_head_oid).map_err(AppError::invalid)?;
-            if !seen_prs.insert(spec.number) {
-                return Err(AppError::invalid(format!(
-                    "duplicate PR #{} in merged_prs",
-                    spec.number
-                )));
-            }
-        }
-
-        let _guard = self.coordinator.lock_repo(repo.id).await;
-        // Reconcile any prior pending ref_ops for this repo BEFORE validating/starting a new land.
-        self.reconcile_pending_ref_ops_for_repo_locked(repo).await?;
-        // Ensure open PR head_oids match live refs before validating expected_head_oid.
-        self.reconcile_repo_prs_locked(repo, None).await?;
-
-        let repo_path = self.repo_path(&repo.org, &repo.name);
-        git::resolve_commit(&repo_path, &req.target_oid, self.config.git_timeout_secs).await?;
-
-        if req.expected_old_oid != ZERO_OID && !req.allow_non_ff {
-            let is_ff = git::is_ancestor(
-                &repo_path,
-                &req.expected_old_oid,
-                &req.target_oid,
-                self.config.git_timeout_secs,
-            )
-            .await?;
-            if !is_ff {
-                return Err(AppError::conflict(
-                    "target_oid is not a fast-forward descendant of expected_old_oid",
-                ));
-            }
-        }
-
-        // Verify live ref matches expected_old_oid before creating pending intent.
-        let full_ref = format!("refs/heads/{}", req.branch);
-        let live_oid = git::resolve_ref(&repo_path, &full_ref, self.config.git_timeout_secs)
-            .await?
-            .unwrap_or_else(|| ZERO_OID.to_string());
-        if live_oid != req.expected_old_oid {
-            return Err(AppError::with_details(
-                ErrorCode::Conflict,
-                format!(
-                    "branch '{}' is at {}, expected {}",
-                    req.branch, live_oid, req.expected_old_oid
-                ),
-                json!({ "branch": req.branch, "actual_oid": live_oid, "expected_old_oid": req.expected_old_oid }),
-            ));
-        }
-
-        // Tx 1: validate all merged_prs and write pending ref_ops intent.
-        let payload = LandDomainPayload {
-            actor_id: actor.id,
-            merged_prs: req.merged_prs.clone(),
-            idempotency,
-        };
-        let payload_json = serde_json::to_string(&payload)?;
-        let now = now_ms();
-
-        let ref_op_id = self.db.with_immediate_tx(|tx| {
-            for spec in &req.merged_prs {
-                let row = tx
-                    .query_row(
-                        "SELECT state, base_branch, head_oid, restacked_oid FROM pull_requests
-                         WHERE repo_id = ?1 AND number = ?2",
-                        params![repo.id, spec.number],
-                        |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, String>(1)?,
-                                r.get::<_, String>(2)?,
-                                r.get::<_, Option<String>>(3)?,
-                            ))
-                        },
-                    )
-                    .optional()?;
-                let Some((state_s, base_branch, head_oid, restacked_oid)) = row else {
-                    return Err(AppError::not_found(format!(
-                        "PR #{} not found in repository",
-                        spec.number
-                    )));
-                };
-                if state_s != "open" {
-                    return Err(AppError::conflict(format!(
-                        "PR #{} is '{state_s}', expected 'open'",
-                        spec.number
-                    )));
-                }
-                if base_branch != req.branch {
-                    return Err(AppError::conflict(format!(
-                        "PR #{} targets base branch '{base_branch}', not '{}'",
-                        spec.number, req.branch
-                    )));
-                }
-                let effective_head = restacked_oid.as_deref().unwrap_or(&head_oid);
-                if head_oid != spec.expected_head_oid && effective_head != spec.expected_head_oid {
-                    return Err(AppError::with_details(
-                        ErrorCode::Conflict,
-                        format!(
-                            "PR #{} head is {}, expected {}",
-                            spec.number, effective_head, spec.expected_head_oid
-                        ),
-                        json!({
-                            "pr": spec.number,
-                            "actual_head_oid": effective_head,
-                            "expected_head_oid": spec.expected_head_oid,
-                        }),
-                    ));
-                }
-            }
-
-            tx.execute(
-                "INSERT INTO ref_ops (repo_id, branch, expected_old_oid, target_oid, domain_payload_json, state, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
-                params![
-                    repo.id,
-                    req.branch,
-                    req.expected_old_oid,
-                    req.target_oid,
-                    payload_json,
-                    now
-                ],
-            )?;
-            Ok(tx.last_insert_rowid())
-        })?;
-
-        // Phase 2: Atomic Git CAS ref update.
-        let git_res = git::update_refs_atomic(
-            &repo_path,
-            &[RefUpdate {
-                ref_name: full_ref,
-                old_oid: req.expected_old_oid.clone(),
-                new_oid: req.target_oid.clone(),
-            }],
-            self.config.git_timeout_secs,
-        )
-        .await;
-
-        match git_res {
-            Ok(()) => {
-                let resp = self.finalize_land_op_committed(ref_op_id)?;
-                // Automatically restack open child PRs onto new branch tip (preserving approvals!).
-                if let Err(e) = self
-                    .restack_dependents_after_land_locked(repo, &resp.merged_prs, &resp.new_oid)
-                    .await
-                {
-                    tracing::warn!("post-land dependent restacking failed: {e}");
-                }
-                self.notify_events();
-                Ok(resp)
-            }
-            Err(err) => {
-                let _ = self.db.with_immediate_tx(|tx| {
-                    tx.execute(
-                        "UPDATE ref_ops SET state = 'aborted', error_text = ?1, completed_at = ?2
-                         WHERE id = ?3 AND state = 'pending'",
-                        params![err.message, now_ms(), ref_op_id],
-                    )?;
-                    Ok(())
-                });
-                Err(err)
-            }
-        }
-    }
 
     /// Idempotent completion of a committed `ref_ops` row (used both on normal land and crash recovery).
     pub fn finalize_land_op_committed(&self, ref_op_id: i64) -> AppResult<LandBranchResponse> {
@@ -1380,6 +1184,7 @@ impl AppState {
             )?;
 
             let payload: LandDomainPayload = serde_json::from_str(&payload_json)?;
+            let actor_id: i64 = tx.query_row("SELECT id FROM principals ORDER BY is_admin DESC, id LIMIT 1", [], |r| r.get(0))?;
             let merged_nums: Vec<i64> = payload.merged_prs.iter().map(|p| p.number).collect();
             let resp = LandBranchResponse {
                 branch: branch.clone(),
@@ -1415,13 +1220,13 @@ impl AppState {
                      SET state = 'merged', merged_commit_oid = ?1, merged_by = ?2,
                          merged_at = ?3, updated_at = ?3
                      WHERE repo_id = ?4 AND number = ?5 AND state = 'open'",
-                    params![target_oid, payload.actor_id, now, repo_id, spec.number],
+                    params![spec.commit_oid, actor_id, now, repo_id, spec.number],
                 )?;
                 if pr_updated == 1 {
                     insert_event_tx(
                         tx,
                         Some(repo_id),
-                        Some(payload.actor_id),
+                        Some(actor_id),
                         "pr.merged",
                         "pull_request",
                         &spec.number.to_string(),
@@ -1429,32 +1234,17 @@ impl AppState {
                             "number": spec.number,
                             "branch": branch,
                             "head_oid": spec.expected_head_oid,
-                            "merged_commit_oid": target_oid,
+                            "merged_commit_oid": spec.commit_oid,
                             "ref_op_id": ref_op_id,
                         }),
                     )?;
-                    // Milestone 4: auto-close issues referenced via `Closes #N` / `Fixes #N`.
-                    if let Ok((pr_title, pr_body)) = tx.query_row(
-                        "SELECT title, body FROM pull_requests WHERE repo_id = ?1 AND number = ?2",
-                        params![repo_id, spec.number],
-                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                    ) {
-                        crate::issues::auto_close_issues_for_pr_tx(
-                            tx,
-                            repo_id,
-                            payload.actor_id,
-                            spec.number,
-                            &pr_title,
-                            &pr_body,
-                        )?;
-                    }
                 }
             }
 
             insert_event_tx(
                 tx,
                 Some(repo_id),
-                Some(payload.actor_id),
+                Some(actor_id),
                 "branch.landed",
                 "branch",
                 &branch,
@@ -1467,18 +1257,32 @@ impl AppState {
                 }),
             )?;
 
-            if let Some(idem) = &payload.idempotency {
-                let body = serde_json::to_string(&resp)?;
-                tx.execute(
-                    "UPDATE idempotency_keys
-                     SET state = 'completed', status_code = 200, response_body = ?1
-                     WHERE principal_id = ?2 AND key = ?3",
-                    params![body, idem.principal_id, idem.key],
-                )?;
-            }
+            // The group, its entries and the group built on it, in the same transaction as the PRs.
+            tx.execute("UPDATE queue_batches SET state = 'landed', updated_at = ?1 WHERE id = ?2", params![now, payload.batch_id])?;
+            tx.execute(
+                "UPDATE queue_entries SET state = 'merged', batch_id = NULL, action_required_by = 'none', updated_at = ?1
+                 WHERE batch_id = ?2 AND state = 'in_batch'",
+                params![now, payload.batch_id],
+            )?;
+            tx.execute(
+                "UPDATE queue_batches SET parent_batch_id = NULL, updated_at = ?1 WHERE parent_batch_id = ?2 AND state = 'testing'",
+                params![now, payload.batch_id],
+            )?;
+            crate::queue::wake_conflicts_tx(tx, repo_id)?;
 
             Ok(resp)
         })
+    }
+
+    /// What follows a landing and may be repeated: PRs that stood on a merged one move onto the branch.
+    pub(crate) async fn after_land_locked(&self, repo: &Repo, landed: &LandBranchResponse) {
+        if let Err(e) = self.restack_dependents_after_land_locked(repo, &landed.merged_prs, &landed.new_oid).await {
+            tracing::warn!("moving the PRs above onto '{}' failed: {e}", landed.branch);
+        }
+        for &n in &landed.merged_prs {
+            self.delete_restacked_ref_locked(repo, n).await;
+        }
+        self.notify_events();
     }
 
     /// Reconcile any `ref_ops` stuck in `pending` state (crash or runtime Tx 2 failure).
@@ -1506,7 +1310,7 @@ impl AppState {
         Ok(handled)
     }
 
-    async fn reconcile_pending_ref_ops_for_repo_locked(&self, repo: &Repo) -> AppResult<usize> {
+    pub(crate) async fn reconcile_pending_ref_ops_for_repo_locked(&self, repo: &Repo) -> AppResult<usize> {
         // Re-query pending rows strictly inside `lock_repo` so aborted/committed ops are never resurrected.
         let pending: Vec<(i64, String, String, String)> = self.db.with_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -1535,8 +1339,8 @@ impl AppState {
             .unwrap_or_else(|| ZERO_OID.to_string());
 
             if live == target_oid {
-                self.finalize_land_op_committed(op_id)?;
-                self.notify_events();
+                let landed = self.finalize_land_op_committed(op_id)?;
+                self.after_land_locked(repo, &landed).await;
             } else if live == expected_old_oid {
                 self.db.with_immediate_tx(|tx| {
                     tx.execute(
@@ -2442,6 +2246,17 @@ impl AppState {
         Ok(())
     }
 
+    pub async fn advance_all_queues(&self) -> AppResult<()> {
+        for repo in self.list_all_repos()? {
+            for branch in repo.config.protected_branches.iter().filter(|b| !b.contains('*')) {
+                if let Err(e) = self.advance_queue(&repo, branch).await {
+                    tracing::warn!(repo = format!("{}/{}", repo.org, repo.name), branch, "queue pass failed: {e}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn run_reconcile_pass(&self) -> AppResult<()> {
         // 1. Reconcile any pending `ref_ops`.
         self.reconcile_pending_ref_ops().await?;
@@ -2465,19 +2280,14 @@ impl AppState {
             if let Err(e) = self.reconcile_repo_prs(&repo, None).await {
                 tracing::warn!(repo = format!("{}/{}", repo.org, repo.name), "PR reconcile error: {e}");
             }
-            if repo.config.queue.enabled {
-                for branch in &repo.config.protected_branches {
-                    if let Err(e) = self.advance_queue(&repo, branch).await {
-                        tracing::warn!(repo = format!("{}/{}", repo.org, repo.name), branch, "queue advance error: {e}");
-                    }
-                }
-            }
             if let Err(e) = self.prune_expired_trial_refs(&repo).await {
                 tracing::warn!(repo = format!("{}/{}", repo.org, repo.name), "trial ref prune error: {e}");
             }
         }
 
-        // 4. Prune expired idempotency keys.
+        self.advance_all_queues().await?;
+
+        // 5. Prune expired idempotency keys.
         let _ = self.db.with_immediate_tx(|tx| {
             tx.execute(
                 "DELETE FROM idempotency_keys WHERE expires_at < ?1",
@@ -2754,6 +2564,15 @@ impl AppState {
         });
     }
 
+    pub fn record_pushers(&self, repo_id: i64, principal_id: i64, updates: &[crate::hook::HookRefUpdate]) -> AppResult<()> {
+        self.db.with_immediate_tx(|tx| {
+            for u in updates.iter().filter(|u| u.new_oid != ZERO_OID) {
+                tx.execute("INSERT OR IGNORE INTO pushes (repo_id, oid, principal_id) VALUES (?1, ?2, ?3)", params![repo_id, u.new_oid, principal_id])?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn record_push_event(
         &self,
         repo_id: i64,
@@ -2818,12 +2637,6 @@ fn validate_repo_config(cfg: &RepoConfig) -> AppResult<()> {
         return Err(AppError::invalid(
             "queue.max_speculative_batches must be 1..=8",
         ));
-    }
-    if cfg.queue.stages.is_empty() || cfg.queue.stages.len() > 8 {
-        return Err(AppError::invalid("queue.stages must have 1..=8 stages"));
-    }
-    if cfg.queue.max_flaky_retries > 10 {
-        return Err(AppError::invalid("queue.max_flaky_retries must be 0..=10"));
     }
     for r in &cfg.approval_rules {
         if r.path_glob.trim().is_empty() || r.path_glob.len() > 256 {

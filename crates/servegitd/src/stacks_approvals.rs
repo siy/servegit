@@ -6,9 +6,48 @@ use crate::service::AppState;
 use rusqlite::{OptionalExtension, params};
 use serde_json::json;
 use servegit_core::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
+
+/// What approval needs to know of a PR's content. Kept per head: asked for every waiting PR in every pass of the queue.
+/// The branch below may move on meanwhile; then this names too many files and commits, never too few.
+pub struct PrFacts {
+    pub changed: ChangedFilesSummary,
+    pub commits: HashSet<String>,
+}
+pub type FactsKey = (i64, String, Option<String>, String);
 
 impl AppState {
+    pub(crate) async fn pr_facts(&self, repo: &Repo, pr: &PullRequest) -> AppResult<std::sync::Arc<PrFacts>> {
+        let head = pr.restacked_oid.as_deref().unwrap_or(&pr.head_oid);
+        let key: FactsKey = (pr.id, pr.base_branch.clone(), pr.depends_on_pr.and(pr.parent_base_oid.clone()), head.to_string());
+        if let Some(f) = self.pr_facts.lock().expect("pr facts").get(&key) {
+            return Ok(f.clone());
+        }
+        let below = key.2.as_deref();
+        let commits = git::commits_of(&self.repo_path(&repo.org, &repo.name), &pr.head_oid, &pr.base_branch, below, self.config.git_timeout_secs).await?;
+        let facts = std::sync::Arc::new(PrFacts { changed: self.pr_effective_changed_files(repo, pr).await?, commits });
+        let mut all = self.pr_facts.lock().expect("pr facts");
+        if all.len() >= 10_000 {
+            all.clear();
+        }
+        all.insert(key, facts.clone());
+        Ok(facts)
+    }
+
+    /// Everybody who pushed one of these commits.
+    fn pushers_of(&self, repo_id: i64, commits: &HashSet<String>) -> AppResult<HashSet<String>> {
+        self.db.with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT p.name FROM pushes u JOIN principals p ON p.id = u.principal_id WHERE u.repo_id = ?1 AND u.oid = ?2")?;
+            let mut out = HashSet::new();
+            for c in commits {
+                for name in stmt.query_map(params![repo_id, c], |r| r.get::<_, String>(0))? {
+                    out.insert(name?);
+                }
+            }
+            Ok(out)
+        })
+    }
+
     pub fn list_all_repos_public(&self) -> AppResult<Vec<Repo>> {
         self.db.with_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -224,6 +263,10 @@ impl AppState {
             return Err(AppError::forbidden(
                 "authors cannot approve their own pull request",
             ));
+        }
+
+        if self.pushers_of(repo.id, &self.pr_facts(repo, &pr).await?.commits)?.contains(&actor.name) {
+            return Err(AppError::forbidden("whoever pushed a commit of a pull request cannot approve it"));
         }
 
         let effective_head = pr.restacked_oid.as_deref().unwrap_or(&pr.head_oid).to_string();
@@ -801,18 +844,33 @@ impl AppState {
             Ok(out)
         })?;
 
+        let facts = self.pr_facts(repo, &pr).await?;
+        let pushers = self.pushers_of(repo.id, &facts.commits)?;
         let valid_approvers: BTreeSet<String> = approvals
             .iter()
             .filter(|a| {
                 a.state.is_valid()
                     && a.approver != pr.author
+                    && !pushers.contains(&a.approver)
                     && a.verified_head_oid == effective_head
             })
             .map(|a| a.approver.clone())
             .collect();
 
-        let changed = self.pr_effective_changed_files(repo, &pr).await?;
+        let changed = &facts.changed;
         let mut missing_rules = Vec::new();
+
+        // A file no rule speaks of may be approved by nobody; with no rules at all that is every PR. One approval is the least.
+        let covered = |path: &str| repo.config.approval_rules.iter().any(|r| glob_match(&r.path_glob, path));
+        let open = changed.files.iter().find(|f| !covered(&f.path) || f.old_path.as_deref().is_some_and(|p| !covered(p)));
+        if open.is_some() || repo.config.approval_rules.is_empty() || valid_approvers.is_empty() {
+            missing_rules.push(ApprovalMissingRule {
+                path_glob: open.map_or("**".into(), |f| format!("no rule covers {}", f.path)),
+                needed: 1,
+                have: valid_approvers.len() as u32,
+                missing_approvers: vec![],
+            });
+        }
 
         for rule in &repo.config.approval_rules {
             let rule_applies = changed.truncated

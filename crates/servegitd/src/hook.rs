@@ -299,6 +299,11 @@ fn evaluate_pre_receive(state: &AppState, req: &HookRequest) -> HookResponse {
         };
     }
 
+    // Before any ref moves: a commit on a branch always has its pushers on record.
+    if let Err(e) = state.record_pushers(repo_id, principal_id, &req.updates) {
+        return HookResponse { allowed: false, message: Some(format!("failed to record the push: {e}")) };
+    }
+
     state
         .hook_sessions
         .record_updates(&req.token, req.updates.clone());

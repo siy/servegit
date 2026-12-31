@@ -352,6 +352,20 @@ pub async fn merge_base(
     Ok(None)
 }
 
+/// The commits a PR brings: reachable from its head, not from its base branch nor from the head it stands on.
+pub async fn commits_of(repo_path: &Path, head: &str, base_branch: &str, below: Option<&str>, timeout_secs: u64) -> AppResult<std::collections::HashSet<String>> {
+    validate_oid(head).map_err(AppError::invalid)?;
+    let not_base = format!("^refs/heads/{base_branch}");
+    let not_below = below.map(|b| format!("^{b}"));
+    let mut args = vec!["rev-list", head, not_base.as_str()];
+    args.extend(not_below.as_deref());
+    let out = run_git_output(Some(repo_path), &args, None, timeout_secs).await?;
+    if !out.status.success() {
+        return Err(AppError::internal(format!("git rev-list failed: {}", String::from_utf8_lossy(&out.stderr).trim())));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect())
+}
+
 /// Atomically apply one or more ref updates using NUL-delimited `git update-ref --stdin -z`.
 /// Retries briefly on transient `packed-refs.lock` contention.
 pub async fn update_refs_atomic(
