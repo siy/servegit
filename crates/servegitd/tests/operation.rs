@@ -750,17 +750,26 @@ async fn the_nightly_repack_drops_no_object_and_pushes_go_on() {
         file.set_modified(std::time::SystemTime::now() - Duration::from_secs(days * 24 * 3600)).unwrap();
     }
 
-    site.slow_git("repack", 5);
+    let repack_runs = async |mark: &str, site: &Site| {
+        let start = Instant::now();
+        while processes(mark) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(90), "{}", site.log());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     // A little ahead: the hour may end while the server starts.
     let hour = (now + 5) / 3600 % 24;
+    site.slow_git("repack", 77);
     site.restart_with(&format!("repack_hour_utc = {hour}\n")).await;
-    let packed = site.repo().join("packed-refs");
-    let start = Instant::now();
-    while !std::fs::read_to_string(&packed).is_ok_and(|refs| refs.contains("refs/heads/topic")) {
-        assert!(start.elapsed() < Duration::from_secs(90), "{}", site.log());
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    repack_runs("sleep 77", &site).await;
+    assert!(std::fs::read_to_string(site.repo().join("packed-refs")).unwrap().contains("refs/heads/topic"));
+
+    // A stop ends it with all its processes: a git left alone would keep the next start from beginning.
+    site.slow_git("repack", 8);
+    site.restart_with("").await;
+    assert_eq!(processes("sleep 77"), 0);
+    repack_runs("sleep 8", &site).await;
 
     // The repack runs. A backup waits for its end, a push does not wait for either.
     let archive = site.path("backup.tar");

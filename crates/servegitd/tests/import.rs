@@ -37,6 +37,7 @@ fn import_fills_an_empty_repository_while_the_daemon_is_stopped() {
     }
     let import = || -> Output { servegitd(&data).args(["import", "acme/app"]).arg(&source).output().unwrap() };
     let error = |o: &Output| String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(error(&import()).contains("init-admin"));
     assert!(servegitd(&data).arg("init-admin").output().unwrap().status.success());
 
     // The daemon runs: refused, nothing is made.
