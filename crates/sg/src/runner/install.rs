@@ -1,7 +1,7 @@
 //! `sg runner install` and `sg runner remove`: the places of a build machine under systemd. What keeps a build away from
 //! the token is checked by `sg runner start` at each start of a place, and not here.
 
-use super::start::{ANSWER, ssh_with_key};
+use super::start::{ANSWER, ls_remote, ssh_with_key};
 use super::{ACCESS, KNOWN_HOSTS, PROGRAM, Settings, UNIT_FILE};
 use crate::*;
 use nix::sys::stat::{Mode, umask};
@@ -27,6 +27,15 @@ pub fn install(folder: Option<PathBuf>, places: u16, memory: u16, command: &[Str
     for (program, version, package) in [("git", "--version", "git"), ("ssh", "-V", "openssh-client")] {
         if Command::new(program).arg(version).output().is_err() {
             return Err(CliErr::generic(format!("{program} is not installed (Debian: apt-get install {package})")));
+        }
+    }
+    if !has_access(&ACCESSES) {
+        for (folder, is_ours) in FOLDERS {
+            if let Some(name) = of_others(Path::new(folder), is_ours).into_iter().find(|name| name != "lost+found") {
+                return Err(CliErr::generic(format!(
+                    "{folder} is there already, with {name} in it, and not of a runner. It has to be the runner's alone: move away what is in it"
+                )));
+            }
         }
     }
     let folder = folder.filter(|from| !Path::new(ACCESS).exists() || from.canonicalize().ok() != Path::new(ACCESS).canonicalize().ok());
@@ -93,11 +102,11 @@ pub fn install(folder: Option<PathBuf>, places: u16, memory: u16, command: &[Str
                     changed.push(format!("the access rights of {ACCESS}"));
                 }
                 if new_program {
-                    let beside = format!("{PROGRAM}.new"); // a program that runs cannot be written to, only replaced
-                    std::fs::copy(&own, &beside).map_err(|e| at(&beside, e))?;
-                    chown(&beside, Some(0), Some(0)).map_err(|e| at(&beside, e))?;
-                    std::fs::set_permissions(&beside, std::fs::Permissions::from_mode(0o755)).map_err(|e| at(&beside, e))?;
-                    std::fs::rename(&beside, PROGRAM).map_err(|e| at(PROGRAM, e))?;
+                    let beside = NEW_PROGRAM; // a program that runs cannot be written to, only replaced
+                    std::fs::copy(&own, beside).map_err(|e| at(beside, e))?;
+                    chown(beside, Some(0), Some(0)).map_err(|e| at(beside, e))?;
+                    std::fs::set_permissions(beside, std::fs::Permissions::from_mode(0o755)).map_err(|e| at(beside, e))?;
+                    std::fs::rename(beside, PROGRAM).map_err(|e| at(PROGRAM, e))?;
                     changed.push(PROGRAM.into());
                 }
                 if new_unit {
@@ -188,13 +197,13 @@ pub fn remove(now: bool) -> Result<(), CliErr> {
     of_this_machine()?;
     let name = Settings::read(Path::new(ACCESS)).ok().and_then(|settings| settings.name);
     let places: Vec<String> = present_places()?.into_iter().collect();
-    // The access goes last. A second one is of an `install` that was killed.
-    let has_access = [ACCESS, NEW_ACCESS].iter().any(|folder| FILES.iter().any(|name| Path::new(folder).join(name).exists()));
-    if places.is_empty() && !has_access && !Path::new(UNIT_FILE).exists() && our_users()?.is_empty() {
+    if places.is_empty() && !has_access(&ACCESSES) && !Path::new(UNIT_FILE).exists() && our_users()?.is_empty() {
         println!("There is no runner of `sg runner install` on this machine");
         return Ok(());
     }
     end(&places, now)?;
+    // Whatever fails or is killed from here on, nobody finds them any more.
+    take_secrets(&ACCESSES)?;
     let mut removed = places.clone();
     // The unit, what `systemctl edit` has put beside it, and the links that start the places with the machine.
     let started = std::fs::read_dir(Path::new(UNITS).join(STARTED)).into_iter().flatten();
@@ -210,18 +219,18 @@ pub fn remove(now: bool) -> Result<(), CliErr> {
         remove_user(&name)?;
         removed.push(format!("user {name}"));
     }
+    removed.extend(gone(Path::new(NEW_PROGRAM))?);
     let mut left = vec![PROGRAM.to_string(), "git".into()];
-    let is_number = |name: &str| name.parse::<u16>().is_ok();
-    for (folder, is_ours) in [(WORK, &is_number as &dyn Fn(&str) -> bool), (NEW_ACCESS, &is_access), (ACCESS, &is_access)] {
+    for (folder, is_ours) in FOLDERS {
         match clear(Path::new(folder), is_ours)? {
             Cleared::NotThere => {}
             Cleared::Gone => removed.push(folder.into()),
-            Cleared::HasMore => left.push(format!("in {folder} what is not of sg")),
+            Cleared::Left(what) => left.push(what),
         }
     }
     println!(
         "Removed: {}\nLeft: {}, and what the runners wrote into the journal\n\
-        The server still knows the runner. There, as an admin: sg principal disable {}",
+        Its login is valid until sg server retire, or as an admin of the server: sg principal disable {}",
         removed.join(", "),
         left.join(", "),
         name.as_deref().unwrap_or("NAME")
@@ -247,6 +256,30 @@ const SETTINGS: &str = "runner.toml";
 /// The files of `sg runner add`.
 const FILES: [&str; 5] = [SETTINGS, "token", "key", "key.pub", KNOWN_HOSTS];
 const NEW_ACCESS: &str = "/etc/servegit-runner.new";
+/// The second one is of an `install` that was killed.
+const ACCESSES: [&str; 2] = [ACCESS, NEW_ACCESS];
+const NEW_PROGRAM: &str = "/usr/local/bin/sg.new";
+/// What is the runner's in its folders. The access goes last: by it `has_access` knows a machine that is half done.
+const FOLDERS: [(&str, fn(&str) -> bool); 3] = [(WORK, is_number), (NEW_ACCESS, is_access), (ACCESS, is_access)];
+
+/// `install` writes these files before all else, and `remove` takes the last of them at its end.
+fn has_access(folders: &[&str]) -> bool {
+    folders.iter().any(|folder| FILES.iter().any(|name| Path::new(folder).join(name).exists()))
+}
+
+fn take_secrets(folders: &[&str]) -> Result<(), CliErr> {
+    for folder in folders {
+        for name in ["token", "key"] {
+            gone(&Path::new(folder).join(name))?;
+        }
+    }
+    Ok(())
+}
+
+fn of_others(folder: &Path, is_ours: fn(&str) -> bool) -> Vec<String> {
+    let inside = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    inside.map(|entry| entry.file_name().to_string_lossy().into_owned()).filter(|name| !is_ours(name)).collect()
+}
 
 struct Access(Vec<(&'static str, Vec<u8>)>);
 
@@ -285,7 +318,7 @@ impl Access {
                 std::fs::rename(other.path(), new.join(other.file_name())).map_err(|e| at(&other.path().display().to_string(), e))?;
             }
         }
-        clear(Path::new(ACCESS), &is_access)?;
+        clear(Path::new(ACCESS), is_access)?;
         std::fs::rename(new, ACCESS).map_err(|e| at(ACCESS, e))
     }
 }
@@ -294,45 +327,41 @@ fn is_access(name: &str) -> bool {
     FILES.contains(&name)
 }
 
+fn is_number(name: &str) -> bool {
+    name.parse::<u16>().is_ok()
+}
+
 #[derive(Debug, PartialEq)]
 enum Cleared {
     NotThere,
     Gone,
-    HasMore,
+    Left(String),
 }
 
 /// Takes what is ours out of a folder, and the folder itself if nothing else is in it. If the folder is a link, what is
 /// ours goes from where it leads to, and the link.
-fn clear(folder: &Path, is_ours: &dyn Fn(&str) -> bool) -> Result<Cleared, CliErr> {
+fn clear(folder: &Path, is_ours: fn(&str) -> bool) -> Result<Cleared, CliErr> {
     let failed = |e: std::io::Error| at(&folder.display().to_string(), e);
     let is_link = match folder.symlink_metadata() {
         Ok(found) => found.is_symlink(),
         Err(e) if e.kind() == NotFound => return Ok(Cleared::NotThere),
         Err(e) => return Err(failed(e)),
     };
-    let mut has_more = false;
-    match std::fs::read_dir(folder) {
-        Err(e) if e.kind() == NotFound => {} // a link that leads nowhere
-        inside => {
-            for entry in inside.map_err(failed)? {
-                let entry = entry.map_err(failed)?;
-                match entry.file_name().to_str().is_some_and(is_ours) {
-                    true => drop(gone(&entry.path())?),
-                    false => has_more = true,
-                }
-            }
+    let real = folder.canonicalize().unwrap_or(folder.into()); // of a link that leads nowhere there is no other
+    let mut left = of_others(&real, is_ours);
+    for entry in std::fs::read_dir(&real).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_ours(&name) && !delete(&entry.path()).map_err(failed)? {
+            left.push(format!("{name} with a disk that is mounted there"));
         }
     }
-    let removed = match (is_link, has_more) {
-        (true, _) => std::fs::remove_file(folder),
-        (false, true) => return Ok(Cleared::HasMore),
-        (false, false) => std::fs::remove_dir(folder),
-    };
-    match removed {
-        // A disk that is mounted there: it is empty now.
-        Err(e) if e.kind() != ResourceBusy => Err(failed(e)),
-        _ => Ok(Cleared::Gone),
+    if is_link {
+        std::fs::remove_file(folder).map_err(failed)?;
+    } else if left.is_empty() && !delete(folder).map_err(failed)? {
+        return Ok(Cleared::Left(format!("{}, empty, for a disk is mounted there", folder.display())));
     }
+    left.sort();
+    Ok(if left.is_empty() { Cleared::Gone } else { Cleared::Left(format!("in {}: {}", real.display(), left.join(", "))) })
 }
 
 /// Says whether something had to be changed for it.
@@ -382,20 +411,35 @@ fn our_users() -> Result<BTreeSet<String>, CliErr> {
 
 fn remove_user(name: &str) -> Result<(), CliErr> {
     done(Command::new("userdel").arg(name))?;
-    gone(&Path::new(WORK).join(name.trim_start_matches("build"))).map(|_| ())
+    let work = Path::new(WORK).join(name.trim_start_matches("build"));
+    delete(&work).map_err(|e| at(&work.display().to_string(), e)).map(|_| ())
 }
 
+/// Its path, if it was there.
 fn gone(path: &Path) -> Result<Option<String>, CliErr> {
-    let removed = match path.symlink_metadata() {
+    let name = path.display().to_string();
+    if path.symlink_metadata().is_err_and(|e| e.kind() == NotFound) {
+        return Ok(None);
+    }
+    match delete(path) {
+        Ok(true) => Ok(Some(name)),
+        Ok(false) => Err(at(&name, ResourceBusy.into())),
+        Err(e) => Err(at(&name, e)),
+    }
+}
+
+/// No if a disk is mounted there or below: that stays, and what is on it goes as far as the first such place.
+fn delete(path: &Path) -> std::io::Result<bool> {
+    let deleted = match path.symlink_metadata() {
         Ok(found) if found.is_dir() => std::fs::remove_dir_all(path),
         Ok(_) => std::fs::remove_file(path),
-        Err(e) if e.kind() == NotFound => return Ok(None),
         Err(e) => Err(e),
     };
-    // A disk that is mounted there: it is empty now.
-    let removed = removed.or_else(|e| if e.kind() == ResourceBusy { Ok(()) } else { Err(e) });
-    removed.map_err(|e| at(&path.display().to_string(), e))?;
-    Ok(Some(path.display().to_string()))
+    match deleted {
+        Err(e) if e.kind() == ResourceBusy => Ok(false),
+        Err(e) if e.kind() != NotFound => Err(e),
+        _ => Ok(true),
+    }
 }
 
 /// All places that systemd knows of or would start with the machine, whatever their number.
@@ -498,14 +542,15 @@ fn ask_server(settings: &Settings) -> Result<(), CliErr> {
     let token = std::fs::read_to_string(folder.join("token")).map_err(|e| at("token", e))?;
     match who_am_i(server)?.bearer_auth(token.trim()).send() {
         Ok(answer) if answer.status().is_success() => {}
-        Ok(answer) => return no("the server refuses their token", format!("{server} says {}", answer.status())),
+        Ok(answer) => return no("the server refuses their token", format!("{server} says {}. sg server retire first, then add", answer.status())),
         Err(e) => return no("the server does not answer", reason(&e)),
     }
     let Some(repo) = &settings.repo else { return Ok(()) };
     let mut ssh = ssh_with_key(folder, &folder.join("key"))?;
     ssh.push(" -o BatchMode=yes -o ConnectTimeout=10");
-    let mut git_asks = Command::new("git");
-    git_asks.args(["ls-remote", "-q", "--", &format!("{}/{repo}.git", git.trim_end_matches('/')), "HEAD"]);
+    let argv = ls_remote(&format!("{}/{repo}.git", git.trim_end_matches('/')));
+    let mut git_asks = Command::new(&argv[0]);
+    git_asks.args(&argv[1..]);
     git_asks.env("GIT_SSH_COMMAND", ssh).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null");
     match done(&mut git_asks) {
         Ok(_) => Ok(()),
@@ -646,16 +691,36 @@ mod tests {
             std::fs::write(folder.join(name), "").unwrap();
         }
         let is_there = |name: &str| folder.join(name).exists();
-        assert_eq!(clear(&folder, &is_access).ok(), Some(Cleared::HasMore));
+        let path = folder.canonicalize().unwrap().display().to_string();
+        assert_eq!(clear(&folder, is_access).ok(), Some(Cleared::Left(format!("in {path}: 1, note"))));
         assert!(!is_there("token") && is_there("1/log") && is_there("note"));
 
         let link = folder.with_extension("link");
         std::os::unix::fs::symlink(&folder, &link).unwrap();
-        assert_eq!(clear(&link, &|name| name == "1").ok(), Some(Cleared::Gone));
+        assert_eq!(clear(&link, is_number).ok(), Some(Cleared::Left(format!("in {path}: note"))));
         assert!(link.symlink_metadata().is_err() && !is_there("1") && is_there("note"));
 
-        assert_eq!(clear(&folder, &|name| name == "note").ok(), Some(Cleared::Gone));
-        assert_eq!(clear(&folder, &is_access).ok(), Some(Cleared::NotThere));
+        assert_eq!(clear(&folder, |name| name == "note").ok(), Some(Cleared::Gone));
+        assert_eq!(clear(&folder, is_access).ok(), Some(Cleared::NotThere));
+    }
+
+    #[test]
+    fn without_token_and_key_every_file_of_the_access_still_says_that_a_runner_was_here() {
+        let folder = std::env::temp_dir().join(format!("servegit-access-test-{}", std::process::id()));
+        let new = folder.join("new");
+        std::fs::create_dir_all(&new).unwrap();
+        let folders = [folder.to_str().unwrap(), new.to_str().unwrap()];
+        for name in FILES {
+            for place in [&folder, &new] {
+                assert!(!has_access(&folders));
+                std::fs::write(place.join(name), "").unwrap();
+                assert!(has_access(&folders), "{name}");
+                assert!(take_secrets(&folders).is_ok());
+                assert_eq!(place.join(name).exists(), !["token", "key"].contains(&name), "{name}");
+                std::fs::remove_file(place.join(name)).unwrap_or_default();
+            }
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

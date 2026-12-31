@@ -278,7 +278,7 @@ impl Runner {
     }
 
     fn ask_git(&self, url: &str, while_waiting: WhileWaiting) -> Result<Option<i32>, Stop> {
-        let argv = words(&[&"git", &"ls-remote", &"-q", &"--", &url, &"HEAD"]);
+        let argv = ls_remote(url);
         let env = self.with_key(self.git_alone()?);
         self.keepers.run(Program { argv, cwd: &self.work, env, limit: ANSWER, as_build_user: false }, while_waiting)
     }
@@ -422,7 +422,7 @@ impl Runner {
         let bare = repos.join(format!("{}.git", job.repo));
         let alone = self.git_alone()?;
         output(Command::new("git").args(["init", "-q", "--bare"]).arg(&bare).envs(alone.clone()))?;
-        let fetch = words(&[&"git", &"-C", &bare, &"fetch", &"-q", &"--no-tags", &"--", &url, &format!("+{}:refs/job", variant.target_ref)]);
+        let fetch = git_fetch(&bare, &url, &variant.target_ref);
         let ours: Vec<_> = std::env::vars_os().collect();
         let mut fetch = || {
             let env = self.with_key(alone.clone());
@@ -758,9 +758,35 @@ fn check_build_user(name: &str, secrets: &[&Path], work: &Path) -> Result<(User,
     Ok((user, lock))
 }
 
+/// Root runs these with an address out of a file: behind `--` it is never an option.
+pub fn ls_remote(url: &str) -> Vec<OsString> {
+    words(&[&"git", &"ls-remote", &"-q", &"--", &url, &"HEAD"])
+}
+
+fn git_fetch(bare: &Path, url: &str, from: &str) -> Vec<OsString> {
+    words(&[&"git", &"-C", &bare, &"fetch", &"-q", &"--no-tags", &"--", &url, &format!("+{from}:refs/job")])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_that_git_would_take_as_an_option_runs_nothing() {
+        let folder = std::env::temp_dir().join(format!("servegit-address-{}", std::process::id()));
+        let bare = folder.join("bare.git");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(Command::new("git").args(["init", "-q", "--bare"]).arg(&bare).status().unwrap().success());
+        let ran = folder.join("ran");
+        let touch = format!("touch {}", ran.display());
+        for url in [format!("--upload-pack={touch};"), format!("ext::{touch}"), format!("ssh://-oProxyCommand={touch}/x")] {
+            for argv in [ls_remote(&url), git_fetch(&bare, &url, "refs/heads/main")] {
+                let end = Command::new(&argv[0]).args(&argv[1..]).current_dir(&folder).output().unwrap();
+                assert!(!end.status.success() && !ran.exists(), "{argv:?}");
+            }
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn a_program_that_failed_or_is_not_there_is_named_without_the_settings_it_got() {

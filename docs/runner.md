@@ -24,8 +24,8 @@ sg server list -R default/demo                  # what each may take, what it bu
 sg server retire ops@build1.example.org         # waits for its running builds; --now stops them, another builder takes their jobs
 ```
 
-`retire` takes everything away there but `sg` itself and files that are not of the runner, and the server lets this
-builder in no more. If the machine is gone or hangs, `retire --now` does the second half alone. A machine that comes back gets a new login, `build1.example.org_2`.
+`retire` takes everything away there but `sg` itself, and the server lets this builder in no more. It names what else
+stays: files that are not of the runner, and a disk that is mounted at its work folder. If the machine is gone or hangs, `retire --now` does the second half alone. A machine that comes back gets a new login, `build1.example.org_2`.
 
 It takes trials and checks of pull requests; `--for queue` makes one for [the merge queue](#the-merge-queue). All places
 together may use 90 percent of the machine's memory, each an equal share; `--memory 60` makes it 60. The builder gets
@@ -38,7 +38,13 @@ release for the builder: `--program FILE`.
 | `the server does not answer`, `git cannot read` | the addresses in `/etc/servegit-runner/runner.toml` on the builder have to be right from there: no `127.0.0.1` if the server is another machine |
 | `the server refuses their token` | somebody has disabled its login: `sg server retire` first |
 | `does not stay up:` and a reason | the reason is a way for a build to reach the token. Mostly: use `https`, or a port below 1024 |
+| `is there already, with` and a name | a folder of the runner holds what is of somebody else: move that away. An empty disk may be mounted there |
 | `git is not installed` | install git and the client of ssh |
+
+If your terminal closes while `add` runs, type the same line again. If you do not want the builder any more, or it happened
+while the access was copied: `sg server retire ops@build1.example.org` makes its login void. Until then that is valid, and
+its token may lie in `servegit-access-*` in `$TMPDIR` or `/tmp` here and in `~/servegit.*` there. After it these folders
+are worth nothing: delete them.
 
 Why does a builder take no work? `sg server list` says what it may take and when it was last heard, `sg job list` whether
 there is work of that kind, and `journalctl -fu 'servegit-runner@*'` on the builder what its runners do. And however many
