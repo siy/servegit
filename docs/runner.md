@@ -1,8 +1,9 @@
 # The runner
 
 The runner claims a job, checks its commit out, runs one command on it and reports the verdict. It is a part of `sg`: a
-build machine needs Linux, that one file and git with ssh. It builds one job at a time: start as many as the machine can
-bear, each with a `--work` of its own. `sg runner start --help` has every option and what the command is told.
+build machine needs Linux, that one file and git 2.32 or newer with ssh. An older git works, but does read the settings
+of the machine. The runner builds one job at a time: start as many as the machine can bear, each with a `--work` of its
+own. `sg runner start --help` has every option and what the command is told.
 
 ## Set-up
 
