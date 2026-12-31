@@ -52,9 +52,43 @@ What stays open:
   of a cloud machine.
 - Memory, disk and the number of processes are not limited here. Set limits for the build user or the service.
 
-`--command-isolates` is for builds that keep themselves away, or that need a container engine. It is your word, and
-nothing is checked. If the word is wrong a build can read the credentials of the machine. The token of such a runner
-must never carry `queue_stage`.
+`--command-isolates` is your word that the command itself keeps the build away, and nothing is checked. If the word is
+wrong, or if the build itself may use a container engine, it can read the credentials of the machine. The token of such a
+runner must never carry `queue_stage`.
+
+## A container for each build
+
+The command can start a container that sees the working copy and nothing else of the machine:
+
+```sh
+#!/bin/sh
+# One container for each build. This file belongs to the machine of the runner, not to the repository.
+name=servegit-build-$SERVEGIT_JOB
+trap 'docker kill "$name"' TERM
+docker rm -f "$name" >/dev/null 2>&1        # left behind when the runner was killed
+docker run --rm --init --name "$name" --user "$(id -u):$(id -g)" \
+    --cpus 2 --memory 4g --pids-limit 1000 \
+    -v "$PWD:/src" -w /src -v "$SERVEGIT_FAILED_TESTS:/failed-tests" \
+    -e SERVEGIT_FAILED_TESTS=/failed-tests -e SERVEGIT_PROFILE \
+    debian:bookworm-slim sh ci/build.sh &
+wait $!
+code=$?
+[ $code = 125 ] && exit 75                  # docker itself failed: another runner takes the job
+exit $code
+```
+
+Put it on the machine of the runner, for example as `/etc/servegit-runner/build.sh`, with your image and your limits. The
+runner's user needs the right to use docker, and no root:
+
+```sh
+servegit-runner.py --server http://127.0.0.1:8080 --git ssh://git@127.0.0.1:2222 \
+    --token-file ./runner-token --ssh-key ./runner-key --work ./runner-work \
+    --command-isolates -- sh /etc/servegit-runner/build.sh
+```
+
+The build must not get the socket of docker, a folder of the machine or `--privileged`: then your word holds, and this
+runner may build for the queue. The container ends with its build, also when the runner is stopped or killed. Add
+`--network none` if the build needs no network.
 
 ## The merge queue
 

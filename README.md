@@ -63,7 +63,12 @@ The programs are `target/release/servegitd` (the server) and `target/release/sg`
 
 ## Start in five minutes
 
-All of it on one machine. You need a repository with a branch `main` and an SSH key.
+All of it on one machine, in the folder of this source after `cargo build --release`. You need a repository with a branch
+`main` and an SSH key. In each terminal first:
+
+```bash
+export PATH=$PWD/target/release:$PATH
+```
 
 **1. The server, with your repository in it.** Nobody can push to `main`, so its first content is imported before the start.
 
@@ -80,7 +85,7 @@ servegitd serve                                            # API on 127.0.0.1:80
 ```bash
 export TOKEN=sg_...                                        # the token of "admin"
 sg auth login --url http://127.0.0.1:8080 --token $TOKEN
-sg principal create dev
+sg principal create dev --kind user
 sg principal add-key dev --title laptop --file ~/.ssh/id_ed25519.pub
 sg repo add-member dev --role write -R default/demo
 curl -sf -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
@@ -103,7 +108,8 @@ python3 runner/servegit-runner.py --server http://127.0.0.1:8080 --git ssh://git
     --token-file ./runner-token --ssh-key ./runner-key --work ./runner-work --command-isolates -- true
 ```
 
-**4. A pull request.** In a third terminal; the developer pushes, the admin approves:
+**4. A pull request.** In a third terminal; the developer pushes, the admin approves. The first
+connection asks whether you trust the server's host key; the runner relies on that answer too.
 
 ```bash
 git clone ssh://git@127.0.0.1:2222/default/demo.git && cd demo
@@ -117,7 +123,7 @@ sg --token $DEV pr enqueue 1
 sg pr approve 1
 
 sg pr view 1                                               # merged, a few seconds later
-git pull origin main
+git switch main && git pull
 ```
 
 ## Documentation

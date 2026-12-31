@@ -21,8 +21,8 @@ has to be said:
                        EVERY process of USER is killed before and after each build. Two runners on one machine need
                        two of them.
   --command-isolates   Your word that COMMAND itself keeps the build away; nothing is checked. If it does not, or
-                       if it needs a container engine, a build can read the credentials of this machine: the token
-                       of this runner must then never carry the kind queue_stage.
+                       if the build itself may use a container engine, a build can read the credentials of this
+                       machine: the token of this runner must then never carry the kind queue_stage.
 git goes over ssh with the key --ssh-key and no other; $GIT_SSH_COMMAND may say more about how.
 
 SIGTERM ends the present build without a verdict, and its job goes to another runner. SIGUSR1, and the moment --until
