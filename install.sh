@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-REPO="${SERVEGIT_REPO:-siy/servegit}"
+REPO="${SERVEGIT_RELEASES:-siy/servegit}" # the GitHub repository with the releases
 VERSION="${SERVEGIT_VERSION:-latest}"
 
 if [ -n "${SERVEGIT_INSTALL_DIR:-}" ]; then
