@@ -3,6 +3,37 @@
 A protected branch (default: `main`) moves in one way: the queue lands a group of approved pull requests whose build was
 green. Nobody can push to it, an admin neither. The first content comes with [`servegitd import`](operation.md#first-content).
 
+## Why a queue
+
+Two changes can each be green and break `main` together: pull request 1 gives a function a new name, 2 adds a call with
+the old name. Each was built on a `main` without the other. So the queue builds what `main` will be, with everything that
+lands before, and only then moves it. One build for several PRs saves time; a red one is taken apart.
+
+An example: 1 and 2 as above, and 3 changes a text. All three are approved and in the queue.
+
+| build | verdict | what follows |
+|---|---|---|
+| `main` + 1 + 2 + 3 | red | one of them is at fault, or two together: try fewer |
+| `main` + 1 + 2 | red | fewer still |
+| `main` + 1 | green | **1 is merged** |
+| `main` + 1 + 2 | red | 1 is in `main` by now, so it is 2: **2 leaves the queue**, `check_failed` |
+| `main` + 1 + 3 | green | **3 is merged** |
+
+What the queue builds ahead in the meantime and throws away again is left out here.
+
+The author of 2 merges `main`, puts the call right, pushes, gets a new approval and calls `sg pr enqueue 2` again. Nobody
+had to do anything for 1 and 3.
+
+**My PR does not move. What do I look at?**
+
+1. `sg pr wait <n>` ends at once if it is merged, has left the queue or needs somebody, and says why. If it goes on
+   waiting, stop it and look further.
+2. `sg --json queue status`: is the PR in `entries`? If not, it was never put in: `sg pr enqueue <n>`. If it is, its
+   `waiting_reason` is explained under [Every state and reason](#every-state-and-reason).
+3. `sg queue status`: `paused=true` means that no new build starts. A group whose job stays `queued` has no free runner that takes such
+   jobs. `attempts=2/3` means that a build ended without a verdict and is tried again.
+4. It was red: `sg job list --kind queue_stage --state failed`, then `sg job view <id>` shows the end of the log.
+
 ## The way of a pull request
 
 ```sh
