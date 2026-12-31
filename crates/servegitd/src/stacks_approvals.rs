@@ -19,7 +19,9 @@ pub type FactsKey = (i64, String, Option<String>, String);
 impl AppState {
     pub(crate) async fn pr_facts(&self, repo: &Repo, pr: &PullRequest) -> AppResult<std::sync::Arc<PrFacts>> {
         let head = pr.restacked_oid.as_deref().unwrap_or(&pr.head_oid);
-        let key: FactsKey = (pr.id, pr.base_branch.clone(), pr.depends_on_pr.and(pr.parent_base_oid.clone()), head.to_string());
+        // Commits up to `parent_base_oid` are the parent's, also after it landed, for as long as the PR is what the restack made of it.
+        let below = if pr.depends_on_pr.is_some() || pr.restacked_oid.is_some() { pr.parent_base_oid.clone() } else { None };
+        let key: FactsKey = (pr.id, pr.base_branch.clone(), below, head.to_string());
         if let Some(f) = self.pr_facts.lock().expect("pr facts").get(&key) {
             return Ok(f.clone());
         }
@@ -985,6 +987,7 @@ impl AppState {
         };
         match outcome {
             MergeOutcome::Clean { tree_oid } => {
+                let commits = &self.pr_facts(repo, &pr).await?.commits;
                 let msg = format!("restack PR #{child} onto {} after PR #{parent} landed", &onto[..8]);
                 let restacked = merge::commit_tree(&path, &tree_oid, &[onto], &msg, "servegit", "servegit@local", secs).await?;
                 let ref_name = format!("refs/pull/{child}/restacked");
@@ -994,7 +997,7 @@ impl AppState {
                     let now = now_ms();
                     tx.execute(
                         "UPDATE pull_requests
-                         SET depends_on_pr_id = NULL, parent_base_oid = NULL, base_oid = ?1, restacked_oid = ?2, updated_at = ?3
+                         SET depends_on_pr_id = NULL, base_oid = ?1, restacked_oid = ?2, updated_at = ?3
                          WHERE id = ?4 AND state = 'open'",
                         params![onto, restacked, now, pr.id],
                     )?;
@@ -1002,6 +1005,18 @@ impl AppState {
                         "INSERT OR IGNORE INTO pr_head_history (pr_id, head_oid, recorded_at) VALUES (?1, ?2, ?3)",
                         params![pr.id, restacked, now],
                     )?;
+                    // The commit is the work of whoever opened the PR and pushed its commits.
+                    tx.execute(
+                        "INSERT OR IGNORE INTO pushes (repo_id, oid, principal_id) SELECT ?1, ?2, id FROM principals WHERE name = ?3",
+                        params![repo.id, restacked, pr.author],
+                    )?;
+                    for oid in commits {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO pushes (repo_id, oid, principal_id)
+                             SELECT repo_id, ?1, principal_id FROM pushes WHERE repo_id = ?2 AND oid = ?3",
+                            params![restacked, repo.id, oid],
+                        )?;
+                    }
                     insert_event_tx(tx, Some(repo.id), None, "pr.restacked", "pull_request", &child.to_string(),
                         &json!({ "number": child, "from_parent_pr": parent, "onto_oid": onto, "restacked_oid": restacked, "restacked_ref": ref_name }))?;
                     Ok(())

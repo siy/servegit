@@ -918,6 +918,9 @@ impl AppState {
                 }
             }
         }
+        if (reopening || closing) && existing.depends_on_pr.is_none() {
+            new_parent_base = None;
+        }
 
         if let Some(title) = &req.title {
             validate_title(title)?;
@@ -1108,7 +1111,7 @@ impl AppState {
                         pr.parent_base_oid.clone()
                     }
                 } else {
-                    pr.parent_base_oid.clone()
+                    None // also for a restacked PR: with a new head all its commits count again
                 };
 
                 self.db.with_immediate_tx(|tx| {

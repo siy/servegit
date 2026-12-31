@@ -2025,6 +2025,59 @@ impl TestHarness {
     }
 }
 
+/// The daemon ends, or git fails, after a parent landed and before its child moved onto the branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_whose_parent_landed_is_moved_by_a_later_pass() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    let (parent, child) = h.stack(&a, &b).await;
+    let lock = h.server.state.repo_path("default", "demo").join(format!("refs/pull/{child}/restacked.lock"));
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::write(&lock, "").unwrap();
+    h.enqueue(&a, parent).await;
+    h.build("demo", &runner, &[], &[]).await;
+    assert_eq!(h.pr(parent).state, PrState::Merged);
+    assert_eq!(h.pr(child).depends_on_pr, Some(parent), "the lock stood in the way");
+
+    std::fs::remove_file(&lock).unwrap();
+    h.enqueue(&b, child).await;
+    h.build("demo", &runner, &[], &[]).await;
+    assert_eq!(h.pr(child).state, PrState::Merged);
+}
+
+/// Two people and a stack: the parent's commits are not the child's, before and after the parent landed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_by_the_parents_author_outlives_the_landing() {
+    let h = TestHarness::start().await;
+    let [a, b, c] = h.demo(one_approval(), ["a", "b", "c"]).await;
+    let runner = h.runner().await;
+    let (parent, child) = h.stack(&a, &b).await;
+    h.enqueue(&a, parent).await;
+    h.build("demo", &runner, &[], &[]).await;
+    assert_eq!(h.pr(parent).state, PrState::Merged);
+    assert!(h.pr(child).restacked_oid.is_some());
+    assert!(h.approved(&a, child).await);
+    assert_eq!(h.approve(&a, child).await, StatusCode::OK);
+
+    // The commit the server made of `b`'s work is `b`'s work.
+    assert!(c.git(&["fetch", "-q", "origin", &format!("refs/pull/{child}/restacked")]) && c.git(&["checkout", "-q", "-b", "above", "FETCH_HEAD"]));
+    c.commit("above.txt", "above\n");
+    assert!(c.git(&["push", "-q", "origin", "above"]));
+    let above = h.open_pr(&c, "above").await;
+    assert_eq!(h.approve(&b, above).await, StatusCode::FORBIDDEN);
+    assert_eq!(h.approve(&a, above).await, StatusCode::OK);
+
+    // With a new head the child is no longer what the server made of it: every commit counts again.
+    b.commit("child.txt", "changed\n");
+    assert!(b.git(&["push", "-q", "origin", "child"]));
+    h.ok("GET", &format!("repos/default/demo/pulls/{child}"), &b.token, json!(null)).await;
+    h.server.state.reconcile_repo_prs(&h.server.state.get_repo("default", "demo").unwrap(), None).await.unwrap();
+    assert!(!h.approved(&a, child).await);
+    assert_eq!(h.approve(&a, child).await, StatusCode::FORBIDDEN);
+    assert_eq!(h.approve(&c, child).await, StatusCode::OK);
+}
+
 /// A child built on top of its parent's group keeps its green build when the parent lands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_child_in_the_second_group_is_built_once() {
