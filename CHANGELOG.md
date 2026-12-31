@@ -9,6 +9,16 @@
 - A runner of the queue needs a new token, one with the kind `queue_stage`.
 - Branches that were there belong to the admins until one hands them over.
 
+Security:
+
+- **Tokens kept in the database.** 0.1.0 kept a new token in its database, in plain text, if the call that made it had an
+  `Idempotency-Key`. Who could read the database or a backup could use it. 0.2.0 keeps no such answer, and its first start
+  deletes the old ones, but not in old backups. Renew such tokens: `sg token list` shows them, `sg token revoke <id>` ends
+  one, `sg principal mint-token <name> --token-name <n> --scopes <s>` makes a new one. Throw old backups away.
+- **A runner of your own.** 0.1.0 had no runner. If you wrote one and its builds ran as its own user, a build could read
+  its token. Use the runner of `sg`, whose builds have a user of their own: `sg runner add <name> <new folder> --for
+  <queue|trials>` makes it a new token. End the old one with `sg token revoke <id>`.
+
 New:
 
 - **A runner**, a part of `sg`: `sg runner start` builds each job as a user of its own, who reaches neither the token nor
