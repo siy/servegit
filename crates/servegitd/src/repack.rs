@@ -3,6 +3,10 @@
 //!
 //! No object is dropped, also none that only a row of the database names. The gate is not taken:
 //! git keeps readers and pushes right during a repack, and so they go on.
+//!
+//! Power cut: git forces the new pack and its index to the disk before it removes what they replace,
+//! but not their names in the folder, and it has no setting for that. The file system must keep the
+//! order of the two, as one with a single journal (ext4, XFS) does.
 
 use crate::error::{AppError, AppResult};
 use crate::git;
