@@ -2,14 +2,24 @@
 """servegit-runner: claim a build job, run one command on its commit, report the verdict.
 
 servegit-runner.py --server http://127.0.0.1:8080 --git ssh://git@127.0.0.1:2222 \\
-    --token-file FILE --work DIR [--repo ORG/NAME] [--name NAME] [--time-limit SECS] -- COMMAND...
+    --token-file FILE --work DIR (--build-user USER | --command-isolates) \\
+    [--repo ORG/NAME] [--name NAME] [--time-limit SECS] -- COMMAND...
 
-COMMAND runs in a clean working copy of the commit. Its end is the verdict:
+COMMAND runs in a new working copy of the commit. Its end is the verdict:
   0      green
   75     the machine is at fault, not the commit: the job goes to another runner
   other  red, and so is a build that passes the time limit
-It finds SERVEGIT_JOB, SERVEGIT_KIND, SERVEGIT_PROFILE, SERVEGIT_BASE and SERVEGIT_COMMIT in its environment.
-For jobs with an expected failure it writes the failed tests, one name per line, into the file $SERVEGIT_FAILED_TESTS.
+Its environment is PATH, HOME, LANG, SERVEGIT_JOB, SERVEGIT_KIND, SERVEGIT_PROFILE, SERVEGIT_BASE, SERVEGIT_COMMIT
+and SERVEGIT_FAILED_TESTS, nothing else. For jobs with an expected failure it writes the failed tests, one name
+per line, into the file $SERVEGIT_FAILED_TESTS, which is there already and cannot be replaced.
+
+A build is code that nobody may have read, and the token of this program can report any verdict. So one of these
+has to be said:
+  --build-user USER    This program is started by root; COMMAND, and git in the working copy, run as USER, who can
+                       neither read the token nor touch this program. USER is there for builds only: EVERY process
+                       of USER is killed before and after each build. Two runners on one machine need two of them.
+  --command-isolates   COMMAND itself keeps the build away from this program and its token, for example in a
+                       container which has neither the token file nor the socket of the container engine.
 
 One process builds one job at a time; start as many as the machine can bear, each with a --work of its own.
 Linux only. No process of a build outlives it, even when this program is killed: a build that starts
@@ -22,9 +32,11 @@ import fcntl
 import json
 import os
 import pathlib
+import pwd
 import select
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -70,24 +82,47 @@ def adopt_orphans():
         raise OSError(ctypes.get_errno(), "prctl")
 
 
-def descendants():
-    children = {}
-    for stat in pathlib.Path("/proc").glob("[0-9]*/stat"):
+def left_behind(user):
+    """The descendants of this process, and every process of the build user."""
+    children, found = {}, set()
+    for status in pathlib.Path("/proc").glob("[0-9]*/status"):
         try:
-            parent = int(stat.read_text(errors="replace").rpartition(")")[2].split()[1])
-        except (OSError, IndexError):
+            field = dict(line.split(":", 1) for line in status.read_text(errors="replace").splitlines())
+            pid, parent, uids, state = int(status.parent.name), int(field["PPid"]), field["Uid"].split(), field["State"]
+        except (OSError, KeyError, ValueError):
             continue
-        children.setdefault(parent, []).append(int(stat.parent.name))
-    found, todo = [], [os.getpid()]
+        children.setdefault(parent, []).append(pid)
+        if user and str(user.pw_uid) in uids and state.split()[0] != "Z":
+            found.add(pid)
+    todo = [os.getpid()]
     while todo:
         new = children.get(todo.pop(), [])
-        found += new
+        found.update(new)
         todo += new
     return found
 
 
-def kill_descendants():
-    while found := descendants():
+def kill_left_behind(user=None):
+    while found := left_behind(user):
+        try:
+            helper = os.fork() if user else None
+        except OSError:
+            helper = None  # too many processes, the loop below makes room
+        if helper == 0:
+            # All at once, so that no process can fork itself away. The kernel lets nobody look into
+            # this child: it has changed its user and started no program since.
+            try:
+                os.setuid(user.pw_uid)
+                os.kill(-1, signal.SIGKILL)
+            finally:
+                os._exit(0)
+        if helper:
+            # Until it has ended, or the next look would find it. A build could stop it: then it is killed.
+            end = time.monotonic() + 1
+            while not os.waitpid(helper, os.WNOHANG)[0]:
+                if time.monotonic() > end:
+                    os.kill(helper, signal.SIGKILL)
+                time.sleep(0.001)
         for pid in found:
             try:
                 os.kill(pid, signal.SIGKILL)
@@ -101,14 +136,30 @@ def kill_descendants():
         time.sleep(0.02)
 
 
-def keep(link, argv, cwd, env, log, limit):
+def no_new_privileges():
+    """No program started from here on gets another user or group by its set-user-ID bit (sudo, crontab)."""
+    pr_set_no_new_privs = 38
+    if ctypes.CDLL(None, use_errno=True).prctl(pr_set_no_new_privs, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "prctl")
+
+
+def become(user):
+    """What Popen needs to start a program as the build user: its own group only, no way back."""
+    if user is None:
+        return {}
+    return {"user": user.pw_uid, "group": user.pw_gid, "extra_groups": [], "preexec_fn": no_new_privileges}
+
+
+def keep(link, argv, cwd, env, log, limit, user):
     """The keeper: runs argv until it ends, the limit passes, or the runner hangs up or dies."""
     os.setsid()
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda *_: None)  # the runner decides; argv gets the default back
     adopt_orphans()
     try:
-        child = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        child = subprocess.Popen(
+            argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, **become(user)
+        )
     except OSError as e:
         link.send(f"cannot start {argv[0]}: {e}".encode())
         return
@@ -127,20 +178,20 @@ def keep(link, argv, cwd, env, log, limit):
             child.wait(GRACE_SECS)
         except subprocess.TimeoutExpired:
             pass
-    kill_descendants()
+    kill_left_behind(user)
     try:
         link.send(word.encode())
     except OSError:
         pass  # the runner is dead
 
 
-def run(argv, cwd, env, log, limit, while_waiting):
-    """Run argv under a keeper. Returns its exit code, or None when the limit passed."""
+def run(argv, cwd, env, log, limit, while_waiting, user=None):
+    """Run argv under a keeper, as `user` or as ourselves. Returns its exit code, or None when the limit passed."""
     ours, theirs = socket.socketpair()
     if os.fork() == 0:
         try:
             ours.close()
-            keep(theirs, argv, cwd, env, log, limit)
+            keep(theirs, argv, cwd, env, log, limit, user)
         finally:
             os._exit(0)
     theirs.close()
@@ -154,7 +205,7 @@ def run(argv, cwd, env, log, limit, while_waiting):
         raise
     finally:
         ours.close()
-        kill_descendants()  # the keeper itself, and its children if it was killed
+        kill_left_behind(user)  # the keeper itself, and its children if it was killed
     if word == "limit":
         return None
     if word.lstrip("-").isdigit():
@@ -190,6 +241,7 @@ class Runner:
     def __init__(self, args):
         self.args = args
         self.server = Server(args.server, args.token_file.read_text().strip())
+        self.user = args.build_user
         self.copy = args.work / "copy"
         self.log_file = args.work / "log"
         self.failed_file = args.work / "failed-tests"
@@ -254,29 +306,31 @@ class Runner:
             if answer["cancelled"]:
                 raise Cancelled("cancelled")
 
-        def git(*argv):
-            code = run(["git", "-C", self.copy, *argv], None, None, log, GIT_LIMIT_SECS, alive)
-            if code != 0:
-                raise MachineFault(f"git {argv[0]} failed")
-
-        def rev(name):
-            argv = ["git", "-C", self.copy, "rev-parse", "--verify", name]
-            return subprocess.run(argv, check=True, capture_output=True, text=True).stdout.strip()
+        def step(what, argv, cwd=None, env=None, user=None):
+            if run(argv, cwd, env, log, GIT_LIMIT_SECS, alive, user) != 0:
+                raise MachineFault(f"{what} failed")
 
         commit = variant["commit_oid"]
         write(f"{variant['name']}: {commit}")
-        if not (self.copy / ".git").exists():
-            subprocess.run(["git", "init", "-q", self.copy], check=True)
-        for lock in (self.copy / ".git").rglob("*.lock"):
-            lock.unlink()  # of a run that was killed; this copy is ours alone
-        git("fetch", "-q", "--no-tags", f"{self.args.git}/{job['repo']}.git", f"+{variant['target_ref']}:refs/job")
-        git("checkout", "-q", "--force", "--detach", commit)
-        git("clean", "-ffdxq")
-        result = {"index": variant["index"], "commit_oid": rev("HEAD"), "tree_oid": rev("HEAD^{tree}")}
+        kill_left_behind(self.user)
 
-        self.failed_file.unlink(missing_ok=True)
+        # Our own copy of the repository. No build can write to it, and only here the runner's keys are used.
+        # `gc` at the end of a fetch has to stay in it: what is left behind gets killed.
+        bare = self.args.work / "repos" / f"{job['repo']}.git"
+        git = ["git", "-C", bare, "-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false"]
+        subprocess.run(["git", "init", "-q", "--bare", bare], check=True)
+        for lock in bare.rglob("*.lock"):
+            lock.unlink()  # of a run that was killed; this copy is ours alone
+        url = f"{self.args.git}/{job['repo']}.git"
+        step("git fetch", [*git, "fetch", "-q", "--no-tags", url, f"+{variant['target_ref']}:refs/job"])
+        argv = [*git, "rev-parse", "--verify", f"{commit}^{{tree}}"]
+        tree = subprocess.run(argv, check=True, capture_output=True, text=True).stdout.strip()
+
+        # The working copy is new for each build, so no hook or setting of an earlier one is in it.
         env = {
-            **os.environ,
+            "PATH": os.environ["PATH"],
+            "HOME": self.user.pw_dir if self.user else os.path.expanduser("~"),
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
             "SERVEGIT_JOB": str(job["id"]),
             "SERVEGIT_KIND": job["kind"],
             "SERVEGIT_PROFILE": job["profile"],
@@ -284,18 +338,32 @@ class Runner:
             "SERVEGIT_COMMIT": commit,
             "SERVEGIT_FAILED_TESTS": str(self.failed_file),
         }
+        step("removing the last working copy", ["rm", "-rf", self.copy])
+        self.copy.mkdir()
+        # It lies in a folder of ours: the build can write into it, but not put a link to another file there.
+        self.failed_file.unlink(missing_ok=True)
+        self.failed_file.touch()
+        if self.user:
+            for path in (self.copy, self.failed_file):
+                os.chown(path, self.user.pw_uid, self.user.pw_gid)
+        script = 'git init -q . && echo "$1" > .git/objects/info/alternates && git checkout -q --detach "$2"'
+        argv = ["sh", "-c", script, "sh", bare / "objects", commit]
+        step("git checkout", argv, self.copy, {**env, "GIT_CONFIG_GLOBAL": "/dev/null"}, self.user)
+
         start = time.monotonic()
-        code = run(self.args.command, self.copy, env, log, self.args.time_limit, alive)
+        code = run(self.args.command, self.copy, env, log, self.args.time_limit, alive, self.user)
         end = f"time limit of {self.args.time_limit} s passed" if code is None else f"exit code {code}"
         write(f"{end}, after {time.monotonic() - start:.0f} s")
         if code == MACHINE_FAULT:
             raise MachineFault("the build says that the machine is at fault")
-        failed = self.failed_file.read_text().split("\n") if self.failed_file.exists() else []
-        failed = [name.strip() for name in failed if name.strip()]
+        with open(self.failed_file, errors="replace") as f:
+            failed = [name.strip() for name in f.read(LOG_BYTES).split("\n") if name.strip()]
         # Red without a list of failed tests means: they did not all run.
         completed = code == 0 or (code is not None and bool(failed))
         return {
-            **result,
+            "index": variant["index"],
+            "commit_oid": commit,
+            "tree_oid": tree,
             "test_runner_completed": completed,
             "failed_tests": failed,
             "first_error": None if code == 0 else end,
@@ -322,18 +390,55 @@ class Runner:
                 time.sleep(POLL_SECS)
 
 
+def check_build_user(name, token_file, work):
+    """The account of the build user, or the end of this program if it could reach the token."""
+    if os.geteuid() != 0:
+        sys.exit("--build-user needs a runner that is started by root")
+    try:
+        user = pwd.getpwnam(name)
+    except KeyError:
+        sys.exit(f"there is no user {name}")
+    if user.pw_uid == 0:
+        sys.exit("root cannot be the build user")
+
+    def may(how, path):
+        return subprocess.run(["test", how, path], **become(user)).returncode == 0
+
+    if may("-r", token_file):
+        sys.exit(f"{name} can read {token_file}")
+    for folder in (work, *work.parents):
+        st = folder.stat()
+        if st.st_uid == user.pw_uid or (may("-w", folder) and not st.st_mode & stat.S_ISVTX):
+            sys.exit(f"{name} can change {folder}, choose another --work")
+    if not may("-x", work):
+        sys.exit(f"{name} cannot enter {work}")
+    # Held as long as this program or the keeper of its build lives.
+    check_build_user.held = socket.socket(socket.AF_UNIX)
+    try:
+        check_build_user.held.bind(f"\0servegit-runner-build-user-{user.pw_uid}")
+    except OSError:
+        sys.exit(f"{name} is the build user of another runner on this machine")
+    if left_behind(user):
+        sys.exit(f"{name} has running processes; a build user is for builds only, each of its processes gets killed")
+    return user
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--server", required=True)
     p.add_argument("--git", required=True)
     p.add_argument("--token-file", required=True, type=pathlib.Path)
     p.add_argument("--work", required=True, type=pathlib.Path)
+    how = p.add_mutually_exclusive_group(required=True)
+    how.add_argument("--build-user")
+    how.add_argument("--command-isolates", action="store_true")
     p.add_argument("--repo")
     p.add_argument("--name", default=f"{socket.gethostname()}-{os.getpid()}")
     p.add_argument("--time-limit", type=int, default=3600)
     p.add_argument("command", nargs="+")
     args = p.parse_args()
-    args.work = args.work.resolve()
+    os.umask(0o022)  # the build user reads our copy of the repository
+    args.work, args.token_file = args.work.resolve(), args.token_file.resolve()
     args.work.mkdir(parents=True, exist_ok=True)
     lock = open(args.work / "lock", "w")
     try:
@@ -341,6 +446,8 @@ def main():
     except BlockingIOError:
         sys.exit(f"{args.work} belongs to a runner that is alive")
     adopt_orphans()
+    if args.build_user:
+        args.build_user = check_build_user(args.build_user, args.token_file, args.work)
     runner = Runner(args)
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, runner.stop)

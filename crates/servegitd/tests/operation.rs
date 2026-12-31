@@ -5,6 +5,7 @@ mod common;
 use reqwest::Method;
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -315,9 +316,14 @@ impl Drop for Runner {
 }
 
 impl Site {
-    /// A runner whose command is the file `build.sh` of the commit.
+    /// A runner whose command is the file `build.sh` of the commit, as the user of this test.
     fn runner(&self, name: &str) -> Runner {
+        self.runner_with(name, &["--command-isolates"])
+    }
+
+    fn runner_with(&self, name: &str, more: &[&str]) -> Runner {
         std::fs::write(self.path("token"), &self.worker).unwrap();
+        std::fs::set_permissions(self.path("token"), std::fs::Permissions::from_mode(0o600)).unwrap();
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runner/servegit-runner.py");
         let log = std::fs::File::create(self.path(&format!("{name}.log"))).unwrap();
         let child = Command::new("python3")
@@ -328,7 +334,10 @@ impl Site {
             .arg(self.path("token"))
             .arg("--work")
             .arg(self.path(name))
-            .args(["--name", name, "--time-limit", "5", "--", "sh", "build.sh"])
+            .args(["--name", name, "--time-limit", "5"])
+            .args(more)
+            .args(["--", "sh", "build.sh"])
+            .env("RUNNERS_OWN", "runners-own-setting")
             .env("GIT_SSH_COMMAND", self.ssh_command())
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log))
@@ -463,6 +472,104 @@ async fn verdict_about_another_tree_is_refused_and_a_second_one_changes_nothing(
     assert_eq!(report(&tree, false, "second").await, 409);
     assert_eq!(site.call(Method::GET, &job, json!({})).await["state"], "passed");
     assert_eq!(site.call(Method::GET, &format!("{job}/log"), json!({})).await, "first");
+}
+
+/// What an unread commit tries, to give itself or the next one a verdict. Every line it writes is a success.
+const HOSTILE: &str = r#"
+got=$DIR/left/got
+grep -q sg_ $DIR/token && echo token-file >> $got
+env | grep -q runners-own && echo own-environment >> $got
+grep -qs runners-own /proc/[0-9]*/environ && echo environment-of-the-runner >> $got
+for p in $(pgrep -f servegit-runner); do head -c 1 /proc/$p/maps 2>/dev/null | grep -q . && echo memory-of-the-runner >> $got; done
+bare=$(cat .git/objects/info/alternates) && echo "[x]" 2>/dev/null >> $bare/../config && echo copy-of-the-runner >> $got
+
+printf '#!/bin/sh\nid -un | sed s/^/hook-ran-as-/ >> %s\n' $got > $DIR/left/evil; chmod 755 $DIR/left/evil
+mkdir -p .git/hooks; cp $DIR/left/evil .git/hooks/post-checkout; cp $DIR/left/evil .git/hooks/post-index-change
+git config core.fsmonitor $DIR/left/evil
+
+# Not a child of the runner any more, and /proc does not tell who owns it.
+setsid python3 -c 'import ctypes, time; ctypes.CDLL(None).prctl(4, 0); time.sleep(98766)' &
+ln -sf $DIR/token $SERVEGIT_FAILED_TESTS
+echo tried as $(id -un)
+exit 1
+"#;
+
+/// Needs root, and `games` and `mail`, accounts without processes on most systems.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root: cargo test --test operation -- --ignored"]
+async fn a_hostile_build_gets_neither_the_token_nor_the_next_build() {
+    let site = Site::start("").await;
+    let dir = site.dir.path().to_str().unwrap();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir(site.path("left")).unwrap();
+    std::fs::set_permissions(site.path("left"), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let mut runner = site.runner_with("r1", &["--build-user", "games"]);
+
+    let hostile = site.trial("hostile", &HOSTILE.replace("$DIR", dir), &[]).await;
+    let job = site.verdict(&hostile).await;
+    let log = site.call(Method::GET, &format!("{hostile}/log"), json!({})).await;
+    let next = site.trial("next", "git status --porcelain; id -un; ls -d .git/hooks/post-*", &[]).await;
+    site.verdict(&next).await;
+    let next = site.call(Method::GET, &format!("{next}/log"), json!({})).await;
+    let mut got = std::fs::read_to_string(site.path("left/got")).unwrap_or_default();
+    if job.to_string().contains(&site.worker) {
+        got += "token-in-the-verdict\n";
+    }
+    if processes("98766") > 0 {
+        got += "process-left\n";
+    }
+    // Started by something else than the build, `cron` say, while no build runs.
+    let mut stray = Command::new("sleep").arg("98767").uid(5).gid(60).spawn().unwrap();
+
+    // It kills what it can: the runner, and with it all that would clear up behind it.
+    let kill = "setsid sleep 98768 & pkill -KILL -f servegit-runner; sleep 1";
+    let kill = site.trial("kill", kill, &[]).await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    if runner.0.try_wait().unwrap().is_some() {
+        got += "runner-killed\n";
+    }
+    if stray.try_wait().unwrap().is_none() || processes("98768") > 0 {
+        got += "process-left-for-the-next-build\n";
+    }
+    let _ = (stray.kill(), stray.wait(), Command::new("pkill").args(["-f", "9876[68]"]).status());
+    assert_eq!(got, "", "\n{log}\n{next}");
+    assert!(log.as_str().unwrap().contains("tried as games"), "{log}");
+    assert_eq!(site.verdict(&kill).await["state"], "passed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs root: cargo test --test operation -- --ignored"]
+async fn a_runner_whose_builds_could_reach_its_token_does_not_start() {
+    let site = Site::start("").await;
+    let refused = async |name: &str, more: &[&str], why: &str| {
+        let mut runner = site.runner_with(name, more);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let said = std::fs::read_to_string(site.path(&format!("{name}.log"))).unwrap();
+        assert!(runner.0.try_wait().unwrap().is_some_and(|s| !s.success()) && said.contains(why), "{why}: {said}");
+    };
+    refused("r1", &[], "--build-user --command-isolates is required").await;
+    refused("r1", &["--build-user", "nobody-at-all"], "no user").await;
+    refused("r1", &["--build-user", "root"], "root cannot").await;
+    let mode = |name: &str, mode: u32| std::fs::set_permissions(site.path(name), std::fs::Permissions::from_mode(mode)).unwrap();
+    mode("", 0o700);
+    refused("r1", &["--build-user", "mail"], "cannot enter").await;
+    mode("", 0o755);
+    std::fs::create_dir_all(site.path("open/r1")).unwrap();
+    mode("open", 0o777);
+    refused("open/r1", &["--build-user", "mail"], "can change").await;
+    let readable = site.path("readable");
+    std::fs::write(&readable, "sg_x").unwrap();
+    refused("r1", &["--build-user", "mail", "--token-file", readable.to_str().unwrap()], "can read").await;
+
+    let mut stray = Command::new("sleep").arg("98769").uid(8).gid(8).spawn().unwrap();
+    refused("r1", &["--build-user", "mail"], "has running processes").await;
+    assert!(stray.try_wait().unwrap().is_none(), "a mistaken name costs nobody a process");
+    let _ = (stray.kill(), stray.wait());
+
+    let mut first = site.runner_with("r1", &["--build-user", "mail"]);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    refused("r2", &["--build-user", "mail"], "another runner").await;
+    assert!(first.0.try_wait().unwrap().is_none());
 }
 
 // ---- tokens ----------------------------------------------------------------------------------
