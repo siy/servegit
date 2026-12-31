@@ -2164,6 +2164,33 @@ async fn a_pr_to_be_built_alone_is_not_drawn_in_again_by_its_child() {
     assert_eq!((h.pr(first).state, h.pr(broken).state, h.pr(child).state), (PrState::Merged, PrState::Open, PrState::Open), "{built:?}");
 }
 
+/// The child stands before its parent in the row: it says what it waits for, and goes on in the pass that sees the approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_says_that_it_waits_for_the_approval_of_its_parent() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    let (parent, child) = h.stack(&a, &b).await;
+    assert!(a.git(&["fetch", "-q", "origin"]) && a.git(&["checkout", "-q", "-b", "above", "origin/child"]));
+    a.commit("above.txt", "above\n");
+    assert!(a.git(&["push", "-q", "origin", "above"]));
+    let above = json!({ "title": "above", "head_branch": "above", "base_branch": "main", "depends_on_pr": child });
+    let above = h.ok("POST", "repos/default/demo/pulls", &a.token, above).await["number"].as_i64().unwrap();
+    assert_eq!(h.approve(&b, above).await, StatusCode::OK);
+    assert_eq!(h.sql(&format!("DELETE FROM pr_approvals WHERE pr_id = (SELECT id FROM pull_requests WHERE number = {parent})")), 1);
+
+    h.enqueue(&a, above).await;
+    h.enqueue(&b, child).await;
+    h.enqueue(&a, parent).await;
+    let status = h.queue_pass("demo").await;
+    let reason = |pr: i64| status.entries.iter().find(|e| e.pr_number == pr).unwrap().waiting_reason.clone().unwrap_or_default();
+    let waits = format!("waits for approval of #{parent}");
+    assert_eq!([reason(parent), reason(child), reason(above)], ["approval_required", &waits, &waits]);
+
+    assert_eq!(h.approve(&b, parent).await, StatusCode::OK);
+    assert_eq!(h.build_all(&runner, |_| (vec![], vec![])).await, [[parent, child, above]]);
+}
+
 /// What cannot be put together because of one PR is that PR's matter.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_pr_that_git_cannot_take_does_not_stop_the_others() {
