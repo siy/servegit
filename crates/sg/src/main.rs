@@ -904,7 +904,7 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                 print_output(cli.json, &r, || {
                     format!(
                         "{}/{} default={} protected={:?}",
-                        r.org, r.name, r.default_branch, r.config.protected_branches
+                        r.org, r.name, r.default_branch, r.protected_branches()
                     )
                 });
             }

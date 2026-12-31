@@ -33,7 +33,8 @@ git clone --mirror https://example.org/demo.git /tmp/demo.git
 servegitd import default/demo /tmp/demo.git --approvals 1
 ```
 
-It creates the repository if it is not there and takes all branches and tags; pull request heads (`refs/pull/*`) go to
+It creates the repository if it is not there and takes all branches and tags. The default branch is the one that the
+`HEAD` of the source names; `servegitd import --default-branch <name> ...` names another. The pull request heads (`refs/pull/*`) go to
 `refs/archive/pull/*`. It only fills an empty repository. After an interruption, call it again. With `--approvals 1` every
 pull request needs one approval; without it nobody can approve until [the rules](queue.md#approval) are set.
 
@@ -65,7 +66,7 @@ them and what it leaves out goes back to the default ([example](queue.md#approva
 | `repack_hour_utc` | 3 | hour of the nightly [repack](#repack), 0 to 23, UTC |
 | `[mirrors]` | none | [mirrors](#mirror), one line for each repository |
 | **repository** | | |
-| `protected_branches` | `["main"]` | only the queue moves these |
+| `protected_branches` | `["main"]` | only the queue moves these, and always the default branch |
 | `approval_rules` | none: nobody can approve | [who has to approve what](queue.md#approval) |
 | `merge_drivers` | none | `[{"path_glob": "**/pom.xml", "driver": "pom_xml"}]`; the other driver is `unique_lines` |
 | `changed_files_limit` | 500 | up to 10000; a PR with more files needs an approval rule for `**` |

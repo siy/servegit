@@ -176,7 +176,7 @@ impl TestHarness {
 
     /// The first branches of an empty repository, the way `servegitd import` brings them.
     async fn import(&self, repo: &str, source: &Path) {
-        self.server.state.import_repo("default", repo, source, None).await.unwrap();
+        self.server.state.import_repo("default", repo, source, None, None).await.unwrap();
     }
 
     async fn call(&self, method: &str, path: &str, token: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
@@ -201,8 +201,8 @@ impl TestHarness {
     /// The pass the queue's own task makes after every change; asked for here so that a test need not wait for it.
     async fn queue_pass(&self, repo: &str) -> QueueStatusResponse {
         let r = self.server.state.get_repo("default", repo).unwrap();
-        self.server.state.advance_queue(&r, "main").await.unwrap();
-        self.server.state.get_queue_status(&r, "main").unwrap()
+        self.server.state.advance_queue(&r, &r.default_branch).await.unwrap();
+        self.server.state.get_queue_status(&r, &r.default_branch).unwrap()
     }
 
     /// A runner takes the next build of the queue and reports `compiler_errors` and `failed_tests`; none of both is green.
@@ -1736,9 +1736,15 @@ impl Writer {
 impl TestHarness {
     /// The repository `demo` with an imported main, and its writers.
     async fn demo<const N: usize>(&self, config: RepoConfig, names: [&str; N]) -> [Writer; N] {
-        self.create_repo("demo", Some(config)).await;
+        self.demo_on("main", config, names).await
+    }
+
+    async fn demo_on<const N: usize>(&self, default_branch: &str, config: RepoConfig, names: [&str; N]) -> [Writer; N] {
+        let repo = json!({ "org": "default", "name": "demo", "default_branch": default_branch, "config": config });
+        self.ok("POST", "repos", &self.admin_token, repo).await;
         let source = TempDir::new().unwrap();
         init_local_repo_with_commit(source.path());
+        assert!(git_in(source.path(), &["branch", "-M", default_branch], None).status.success());
         assert!(git_in(source.path(), &["branch", "imported"], None).status.success());
         self.import("demo", source.path()).await;
         let mut writers = Vec::new();
@@ -1968,6 +1974,37 @@ async fn an_approval_counts_only_while_its_giver_is_enabled_and_may_write() {
     assert!(h.approved(&a, pr).await);
     let built = h.build("demo", &runner, &[], &[]).await;
     assert_eq!(main(), built.head_oid);
+}
+
+/// The default branch has another name than the configuration knows: nobody pushes to it, and its queue runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_default_branch_is_protected_whatever_its_name() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo_on("trunk", one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    let trunk = || rev(&h.server.state.repo_path("default", "demo"), "refs/heads/trunk");
+    let before = trunk();
+
+    assert!(a.git(&["checkout", "-q", "-b", "work", "origin/trunk"]));
+    a.commit("work.txt", "new\n");
+    // Not only because an imported branch belongs to the admins.
+    let owner = h.call("PUT", "repos/default/demo/branch-owner", &h.admin_token, json!({ "branch": "trunk", "principal": "a" })).await;
+    assert!(owner.0.is_success(), "{owner:?}");
+    assert!(!a.git(&["push", "-q", "origin", "work:trunk"]));
+    assert_eq!(trunk(), before);
+
+    assert!(a.git(&["push", "-q", "origin", "work"]));
+    let pr = h.ok("POST", "repos/default/demo/pulls", &a.token, json!({ "title": "work", "head_branch": "work" })).await;
+    let pr = pr["number"].as_i64().unwrap();
+    assert_eq!(h.approve(&b, pr).await, StatusCode::OK);
+    h.enqueue(&a, pr).await;
+    h.server.state.advance_all_queues().await.unwrap();
+    let repo = h.server.state.get_repo("default", "demo").unwrap();
+    assert_eq!(h.server.state.get_queue_status(&repo, "trunk").unwrap().active_batches.len(), 1);
+    let run = h.claim("demo", &runner).await;
+    let head = run.job.head_oid.clone();
+    h.report("demo", &runner, run, &[], &[]).await;
+    assert_eq!(trunk(), head);
 }
 
 /// Killed after a red group was closed and before its PRs were free. The code writes both at once; a database may still hold it.

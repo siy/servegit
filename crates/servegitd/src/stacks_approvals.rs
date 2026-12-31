@@ -510,7 +510,7 @@ impl AppState {
                         // Parent commit is trusted ONLY if unchanged from original approval,
                         // OR an ancestor of protected main, OR fully satisfies approval_rules on parent PR!
                         let is_unchanged = cur_pbase == orig_base_oid;
-                        let is_in_main = repo.config.is_protected_branch(&pr.base_branch)
+                        let is_in_main = repo.is_protected_branch(&pr.base_branch)
                             && git::is_ancestor(
                                 &repo_path,
                                 cur_pbase,
@@ -555,7 +555,7 @@ impl AppState {
                 .await?
                 {
                     Some(m_in_new) => {
-                        if m_in_new != orig_base_oid && !repo.config.is_protected_branch(&pr.base_branch) {
+                        if m_in_new != orig_base_oid && !repo.is_protected_branch(&pr.base_branch) {
                             Err(format!(
                                 "base branch '{}' is not protected; approval cannot carry over onto a new base commit",
                                 pr.base_branch

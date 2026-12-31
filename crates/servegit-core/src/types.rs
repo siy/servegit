@@ -439,16 +439,6 @@ fn glob_part(pat: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-impl RepoConfig {
-    /// Case-insensitive protected branch check to prevent APFS / case-folding bypasses.
-    pub fn is_protected_branch(&self, branch: &str) -> bool {
-        let lower = branch.to_ascii_lowercase();
-        self.protected_branches
-            .iter()
-            .any(|b| b.to_ascii_lowercase() == lower)
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Repo {
     pub id: i64,
@@ -457,6 +447,18 @@ pub struct Repo {
     pub default_branch: String,
     pub config: RepoConfig,
     pub created_at: i64,
+}
+
+impl Repo {
+    /// Those of the configuration and always the default branch: only the queue moves them.
+    pub fn protected_branches(&self) -> BTreeSet<&str> {
+        self.config.protected_branches.iter().chain([&self.default_branch]).map(String::as_str).collect()
+    }
+
+    /// Case-insensitive protected branch check to prevent APFS / case-folding bypasses.
+    pub fn is_protected_branch(&self, branch: &str) -> bool {
+        self.protected_branches().iter().any(|b| b.eq_ignore_ascii_case(branch))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

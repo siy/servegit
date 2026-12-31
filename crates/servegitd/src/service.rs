@@ -2281,7 +2281,7 @@ impl AppState {
 
     pub async fn advance_all_queues(&self) -> AppResult<()> {
         for repo in self.list_all_repos()? {
-            for branch in repo.config.protected_branches.iter().filter(|b| !b.contains('*')) {
+            for branch in repo.protected_branches() {
                 if let Err(e) = self.advance_queue(&repo, branch).await {
                     tracing::warn!(repo = format!("{}/{}", repo.org, repo.name), branch, "queue pass failed: {e}");
                 }

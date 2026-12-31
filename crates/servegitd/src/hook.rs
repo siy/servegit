@@ -289,7 +289,7 @@ async fn evaluate_pre_receive(state: &AppState, req: &HookRequest) -> HookRespon
         }
 
         if let Some(branch) = r.strip_prefix("refs/heads/") {
-            if repo.config.is_protected_branch(branch) {
+            if repo.is_protected_branch(branch) {
                 return HookResponse {
                     allowed: false,
                     message: Some(format!(
