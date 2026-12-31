@@ -21,12 +21,30 @@ A headless, agent-first Git server written in Rust, purpose-built for automated 
 
 ## Requirements
 
-- **Rust** (edition 2024, tested with `rustc 1.99`)
-- **Git >= 2.45.0** (verified at daemon startup; required for `git merge-tree --write-tree --merge-base=<tree-oid>`)
+- **Git >= 2.45.0** on the server host (verified at daemon startup; required for `git merge-tree --write-tree --merge-base=<tree-oid>`)
+- **Rust** (edition 2024, only if building from source)
 
-## Quick Start
+## Install
 
-### 1. Build
+### Prebuilt Binaries (Linux & macOS, `x86_64` / `arm64`)
+
+Install both `servegitd` and `sg` from the latest GitHub Release (with automatic SHA-256 verification):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/siy/servegit/main/install.sh | sh
+```
+
+Optional environment variables:
+
+```bash
+# Pin a specific release tag and custom install directory
+SERVEGIT_VERSION=v0.1.0 SERVEGIT_INSTALL_DIR=/usr/local/bin \
+  curl -fsSL https://raw.githubusercontent.com/siy/servegit/main/install.sh | sh
+```
+
+By default, binaries are installed to `~/.local/bin` (or `/usr/local/bin` when run as root).
+
+### Build from Source
 
 ```bash
 cargo build --release
@@ -36,19 +54,21 @@ This produces two binaries in `target/release/`:
 - `servegitd` — the server daemon (HTTP API + SSH Git transport + hook client + backup CLI)
 - `sg` — the `gh`-like CLI client
 
-### 2. Initialize an Admin Principal & Start the Server
+## Quick Start
+
+### 1. Initialize an Admin Principal & Start the Server
 
 ```bash
 export SERVEGIT_DATA_DIR=./servegit-data
 
 # Bootstrap initial admin principal and mint an admin bearer token
-./target/release/servegitd init-admin --name admin
+servegitd init-admin --name admin
 
 # Start HTTP (:8080) and SSH (:2222)
-./target/release/servegitd serve
+servegitd serve
 ```
 
-### 3. Configure `sg` and Create a Repository
+### 2. Configure `sg` and Create a Repository
 
 ```bash
 sg auth login --url http://127.0.0.1:8080 --token sg_<your-admin-token>
@@ -64,7 +84,7 @@ sg principal mint-token agent-1 --token-name ci --scopes repo:write
 sg repo add-member agent-1 --role write -R default/my-service
 ```
 
-### 4. Push, Open Stacked PRs, Approve, Enqueue, or Run Trials
+### 3. Push, Open Stacked PRs, Approve, Enqueue, or Run Trials
 
 ```bash
 # Push a seed branch over SSH and land initial `main` atomically
@@ -90,7 +110,7 @@ sg trial create --commit "$(git rev-parse HEAD)" --profile quick --expect-fail "
 sg events --since 0 --follow
 ```
 
-### 5. Backup & Automated Restore Verification
+### 4. Backup & Automated Restore Verification
 
 ```bash
 # Stop servegitd first so the instance lock guarantees a clean offline cut
