@@ -32,6 +32,8 @@ struct Tail {
     repo: String,
     /// The last event seen.
     seq: i64,
+    /// When the server made it. Another time for that number, and the server was restored from a backup.
+    time: Option<i64>,
     stream: Option<Response>,
     buf: Vec<u8>,
     /// When the event stream has given something last.
@@ -44,7 +46,7 @@ enum Next {
     Event(Event),
     /// Nothing has happened for a while, or the connection has ended.
     Quiet,
-    /// The server's newest event is older than this one, the last seen: it was restored from a backup.
+    /// The server does not have this one, the last seen, any more: it was restored from a backup.
     Gone(i64),
 }
 
@@ -56,14 +58,14 @@ impl Tail {
             .build()
             .map_err(|e| CliErr::generic(e.to_string()))?;
         let client = Client { http, base_url: client.base_url.clone(), token: client.token.clone(), idem_key: None };
-        Ok(Tail { client, repo, seq: 0, stream: None, buf: Vec::new(), heard: Instant::now(), told: false })
+        Ok(Tail { client, repo, seq: 0, time: None, stream: None, buf: Vec::new(), heard: Instant::now(), told: false })
     }
 
     /// From `since` on, or from now on. A fault of this first request ends the command: the address may be wrong.
     async fn start(client: &Client, repo: String, since: Option<i64>) -> Result<Tail, CliErr> {
         let mut tail = Tail::new(client, repo)?;
-        let newest = newest(&tail.events(since.unwrap_or(i64::MAX), false).await?)?;
-        tail.seq = since.unwrap_or(newest);
+        let (newest, time) = marks(&tail.events(since.unwrap_or(i64::MAX), false).await?)?;
+        (tail.seq, tail.time) = (since.unwrap_or(newest), time);
         Ok(tail)
     }
 
@@ -121,7 +123,7 @@ impl Tail {
                     return Ok(Next::Quiet);
                 }
                 let event: Event = serde_json::from_slice(&line).map_err(|_| CliErr::generic("an event that this sg cannot read"))?;
-                self.seq = event.seq;
+                (self.seq, self.time) = (event.seq, Some(event.created_at));
                 return Ok(Next::Event(event));
             }
             let Some(stream) = &mut self.stream else {
@@ -132,11 +134,12 @@ impl Tail {
                         return Ok(Next::Quiet);
                     }
                 };
-                let newest = newest(&stream)?;
-                if newest < self.seq {
+                let (newest, time) = marks(&stream)?;
+                if newest < self.seq || self.time.is_some_and(|seen| time.is_some_and(|now| now != seen)) {
+                    self.time = None;
                     return Ok(Next::Gone(std::mem::replace(&mut self.seq, newest)));
                 }
-                self.stream = Some(stream);
+                (self.stream, self.time) = (Some(stream), time.or(self.time));
                 continue;
             };
             match stream.chunk().await {
@@ -162,9 +165,24 @@ impl Tail {
     }
 }
 
-fn newest(answer: &Response) -> Result<i64, CliErr> {
-    let number = answer.headers().get(NEWEST_EVENT).and_then(|n| n.to_str().ok()?.parse().ok());
-    number.ok_or_else(|| CliErr::generic("the server does not say which event is its newest: it is older than this sg"))
+/// The number of the server's newest event, and when the event asked from was made.
+fn marks(answer: &Response) -> Result<(i64, Option<i64>), CliErr> {
+    let number = |name| answer.headers().get(name).and_then(|n| n.to_str().ok()?.parse().ok());
+    let newest = number(NEWEST_EVENT);
+    let newest = newest.ok_or_else(|| CliErr::generic("the server does not say which event is its newest: it is older than this sg"))?;
+    Ok((newest, number(EVENT_TIME)))
+}
+
+fn gone(seq: i64) -> String {
+    format!("event {seq} is not on the server any more, as after a restore from a backup: some may be missing here, going on from now")
+}
+
+/// A restored server gives the number of a PR or a job again. Nobody may take another's end for that of their own.
+fn same(what: &str, number: i64, made: &mut Option<i64>, now: i64) -> Result<(), CliErr> {
+    if *made.get_or_insert(now) == now {
+        return Ok(());
+    }
+    Err(CliErr::generic(format!("{what} {number} is another one now: the server was restored from a backup, and yours is not there any more")))
 }
 
 /// A word of servegit, as `check_failed` or `pr.merged`.
@@ -176,20 +194,23 @@ fn commit(text: &str) -> &str {
     if [40, 64].contains(&text.len()) && text.bytes().all(|b| b.is_ascii_hexdigit()) { text } else { "?" }
 }
 
-/// Why nothing more happens to the PR by itself, as a word and what belongs to it; None while there is hope.
-async fn look(tail: &mut Tail, number: i64) -> Result<Option<(&'static str, String)>, CliErr> {
+/// Why nothing more happens to the PR by itself, as a word and what belongs to it; None while there is hope. `made` is when
+/// the PR was made, once that is known.
+async fn look(tail: &mut Tail, number: i64, made: &mut Option<i64>, restored: bool) -> Result<Option<(&'static str, String)>, CliErr> {
     // The entry first: a PR that is closed leaves the queue after that, and has to be seen as closed.
     let entry = match tail.ask::<QueueEntry>(&format!("pulls/{number}/queue-entry")).await {
         Err(e) if e.envelope.as_ref().is_some_and(|e| e.error.code == ErrorCode::NotFound) => None,
         entry => Some(entry?),
     };
     let pr: PullRequest = tail.ask(&format!("pulls/{number}")).await?;
+    same("PR", number, made, pr.created_at)?;
     match pr.state {
         PrState::Merged => return Ok(Some(("merged", commit(&pr.merged_commit_oid.unwrap_or_default()).into()))),
         PrState::Closed => return Ok(Some(("closed", String::new()))),
         PrState::Open => {}
     }
-    let Some(entry) = entry else { return Ok(None) };
+    // The restore has taken it out of the queue, perhaps, and nobody would put it in again.
+    let Some(entry) = entry else { return Ok(restored.then(|| ("needs_action", "author".into()))) };
     let reason = entry.eviction_reason.unwrap_or_default();
     Ok(match (entry.state, entry.action_required_by.as_str()) {
         (QueueEntryState::Evicted, _) if reason == "merge_conflict" => Some(("conflict", String::new())),
@@ -203,9 +224,10 @@ async fn look(tail: &mut Tail, number: i64) -> Result<Option<(&'static str, Stri
 
 pub async fn pr_wait(client: &Client, (org, name): (String, String), number: i64, json: bool) -> Result<(), CliErr> {
     let mut tail = Tail::start(client, format!("{org}/{name}"), None).await?;
+    let (mut made, mut restored) = (None, false);
     let (end, more) = 'end: loop {
         let looked = Instant::now();
-        if let Some(end) = look(&mut tail, number).await? {
+        if let Some(end) = look(&mut tail, number, &mut made, restored).await? {
             break end;
         }
         // An event is only the sign to look again. One thing it alone tells: the PR did not fit on what its parent became.
@@ -218,6 +240,11 @@ pub async fn pr_wait(client: &Client, (org, name): (String, String), number: i64
                     break;
                 }
                 Next::Event(_) if looked.elapsed() < LOOK => {}
+                Next::Gone(seq) => {
+                    eprintln!("{}", gone(seq));
+                    restored = true;
+                    break;
+                }
                 _ => break,
             }
         }
@@ -239,9 +266,11 @@ pub async fn job_wait(client: &Client, (org, name): (String, String), id: i64, p
     let path = format!("jobs/{id}");
     // A fault of the first request ends the command: the address may be wrong.
     let mut job: Job = tail.client.send(Method::GET, &format!("/api/v1/repos/{}/{path}", tail.repo), None::<&()>).await?;
+    let mut made = Some(job.created_at);
     while !job.state.is_terminal() {
         tokio::time::sleep(poll).await;
         job = tail.ask_only(&path).await?;
+        same("job", id, &mut made, job.created_at)?;
     }
     Ok(job)
 }
@@ -292,10 +321,7 @@ pub async fn watch(client: &Client, (org, name): (String, String), since: Option
         let read_on = match next {
             Next::Quiet => true,
             Next::Gone(seq) if json => say(format_args!("{}", json!({ "seq": tail.seq, "gone": seq }))),
-            Next::Gone(seq) => say(format_args!(
-                "{} the server has no event {seq} any more: some may be missing here, going on from now",
-                tail.seq
-            )),
+            Next::Gone(seq) => say(format_args!("{} {}", tail.seq, gone(seq))),
             Next::Event(e) => {
                 let Ok(number) = e.entity_id.parse::<i64>() else { continue };
                 let (what, is_mine) = match e.entity_type.as_str() {
@@ -327,10 +353,10 @@ pub async fn follow(client: &Client, repo: String, since: i64) -> Result<(), Cli
         let read_on = match tail.next().await? {
             Next::Quiet => true,
             Next::Gone(seq) => {
-                eprintln!("the server has no event {seq} any more: some may be missing here, going on from now");
+                eprintln!("{}", gone(seq));
                 true
             }
-            Next::Event(e) => say(format_args!("{}", json!(e))),
+            Next::Event(e) => say(format_args!("{}", serde_json::to_string(&e).unwrap_or_default())),
         };
         if !read_on {
             return Ok(());
