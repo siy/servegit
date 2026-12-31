@@ -530,6 +530,22 @@ impl Site {
         ok(Command::new("cp").arg("-pR").args([self.path("work"), self.path("key")]).arg(dir.path()).output().unwrap());
         (dir, http_port, ssh_port)
     }
+
+    /// The same, started. `config` is added to its configuration file.
+    async fn started_on(&self, archive: &Path, config: &str) -> Site {
+        let (dir, http_port, ssh_port) = self.restored_from(archive);
+        let mut file = std::fs::File::options().append(true).open(dir.path().join("servegit.toml")).unwrap();
+        std::io::Write::write_all(&mut file, config.as_bytes()).unwrap();
+        let site = Site {
+            daemon: Self::spawn(dir.path()),
+            http: format!("http://127.0.0.1:{http_port}/api/v1"),
+            ssh_port,
+            token: self.token.clone(),
+            dir,
+        };
+        site.wait_until_up().await;
+        site
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -587,22 +603,14 @@ async fn a_backup_under_load_is_one_moment_and_a_server_starts_on_it() {
         }
     }
 
-    let (dir, http_port, ssh_port) = site.restored_from(&archives[5]);
+    let restored = site.started_on(&archives[5], "").await;
     let key = |data: PathBuf| {
         use std::os::unix::fs::MetadataExt;
         let key = data.join("ssh_host_ed25519_key");
         (std::fs::read(&key).unwrap(), std::fs::metadata(&key).unwrap().mode() & 0o777)
     };
-    assert_eq!(key(dir.path().join("data")), key(site.path("data")));
+    assert_eq!(key(restored.path("data")), key(site.path("data")));
     assert_eq!(key(site.path("data")).1, 0o600);
-    let restored = Site {
-        daemon: Site::spawn(dir.path()),
-        http: format!("http://127.0.0.1:{http_port}/api/v1"),
-        ssh_port,
-        token: site.token.clone(),
-        dir,
-    };
-    restored.wait_until_up().await;
     let _runner = restored.runner("r1");
     let new = restored.send_into_row(&reviewer, "after").await;
     restored.wait_until_merged(new).await;
@@ -732,6 +740,46 @@ async fn a_mirror_follows_and_holds_nothing_up_while_it_is_away() {
     for text in [site.log(), events.to_string(), repo.to_string()] {
         assert!(!text.is_empty() && !text.contains("hunter2"), "{text}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_from_a_backup_leaves_a_newer_mirror_alone_until_an_admin_says_so() {
+    let mut site = Site::start(QUICK).await;
+    let reviewer = site.open_the_row().await;
+    let mirror = site.path("mirror.git");
+    ok(Command::new("git").args(["init", "-q", "--bare"]).arg(&mirror).output().unwrap());
+    let mirrors = format!("[mirrors]\n\"default/app\" = \"{}\"\n", mirror.display());
+    site.restart_with(&mirrors).await;
+    let same_within = async |site: &Site, secs: u64| {
+        let start = Instant::now();
+        while branches_and_tags_of(&site.repo()) != branches_and_tags_of(&mirror) {
+            assert!(start.elapsed() < Duration::from_secs(secs), "{}\n{}", branches_and_tags_of(&mirror), site.log());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let runner = site.runner("r1");
+    let archive = site.path("backup.tar");
+    site.save(&archive).await;
+    let merged = site.send_into_row(&reviewer, "newer").await;
+    site.wait_until_merged(merged).await;
+    same_within(&site, 10).await;
+    drop(runner);
+    site.signal(libc::SIGTERM);
+    assert!(site.wait_for_end().await.success());
+
+    let newer = branches_and_tags_of(&mirror);
+    let restored = site.started_on(&archive, &mirrors).await;
+    assert_ne!(branches_and_tags_of(&restored.repo()), newer);
+    ok(restored.push("HEAD:refs/heads/after"));
+    // Longer than a mirror is ever left unlooked at.
+    tokio::time::sleep(Duration::from_secs(33)).await;
+    assert_eq!(branches_and_tags_of(&mirror), newer);
+    let mark = restored.path("data/restored");
+    let log = restored.log();
+    assert_eq!(log.matches(mark.to_str().unwrap()).count(), 1, "{log}");
+
+    std::fs::remove_file(mark).unwrap();
+    same_within(&restored, 40).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

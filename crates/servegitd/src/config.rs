@@ -3,6 +3,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+/// The name of `ServerConfig::restored_path`.
+pub const RESTORED: &str = "restored";
+
 /// Where a mirror is. The address may hold a password, so nothing prints it.
 #[derive(Clone, Deserialize)]
 pub struct MirrorAddress(pub(crate) String);
@@ -165,6 +168,11 @@ impl ServerConfig {
 
     pub fn backup_tmp_dir(&self) -> PathBuf {
         self.data_dir.join("backup.tmp")
+    }
+
+    /// There since this folder came from a backup. While it is, no mirror is pushed.
+    pub fn restored_path(&self) -> PathBuf {
+        self.data_dir.join(RESTORED)
     }
 
     pub fn logs_dir(&self) -> PathBuf {

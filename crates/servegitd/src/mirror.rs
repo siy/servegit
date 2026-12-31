@@ -2,6 +2,9 @@
 //!
 //! One task for each line of `mirrors`. It takes no lock and nobody waits for it: a second server
 //! that is slow or away holds nothing up.
+//!
+//! A server restored from a backup pushes nothing until an admin removes the file `restored`: the
+//! mirror may have what landed after the backup.
 
 use crate::config::MirrorAddress;
 use crate::error::{AppError, AppResult};
@@ -24,6 +27,18 @@ pub async fn run(state: AppState, repo: String, address: MirrorAddress) {
     let path = state.config.repos_dir().join(format!("{repo}.git"));
     let mut there: Option<Vec<(String, String)>> = None;
     let mut failing = false;
+    let restored = state.config.restored_path();
+    if restored.exists() {
+        tracing::warn!(
+            repo,
+            "nothing is pushed to the mirror: this server comes from a backup, and the mirror may be newer. \
+             Take from there what is missing here, then delete the file {}",
+            restored.display()
+        );
+    }
+    while restored.exists() {
+        tokio::time::sleep(AGAIN).await;
+    }
     loop {
         // From here on an event is kept, also one that comes during the push.
         let event = state.events_notify.notified();

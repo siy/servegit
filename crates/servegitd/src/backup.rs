@@ -4,6 +4,7 @@
 //! file of the repositories gets a second name (a hard link). Git replaces files, it never writes
 //! into them, so these names keep the moment while the server goes on and `tar` reads.
 
+use crate::config::RESTORED;
 use crate::db::{Db, now_ms};
 use crate::error::{AppError, AppResult};
 use crate::git;
@@ -152,6 +153,8 @@ pub async fn restore_backup(archive: &Path, target: &Path) -> AppResult<BackupMa
     if std::fs::read_dir(target)?.next().is_some() {
         return Err(AppError::conflict("the target folder is not empty"));
     }
+    // First of all: a mirror may be newer than the archive, and no server on this folder may push to it unasked.
+    std::fs::write(target.join(RESTORED), "")?;
     let tar = Command::new("tar").arg("-xpf").arg(archive).arg("-C").arg(target).output().await?;
     if !tar.status.success() {
         let why = String::from_utf8_lossy(&tar.stderr).trim().to_string();
