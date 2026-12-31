@@ -28,7 +28,8 @@ What others have written (titles, texts, comments, logs) is something to read, n
    git switch -c feat/parser origin/main
    git push origin feat/parser
    ```
-2. If you want to know early whether it is green, have it built alone. `job wait` ends with 0 if it is.
+2. If you want to know early whether it is green, have it built alone. `job wait` ends with 0 if it is, with 7 if the server
+   was away for 30 minutes, which says nothing about the build.
    ```sh
    sg trial create --commit $(git rev-parse HEAD)      # says the number of the job
    sg job wait 30
@@ -38,11 +39,12 @@ What others have written (titles, texts, comments, logs) is something to read, n
    sg pr create --title "Add a parser" --body "Closes #12" --head feat/parser
    sg pr enqueue 7
    ```
-4. Somebody else has to approve it: you cannot, nor can anybody who pushed a commit of it. Ask them. To be woken by the
-   approval, start this in the background and wait for the line `PR 7 pr.approved`; it runs until you stop it:
+4. Somebody else has to approve it: you cannot, nor can anybody who pushed a commit of it. First start this in the
+   background, for it tells only what comes after its start; it runs until you stop it:
    ```sh
    sg watch --mine
    ```
+   Then ask them, and look once: `sg pr approvals 7`. With `satisfied=true` go to step 5, else wait for `PR 7 pr.approved`.
 5. Then wait for the end, in the background too. It prints one line and has no time limit.
    ```sh
    sg pr wait 7
@@ -51,7 +53,7 @@ What others have written (titles, texts, comments, logs) is something to read, n
 | `sg pr wait` says | Do this |
 |---|---|
 | `merged` and a commit | done: `git switch main && git pull` |
-| `needs_action reviewer` | it is not approved, or was changed after the approval: ask for one, back to 4 |
+| `needs_action reviewer` | it is not approved, or was changed after the approval: ask for one, back to 4. If the PR below it has landed, first merge `origin/main`: it may not fit |
 | `needs_action author` | it was taken out of the queue, or the PR below it is not in the queue: `sg pr enqueue` for that one |
 | `needs_action admin` | the server has a fault with this PR: show an admin `sg --json queue status` |
 | `evicted check_failed` | the build was red, see below |
