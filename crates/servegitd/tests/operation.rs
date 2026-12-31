@@ -440,7 +440,7 @@ async fn runner_reports_what_the_command_said() {
     let loud = site.trial("loud", loud, &[]).await;
     site.verdict(&loud).await;
     let loud = ok(site.sg(&site.token, &["-R", "default/app", "job", "view", loud.rsplit('/').next().unwrap()]));
-    assert!(loud.contains("\n  | 100\n  | a ]0;title b\n") && !loud.contains("| 50\n"), "{loud}");
+    assert!(loud.contains("\n  | 100\n  | a\u{fffd}]0;title\u{fffd}b\n") && !loud.contains("| 50\n"), "{loud}");
     assert!(!loud.contains(|c: char| c.is_control() && c != '\n'), "{loud:?}");
 
     // Nobody reads what it prints: no panic, and its exit code still says how the build went.
