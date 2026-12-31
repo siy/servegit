@@ -11,7 +11,8 @@ const FETCH_SECS: u64 = 3600;
 
 impl AppState {
     /// Takes branches and tags of the bare repository `source`, and its pull request heads as `refs/archive/pull/*`.
-    /// All refs appear or none (`--atomic`), and only where no branch is yet: after a kill it is simply called again.
+    /// Only where no branch is yet, or where an import was cut off: the file `importing` in the repository says so, for git
+    /// creates the refs one after the other. After a kill it is simply called again.
     pub async fn import_repo(&self, org: &str, name: &str, source: &Path) -> AppResult<Repo> {
         let source = source.canonicalize()?;
         let repo = match self.get_repo(org, name) {
@@ -23,9 +24,13 @@ impl AppState {
             found => found?,
         };
         let path = self.repo_path(org, name);
-        if !git::list_refs(&path, "refs/heads/", self.config.git_timeout_secs).await?.is_empty() {
+        let importing = path.join("importing");
+        if importing.exists() {
+            git::reap_stale_locks(&path)?;
+        } else if !git::list_refs(&path, "refs/heads/", self.config.git_timeout_secs).await?.is_empty() {
             return Err(AppError::conflict(format!("'{org}/{name}' has branches already; import is only for an empty repository")));
         }
+        std::fs::write(&importing, "")?;
         let source = source.to_string_lossy();
         for args in [
             vec!["fetch", "--quiet", "--atomic", "--no-tags", "--", &source, "refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*",
@@ -39,6 +44,7 @@ impl AppState {
                 return Err(AppError::git(format!("git {} failed: {}", args[0], String::from_utf8_lossy(&out.stderr).trim())));
             }
         }
+        std::fs::remove_file(&importing)?;
         if git::resolve_ref(&path, &format!("refs/heads/{}", repo.default_branch), self.config.git_timeout_secs).await?.is_none() {
             tracing::warn!("the source has no branch '{}'", repo.default_branch);
         }

@@ -35,6 +35,8 @@ fn import_fills_an_empty_repository_while_the_daemon_is_stopped() {
     for (name, oid) in [("refs/heads/main", &main), ("refs/heads/side/one", &pull), ("refs/tags/v1", &main), ("refs/pull/7/head", &pull)] {
         git(&source, &["update-ref", name, oid]);
     }
+    let expected = format!("refs/archive/pull/7/head {pull}\nrefs/heads/main {main}\nrefs/heads/side/one {pull}\nrefs/tags/v1 {main}");
+    let refs = || git(&bare, &["for-each-ref", "--format=%(refname) %(objectname)"]);
     let import = || -> Output { servegitd(&data).args(["import", "acme/app"]).arg(&source).output().unwrap() };
     let error = |o: &Output| String::from_utf8_lossy(&o.stderr).to_string();
     assert!(servegitd(&data).arg("init-admin").output().unwrap().status.success());
@@ -56,9 +58,15 @@ fn import_fills_an_empty_repository_while_the_daemon_is_stopped() {
     // Stopped: every branch and tag, and the pull request heads where no fetch brings them back as pull requests.
     let done = import();
     assert!(done.status.success(), "{}", error(&done));
-    let refs = git(&bare, &["for-each-ref", "--format=%(refname) %(objectname)"]);
-    let expected = format!("refs/archive/pull/7/head {pull}\nrefs/heads/main {main}\nrefs/heads/side/one {pull}\nrefs/tags/v1 {main}");
-    assert_eq!(refs, expected);
+    assert_eq!(refs(), expected);
+
+    // As a kill leaves it, some refs there and one locked: the next call completes it.
+    git(&bare, &["update-ref", "-d", "refs/heads/side/one"]);
+    std::fs::write(bare.join("packed-refs.lock"), "").unwrap();
+    std::fs::write(bare.join("importing"), "").unwrap();
+    let completed = import();
+    assert!(completed.status.success(), "{}", error(&completed));
+    assert_eq!(refs(), expected);
 
     // Once only: it is no way to move a branch.
     let next = git(&source, &["commit-tree", &tree, "-p", &main, "-m", "second"]);
