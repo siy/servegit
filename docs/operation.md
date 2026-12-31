@@ -5,7 +5,7 @@ Put the folder on a local disk with ext4 or XFS.
 
 ```sh
 export SERVEGIT_DATA_DIR=/var/lib/servegit
-servegitd init-admin                      # prints the admin's token, once
+servegitd init-admin --name admin         # prints this admin's token, once
 servegitd --config /etc/servegit.toml serve
 ```
 
@@ -37,8 +37,9 @@ It creates the repository if it is not there and takes all branches and tags; pu
 `refs/archive/pull/*`. It only fills an empty repository. After an interruption, call it again.
 
 A branch belongs to whoever pushes it first; only the owner and an admin can push to it again or delete it. An imported
-branch belongs to nobody until then. An admin hands a branch over with
-`PUT /api/v1/repos/<org>/<name>/branch-owner` and `{"branch": "...", "principal": "..."}`. Tags are the admins'.
+branch belongs to the admins until one of them hands it over with
+`PUT /api/v1/repos/<org>/<name>/branch-owner` and `{"branch": "...", "principal": "..."}`. Only an admin can push or
+delete a tag.
 
 ## Settings
 

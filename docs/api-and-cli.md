@@ -46,7 +46,7 @@ All HTTP errors return:
 - `POST /api/v1/tokens/revoke` *(admin)* — `{ "id": 7 }` or `{ "name": "..." }`. The token is refused from the next request on. A job it had claimed gets no more heartbeats and no verdict from it, so the job goes back when its lease ends. SSH keys of the principal stay: `disable` ends both. A server restored from an older backup knows the token as valid again: withdraw it once more.
 - `POST /api/v1/repos` *(admin)*
 - `GET  /api/v1/repos/{org}/{repo}` *(read)*
-- `PATCH /api/v1/repos/{org}/{repo}/config` *(admin)*
+- `PATCH /api/v1/repos/{org}/{repo}/config` *(admin)* — replaces the whole configuration: what is left out goes back to its default. [All settings](operation.md#settings).
 - `PUT  /api/v1/repos/{org}/{repo}/members/{principal}` *(admin)*
 - `PUT  /api/v1/repos/{org}/{repo}/branch-owner` *(admin)* — `{ "branch": "...", "principal": "..." }`. A branch belongs to whoever pushed it first; only the owner and admins may push to it or delete it. This call gives it to somebody else. Tags, and branches that nobody pushed, are for admins only.
 - `POST /api/v1/backup` *(admin)* — the running server, all repositories and its host key as one tar archive, in the body of the answer (`sg backup`).
@@ -106,7 +106,7 @@ sg auth status
 
 sg principal create <name> --kind <user|agent|service> [--admin]
 sg principal add-key <name> --title <t> --file <pub>
-sg principal mint-token <name> --token-name <n> --scopes repo:write
+sg principal mint-token <name> --token-name <n> --scopes repo:write [--expires-in-secs <s>]
 sg principal mint-token <name> --token-name <n> --scopes ci:worker [--kinds trial,pr_check,queue_stage]
 sg principal disable <name>
 sg principal enable <name>
@@ -117,7 +117,7 @@ sg repo create <org/repo> [--default-branch main]
 sg repo view
 sg repo add-member <principal> --role <read|ci_worker|write|land|admin>
 
-sg pr create --title "..." [--head <b>] [--base main] [--strategy squash] [--depends-on <n>]
+sg pr create --title "..." [--body "..."] [--head <b>] [--base main] [--strategy squash] [--depends-on <n>]
 sg pr list [--state open]
 sg pr view <n>
 sg pr close <n> | reopen <n>
@@ -132,9 +132,9 @@ sg queue status [--branch main]
 sg flaky add <test_name> --path <glob> [--expires-in-secs 604800]
 sg flaky list
 
-sg trial create --commit <oid> [--expect-fail <test>]... [--profile quick] [--priority 10] [--supersede-key <k>]
+sg trial create --commit <oid> [--base main] [--expect-fail <test>]... [--profile quick] [--priority 10] [--supersede-key <k>]
 sg trial create --variants-file variants.json [--profile quick]
-sg job list [--kind k] [--state s] | view <id> | cancel <id> | wait <id>
+sg job list [--kind k] [--state s] [--limit 50] | view <id> | cancel <id> | wait <id> [--poll-secs 2]
 
 sg worker claim --worker-id <id> [--kinds queue_stage,trial] [--profiles merge]
 sg worker heartbeat <id> --worker-id <id> --lease-token <tok>

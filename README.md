@@ -141,7 +141,7 @@ crates/
 
 ```bash
 cargo test --workspace                                                       # needs git, ssh and python3
-cargo build --release && python3 scripts/kill.py target/release/servegitd /tmp/kill 300   # an hour of kill -9, in minutes
+cargo build --release && python3 scripts/kill.py target/release/servegitd /tmp/kill 300   # 300 times, about 10 minutes
 ```
 
 The second one kills the server at random moments under load and looks from outside whether anything was lost.

@@ -141,7 +141,7 @@ pub async fn merge_tree_3way(
     }
 }
 
-/// Compute CTO-verified virtual base tree for stacked PR `B` depending on `A`:
+/// Compute the virtual base tree for stacked PR `B` depending on `A`:
 /// - `parent_base_oid`: newest commit of `A` contained in `B`
 /// - `main_tip`: current protected `main` tip (used only to compute `M_in_B = merge-base(main_tip, B_head)`)
 /// - If `B` has merged newer `main` (i.e., `M_in_B` is not an ancestor of `parent_base_oid`),

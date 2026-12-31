@@ -1129,7 +1129,7 @@ impl AppState {
             if needs_db_sync {
                 let now = now_ms();
                 let old_oid = pr.head_oid.clone();
-                // For stacked PRs, recompute `parent_base_oid` on every push (CTO requirement #1).
+                // For stacked PRs, recompute `parent_base_oid` on every push.
                 let new_parent_base = if let Some(parent_num) = pr.depends_on_pr {
                     if let Ok(parent_pr) = self.get_pr_row(repo.id, parent_num) {
                         self.find_parent_base_oid(repo, parent_pr.id, live_oid)

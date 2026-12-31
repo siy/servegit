@@ -422,7 +422,7 @@ impl AppState {
     }
 
     /// Re-evaluate all valid (`active`/`carried_over`) approvals on `pr_number` after a push or server restack.
-    /// Security invariants (CTO audit #2):
+    /// Security invariants:
     /// 1. Server chooses `trusted_new_base_tree` exclusively from protected `main` (or an approved parent commit).
     /// 2. Always compares against the ORIGINAL approval (`orig_base_tree_oid`, `orig_head_oid`), never chained.
     /// 3. Merge drivers come strictly from protected `main` (`repo.config.merge_drivers`), never from the PR.

@@ -903,7 +903,7 @@ async fn crash_recovery_heals_pending_ref_ops_stale_locks_and_drifted_prs() {
     std::fs::write(&stale_lock, b"stale").unwrap();
     assert!(stale_lock.exists());
 
-    // (b) `feat2` moved to `c2` in Git, while SQLite still shows `c1` (the Forgejo bug!)
+    // (b) `feat2` moved to `c2` in Git, while SQLite still shows `c1` (the row is behind)
     assert!(git_in(&local, &["push", bare_path.to_str().unwrap(), &format!("{c2}:refs/heads/feat2")], None).status.success());
 
     // (c) `main` already updated to `c1` in Git, with `ref_ops` stuck in `pending` before DB Tx 2!
@@ -1054,7 +1054,7 @@ async fn m2_stacks_survive_squash_after_main_merge_approvals_drivers_and_backup(
         .trim()
         .to_string();
 
-    // Now B merges M1 (the CTO's exact trap case!).
+    // Now B merges M1.
     assert!(git_in(&local, &["checkout", "feat-b"], None).status.success());
     assert!(git_in(&local, &["merge", "--no-edit", "main"], None).status.success());
     let b_head = String::from_utf8_lossy(&git_in(&local, &["rev-parse", "HEAD"], None).stdout)
