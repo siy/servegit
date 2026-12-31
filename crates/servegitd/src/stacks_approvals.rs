@@ -945,181 +945,89 @@ impl AppState {
         })
     }
 
-    /// After parent PR(s) land into `branch` at `new_branch_oid`, automatically restack every open
-    /// child PR `B` depending on a landed PR onto `new_branch_oid` using the CTO's virtual-base formula:
-    ///   `V_tree = merge-tree(A_in_B, M_in_B)`
-    ///   `restacked_tree = merge-tree --merge-base=V_tree <new_branch_oid> <B.head>`
-    /// Writes ONLY to `refs/pull/<B>/restacked` (never touches `refs/heads/<B>` or `refs/pull/<B>/head`),
-    /// then re-evaluates `B`'s approvals so they survive automatically if content is unchanged!
-    pub async fn restack_dependents_after_land_locked(
-        &self,
-        repo: &Repo,
-        landed_pr_numbers: &[i64],
-        new_branch_oid: &str,
-    ) -> AppResult<()> {
-        if landed_pr_numbers.is_empty() {
-            return Ok(());
-        }
-        let repo_path = self.repo_path(&repo.org, &repo.name);
-
-        for &parent_num in landed_pr_numbers {
-            let children: Vec<(i64, i64, String, Option<String>)> = self.db.with_conn(|conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT c.id, c.number, c.head_oid, c.parent_base_oid
-                     FROM pull_requests c
-                     JOIN pull_requests p ON p.id = c.depends_on_pr_id
-                     WHERE c.repo_id = ?1 AND p.number = ?2 AND c.state = 'open'",
-                )?;
-                let rows = stmt.query_map(params![repo.id, parent_num], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })?;
-                let mut out = Vec::new();
-                for r in rows {
-                    out.push(r?);
-                }
-                Ok(out)
-            })?;
-
-            for (child_id, child_num, child_head, parent_base_oid) in children {
-                let Some(pbase) = parent_base_oid else {
-                    continue;
-                };
-
-                let v_res = merge::compute_stack_virtual_base_tree(
-                    &repo_path,
-                    &pbase,
-                    new_branch_oid,
-                    &child_head,
-                    &repo.config.merge_drivers,
-                    self.config.git_timeout_secs,
-                )
-                .await?;
-
-                let restack_outcome = match v_res {
-                    MergeOutcome::Clean { tree_oid: v_tree } => {
-                        merge::merge_tree_3way(
-                            &repo_path,
-                            &v_tree,
-                            new_branch_oid,
-                            &child_head,
-                            &repo.config.merge_drivers,
-                            self.config.git_timeout_secs,
-                        )
-                        .await?
-                    }
-                    conflict => conflict,
-                };
-
-                match restack_outcome {
-                    MergeOutcome::Clean { tree_oid } => {
-                        let msg = format!(
-                            "restack PR #{child_num} onto {} after PR #{parent_num} landed",
-                            &new_branch_oid[..8]
-                        );
-                        let restacked_commit = merge::commit_tree(
-                            &repo_path,
-                            &tree_oid,
-                            &[new_branch_oid],
-                            &msg,
-                            "servegit",
-                            "servegit@local",
-                            self.config.git_timeout_secs,
-                        )
-                        .await?;
-
-                        let restack_ref = format!("refs/pull/{child_num}/restacked");
-                        let cur_ref = git::resolve_ref(
-                            &repo_path,
-                            &restack_ref,
-                            self.config.git_timeout_secs,
-                        )
-                        .await?;
-                        git::update_refs_atomic(
-                            &repo_path,
-                            &[RefUpdate {
-                                ref_name: restack_ref.clone(),
-                                old_oid: cur_ref.unwrap_or_else(|| ZERO_OID.to_string()),
-                                new_oid: restacked_commit.clone(),
-                            }],
-                            self.config.git_timeout_secs,
-                        )
-                        .await?;
-
-                        let now = now_ms();
-                        self.db.with_immediate_tx(|tx| {
-                            tx.execute(
-                                "UPDATE pull_requests
-                                 SET depends_on_pr_id = NULL, parent_base_oid = NULL,
-                                     base_oid = ?1, restacked_oid = ?2, updated_at = ?3
-                                 WHERE id = ?4 AND state = 'open'",
-                                params![new_branch_oid, restacked_commit, now, child_id],
-                            )?;
-                            tx.execute(
-                                "INSERT OR IGNORE INTO pr_head_history (pr_id, head_oid, recorded_at)
-                                 VALUES (?1, ?2, ?3)",
-                                params![child_id, restacked_commit, now],
-                            )?;
-                            insert_event_tx(
-                                tx,
-                                Some(repo.id),
-                                None,
-                                "pr.restacked",
-                                "pull_request",
-                                &child_num.to_string(),
-                                &json!({
-                                    "number": child_num,
-                                    "from_parent_pr": parent_num,
-                                    "onto_oid": new_branch_oid,
-                                    "restacked_oid": restacked_commit,
-                                    "restacked_ref": restack_ref,
-                                }),
-                            )?;
-                            Ok(())
-                        })?;
-
-                        // Re-evaluate approvals on the restacked commit -> they survive if content unchanged!
-                        self.reevaluate_pr_approvals_locked(repo, child_num).await?;
-                        self.notify_events();
-                    }
-                    MergeOutcome::Conflict { files, message } => {
-                        let now = now_ms();
-                        self.db.with_immediate_tx(|tx| {
-                            tx.execute(
-                                "UPDATE pull_requests
-                                 SET depends_on_pr_id = NULL, parent_base_oid = NULL,
-                                     base_oid = ?1, restacked_oid = NULL, updated_at = ?2
-                                 WHERE id = ?3 AND state = 'open'",
-                                params![new_branch_oid, now, child_id],
-                            )?;
-                            insert_event_tx(
-                                tx,
-                                Some(repo.id),
-                                None,
-                                "pr.restack_conflict",
-                                "pull_request",
-                                &child_num.to_string(),
-                                &json!({
-                                    "number": child_num,
-                                    "from_parent_pr": parent_num,
-                                    "onto_oid": new_branch_oid,
-                                    "files": files,
-                                    "message": message,
-                                    "action_required_by": "author",
-                                }),
-                            )?;
-                            Ok(())
-                        })?;
-                        // Cancel approvals fail-closed because child now conflicts with main!
-                        self.cancel_all_pr_approvals_fail_closed(
-                            repo,
-                            child_num,
-                            "restack_conflict_after_parent_land",
-                        );
-                        self.notify_events();
-                    }
-                }
+    /// Every open PR whose parent is merged moves onto the branch as it is now, unless a group holds it: that group was
+    /// built with the parent below, and lands or frees it. A PR that git cannot move is tried again by the next pass.
+    pub(crate) async fn restack_children_of_merged_locked(&self, repo: &Repo, branch: &str, onto: &str) -> AppResult<()> {
+        let children: Vec<(i64, i64)> = self.db.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT c.number, p.number FROM pull_requests c JOIN pull_requests p ON p.id = c.depends_on_pr_id
+                 WHERE c.repo_id = ?1 AND c.base_branch = ?2 AND c.state = 'open' AND p.state = 'merged'
+                   AND NOT EXISTS (SELECT 1 FROM queue_entries e WHERE e.pr_id = c.id AND e.state = 'in_batch')
+                 ORDER BY c.number",
+            )?;
+            Ok(stmt.query_map(params![repo.id, branch], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?)
+        })?;
+        for (child, parent) in children {
+            if let Err(e) = self.restack_child_locked(repo, child, parent, onto).await {
+                tracing::warn!(pr = child, "moving it onto '{branch}' failed: {e}");
             }
         }
+        Ok(())
+    }
+
+    /// The child's own change on top of `onto`:
+    ///   `V_tree = merge-tree(parent_in_child, onto)`
+    ///   `restacked_tree = merge-tree --merge-base=V_tree <onto> <child.head>`
+    /// Writes ONLY to `refs/pull/<child>/restacked`, never to the author's branch or `refs/pull/<child>/head`. Approvals
+    /// survive if the content is unchanged.
+    async fn restack_child_locked(&self, repo: &Repo, child: i64, parent: i64, onto: &str) -> AppResult<()> {
+        let path = self.repo_path(&repo.org, &repo.name);
+        let secs = self.config.git_timeout_secs;
+        let drivers = &repo.config.merge_drivers;
+        let pr = self.get_pr_row(repo.id, child)?;
+        let virtual_base = match &pr.parent_base_oid {
+            Some(below) => merge::compute_stack_virtual_base_tree(&path, below, onto, &pr.head_oid, drivers, secs).await?,
+            None => MergeOutcome::Conflict { files: vec![], message: "where the parent ends in this PR is not known".into() },
+        };
+        let outcome = match virtual_base {
+            MergeOutcome::Clean { tree_oid } => merge::merge_tree_3way(&path, &tree_oid, onto, &pr.head_oid, drivers, secs).await?,
+            conflict => conflict,
+        };
+        match outcome {
+            MergeOutcome::Clean { tree_oid } => {
+                let msg = format!("restack PR #{child} onto {} after PR #{parent} landed", &onto[..8]);
+                let restacked = merge::commit_tree(&path, &tree_oid, &[onto], &msg, "servegit", "servegit@local", secs).await?;
+                let ref_name = format!("refs/pull/{child}/restacked");
+                let old_oid = git::resolve_ref(&path, &ref_name, secs).await?.unwrap_or_else(|| ZERO_OID.to_string());
+                git::update_refs_atomic(&path, &[RefUpdate { ref_name: ref_name.clone(), old_oid, new_oid: restacked.clone() }], secs).await?;
+                self.db.with_immediate_tx(|tx| {
+                    let now = now_ms();
+                    tx.execute(
+                        "UPDATE pull_requests
+                         SET depends_on_pr_id = NULL, parent_base_oid = NULL, base_oid = ?1, restacked_oid = ?2, updated_at = ?3
+                         WHERE id = ?4 AND state = 'open'",
+                        params![onto, restacked, now, pr.id],
+                    )?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO pr_head_history (pr_id, head_oid, recorded_at) VALUES (?1, ?2, ?3)",
+                        params![pr.id, restacked, now],
+                    )?;
+                    insert_event_tx(tx, Some(repo.id), None, "pr.restacked", "pull_request", &child.to_string(),
+                        &json!({ "number": child, "from_parent_pr": parent, "onto_oid": onto, "restacked_oid": restacked, "restacked_ref": ref_name }))?;
+                    Ok(())
+                })?;
+                if let Err(e) = self.reevaluate_pr_approvals_locked(repo, child).await {
+                    tracing::warn!(pr = child, "approval re-evaluation failed: {e}");
+                    self.cancel_all_pr_approvals_fail_closed(repo, child, "reevaluation_error");
+                }
+            }
+            MergeOutcome::Conflict { files, message } => {
+                self.db.with_immediate_tx(|tx| {
+                    tx.execute(
+                        "UPDATE pull_requests
+                         SET depends_on_pr_id = NULL, parent_base_oid = NULL, base_oid = ?1, restacked_oid = NULL, updated_at = ?2
+                         WHERE id = ?3 AND state = 'open'",
+                        params![onto, now_ms(), pr.id],
+                    )?;
+                    insert_event_tx(tx, Some(repo.id), None, "pr.restack_conflict", "pull_request", &child.to_string(),
+                        &json!({ "number": child, "from_parent_pr": parent, "onto_oid": onto, "files": files, "message": message,
+                                 "action_required_by": "author" }))?;
+                    Ok(())
+                })?;
+                self.cancel_all_pr_approvals_fail_closed(repo, child, "restack_conflict_after_parent_land");
+            }
+        }
+        self.notify_events();
         Ok(())
     }
 }

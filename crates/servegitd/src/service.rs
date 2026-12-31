@@ -1287,11 +1287,8 @@ impl AppState {
         })
     }
 
-    /// What follows a landing and may be repeated: PRs that stood on a merged one move onto the branch.
+    /// The refs of what landed go. PRs that stood on a merged one are moved by the queue's pass.
     pub(crate) async fn after_land_locked(&self, repo: &Repo, landed: &LandBranchResponse) {
-        if let Err(e) = self.restack_dependents_after_land_locked(repo, &landed.merged_prs, &landed.new_oid).await {
-            tracing::warn!("moving the PRs above onto '{}' failed: {e}", landed.branch);
-        }
         for &n in &landed.merged_prs {
             self.delete_restacked_ref_locked(repo, n).await;
         }

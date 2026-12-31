@@ -2025,6 +2025,20 @@ impl TestHarness {
     }
 }
 
+/// A child built on top of its parent's group keeps its green build when the parent lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_in_the_second_group_is_built_once() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    h.configure(|c| (c.queue.max_batch_size, c.queue.max_speculative_batches) = (1, 2)).await;
+    let (parent, child) = h.stack(&a, &b).await;
+    h.enqueue(&a, parent).await;
+    h.enqueue(&b, child).await;
+    assert_eq!(h.build_all(&runner, |_| (vec![], vec![])).await, [[parent], [child]]);
+    assert_eq!(h.pr(child).state, PrState::Merged);
+}
+
 /// Git cannot move the branch: the pass ends instead of trying for ever, and a later one lands the group.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_branch_that_cannot_be_moved_does_not_hold_the_server() {
@@ -2041,6 +2055,26 @@ async fn a_branch_that_cannot_be_moved_does_not_hold_the_server() {
     std::fs::remove_file(&lock).unwrap();
     h.queue_pass("demo").await;
     assert_eq!(h.pr(pr).state, PrState::Merged);
+}
+
+/// The branch moved and the record of it is missing, the daemon lives: the next pass completes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_landing_without_its_record_is_completed_by_the_next_pass() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    let pr = h.ready_pr(&a, &b, "one").await;
+    let job = h.claim("demo", &runner).await.job;
+    let prs = json!([{ "number": pr, "expected_head_oid": h.pr(pr).head_oid, "commit_oid": job.head_oid }]);
+    h.sql(&format!(
+        "INSERT INTO ref_ops (repo_id, branch, expected_old_oid, target_oid, domain_payload_json, state, created_at)
+         SELECT repo_id, 'main', base_oid, head_oid, json_object('batch_id', id, 'merged_prs', json('{prs}')), 'pending', 0 FROM queue_batches"
+    ));
+    let bare = h.server.state.repo_path("default", "demo");
+    assert!(git_in(&bare, &["update-ref", "refs/heads/main", &job.head_oid], None).status.success());
+    h.queue_pass("demo").await;
+    assert_eq!(h.pr(pr).state, PrState::Merged);
+    assert_eq!(rev(&bare, "refs/heads/main"), job.head_oid);
 }
 
 /// `culprit` removes what a file of `innocent` uses: the compiler names the file of the innocent one.

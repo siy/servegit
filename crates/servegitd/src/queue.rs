@@ -228,6 +228,7 @@ impl AppState {
         if !repo.config.queue.enabled {
             return Ok(());
         }
+        self.reconcile_pending_ref_ops_for_repo_locked(&repo).await?;
         let healed = self.db.with_immediate_tx(|tx| free_entries_tx(tx, repo.id))?;
         if healed > 0 {
             tracing::warn!(healed, "entries of a dead group went back in the row");
@@ -277,6 +278,7 @@ impl AppState {
                 _ => {}
             }
         }
+        self.restack_children_of_merged_locked(repo, branch, &live).await?;
         if repo.config.queue.paused || groups.len() >= repo.config.queue.max_speculative_batches.max(1) as usize {
             return Ok(false);
         }
