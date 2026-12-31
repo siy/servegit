@@ -443,8 +443,11 @@ impl AppState {
         }
 
         // The ref keeps the commit alive; without a live group it is dropped by the next pass.
+        // The same PRs put together again within one second are the same commit, and its ref is there already.
         let target_ref = format!("refs/merge-queue/{head}");
-        git::update_refs_atomic(&path, &[RefUpdate { ref_name: target_ref.clone(), old_oid: ZERO_OID.into(), new_oid: head.clone() }], secs).await?;
+        if git::resolve_ref(&path, &target_ref, secs).await?.is_none() {
+            git::update_refs_atomic(&path, &[RefUpdate { ref_name: target_ref.clone(), old_oid: ZERO_OID.into(), new_oid: head.clone() }], secs).await?;
+        }
         let variant = JobVariant {
             index: 0,
             name: "group".into(),
