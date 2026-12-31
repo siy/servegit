@@ -14,13 +14,15 @@ machine's clock: leases and tokens end by it.
 useradd --system --create-home --home-dir /var/lib/servegit --shell /usr/sbin/nologin servegit
 cat > /etc/servegit.toml <<'END'
 data_dir = "/var/lib/servegit/data"
-http_addr = "127.0.0.1:8080"
+http_addr = "127.0.0.1:80"
 ssh_addr = "127.0.0.1:2222"
 END
 ```
 
 With these addresses only this machine reaches the server. For people and runners on other machines write its address in a
 private network into both lines, and below in place of `127.0.0.1`. HTTP is not encrypted, and tokens travel in it.
+Port 80 because only root can open it: on a higher one a build could wait for the server to be away and be told the token
+of a runner. So `sg runner start` refuses such an address on its own machine.
 
 **2. The admin and your repository.** Both commands run as the user of the server; it refuses to work in a folder that
 belongs to another. The first one prints the admin's token, once. `--approvals 1`: every pull request needs one approval.
@@ -43,6 +45,7 @@ After=network-online.target
 
 [Service]
 User=servegit
+AmbientCapabilities=CAP_NET_BIND_SERVICE
 ExecStart=/usr/local/bin/servegitd --config /etc/servegit.toml serve
 Restart=always
 RestartSec=2
@@ -51,7 +54,7 @@ RestartSec=2
 WantedBy=multi-user.target
 END
 systemctl enable --now servegit
-sg auth login --url http://127.0.0.1:8080 --token sg_...      # the token of step 2
+sg auth login --url http://127.0.0.1 --token sg_...      # the token of step 2
 sleep 2 && sg auth status                                     # says who you are
 ```
 
@@ -59,7 +62,7 @@ sleep 2 && sg auth status                                     # says who you are
 your command in its place, for example `sh ci/build.sh`.
 
 ```sh
-useradd --system --create-home --shell /usr/sbin/nologin build-queue
+useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin build-queue
 sg runner add queue1 /etc/servegit-queue --for queue -R default/demo
 mkdir -p ~/.ssh && ssh-keyscan -p 2222 127.0.0.1 >> ~/.ssh/known_hosts
 cat > /etc/systemd/system/servegit-queue.service <<'END'
@@ -93,7 +96,7 @@ sg principal mint-token ann --token-name laptop --scopes repo:write
 git clone ssh://git@127.0.0.1:2222/default/demo.git && cd demo
 git switch -c hello && echo hello > hello.txt && git add hello.txt && git commit -m "Say hello"
 git push origin hello
-sg auth login --url http://127.0.0.1:8080 --token sg_...      # the token of step 5
+sg auth login --url http://127.0.0.1 --token sg_...      # the token of step 5
 sg pr create --title "Say hello" --head hello
 sg pr enqueue 1
 ```

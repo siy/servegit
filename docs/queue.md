@@ -34,7 +34,7 @@ Without a rule nobody can approve anything. The usual rule is one approval for e
 
 ```sh
 curl -sf -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-    http://127.0.0.1:8080/api/v1/repos/default/demo/config \
+    http://127.0.0.1/api/v1/repos/default/demo/config \
     -d '{"approval_rules": [{"path_glob": "**", "required_count": 1}]}'
 ```
 

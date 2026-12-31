@@ -9,6 +9,7 @@ use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -27,6 +28,16 @@ struct Site {
 fn free_port() -> u16 {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     l.local_addr().unwrap().port()
+}
+
+/// Below 1024 for root, because the runner sends no token of builds under another user to a port that such a user could take.
+fn http_port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(1023);
+    if unsafe { libc::geteuid() } != 0 {
+        return free_port();
+    }
+    let ports = std::iter::repeat_with(|| NEXT.fetch_sub(1, Ordering::Relaxed));
+    ports.take(900).find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok()).unwrap()
 }
 
 fn ok(out: Output) -> String {
@@ -89,7 +100,7 @@ impl Site {
     /// Write the configuration file, with ports of its own.
     fn configure(d: &Path, config: &str) -> (u16, u16) {
         let config = config.replace("$DIR", d.to_str().unwrap());
-        let (http_port, ssh_port) = (free_port(), free_port());
+        let (http_port, ssh_port) = (http_port(), free_port());
         std::fs::create_dir(d.join("bin")).unwrap();
         std::fs::write(
             d.join("servegit.toml"),
@@ -702,7 +713,8 @@ echo tried as $(id -un)
 exit 1
 "#;
 
-/// Needs root, and `games`, `backup`, `news` and `mail`, accounts without processes on most systems.
+/// Needs root, and `games`, `backup`, `news` and `mail`, accounts without processes on most systems. In a container also
+/// `--sysctl net.ipv4.ip_unprivileged_port_start=1024`: docker gives every port to every user.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root: cargo test --test operation -- --ignored"]
 async fn a_hostile_build_gets_neither_the_token_nor_the_next_build() {
@@ -800,6 +812,13 @@ async fn a_runner_whose_builds_could_reach_its_token_does_not_start() {
     mode("readable", 0o600);
     std::os::unix::fs::chown(&readable, Some(9), Some(9)).unwrap();
     refused("r1", &["--build-user", "news", "--ssh-key", readable.to_str().unwrap()], "can read").await;
+
+    // A build could listen there while the server is away, and be told the token.
+    let any = free_port();
+    for host in ["127.0.0.1", "localhost", "[::1]", "0.0.0.0"] {
+        let url = format!("http://{host}:{any}");
+        refused("r1", &["--build-user", "news", "--server", &url], "a build could listen there").await;
+    }
 
     // `/var/mail` belongs to its group.
     refused("r1", &["--build-user", "mail"], "can change its home folder").await;

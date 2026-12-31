@@ -70,8 +70,8 @@ removes the processes that a killed runner leaves dead, and thousands of them sl
 The server listens on `127.0.0.1` only, until its `servegit.toml` says otherwise. With `git.example.org` for the server:
 
 1. On the server set `ssh_addr = "0.0.0.0:2222"`, which is encrypted, and start it again. HTTP is not encrypted and
-   carries the tokens: leave `http_addr` on `127.0.0.1:8080` with a proxy with TLS in front, or set it to the server's
-   address in a private network, `10.0.0.1:8080` say.
+   carries the tokens: leave `http_addr` on `127.0.0.1:80` with a proxy with TLS in front, or set it to the server's
+   address in a private network, `10.0.0.1:80` say.
 2. Make the runner with an address of the server that is right from the build machine. Without `--url` it is the one you
    are logged in at. The one of git gets the same host, if `--git` does not say another:
 
@@ -94,6 +94,8 @@ A build runs code that nobody may have read. With `--build-user` it runs as that
 - read the environment or the memory of the runner, or stop it;
 - change the runner's copy of the repository, or the next checkout: each build gets a new working copy, and the git that
   makes it reads no settings, attributes or hooks from a home folder;
+- be told the token by taking the server's place while that is away. The runner does not start if the server is at an
+  `http://` address of this same machine with a port that a user may open (1024 and up): use a lower one, or https;
 - find what an earlier build has left in its home folder: each build gets an empty one beside its working copy, deleted
   afterwards;
 - leave a process behind. Every process of the build user is killed before and after each build.

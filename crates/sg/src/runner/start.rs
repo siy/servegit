@@ -136,6 +136,9 @@ pub fn start(cmd: RunnerCmd, repo: Option<String>) -> Result<(), CliErr> {
         Some(name) => check_build_user(&name, &[&token_file, &ssh_key], &work).map(|(user, held)| (Some(user), Some(held)))?,
         None => (None, None),
     };
+    if user.is_some() {
+        check_server(&server)?;
+    }
     let cache = cache.map(|path| kept_folder(path, user.as_ref())).transpose()?;
     listen_to_signals()?;
 
@@ -479,6 +482,25 @@ fn engine_sockets() -> std::io::Result<Vec<String>> {
     let table = std::fs::read("/proc/net/unix")?;
     let paths = String::from_utf8_lossy(&table).lines().filter_map(|l| Some(format!("/{}", l.split_once(" /")?.1))).collect::<Vec<_>>();
     Ok(paths.into_iter().filter(|path| ENGINES.iter().any(|engine| path.contains(engine))).collect())
+}
+
+/// Whoever listens where the server is looked for is told the token. On this machine a build could, while the server is
+/// away; it has no certificate, and the low ports are only for root.
+fn check_server(server: &str) -> Result<(), CliErr> {
+    let wrong = |e: String| CliErr::usage(format!("--server {server}: {e}"));
+    let url = reqwest::Url::parse(server).map_err(|e| wrong(e.to_string()))?;
+    let low = std::fs::read_to_string("/proc/sys/net/ipv4/ip_unprivileged_port_start");
+    let low = low.ok().and_then(|text| text.trim().parse().ok()).unwrap_or(1024);
+    if url.scheme() == "https" || url.port_or_known_default().is_some_and(|port| port < low) {
+        return Ok(());
+    }
+    for at in url.socket_addrs(|| None).map_err(|e| wrong(e.to_string()))? {
+        if std::net::TcpListener::bind((at.ip(), 0)).is_ok() {
+            let why = format!("a build could listen there while the server is away, and be told the token: use https or a port below {low}");
+            return Err(wrong(why));
+        }
+    }
+    Ok(())
 }
 
 /// The folder for `--cache`, made if it is not there. One that belongs to somebody else is not given away.
