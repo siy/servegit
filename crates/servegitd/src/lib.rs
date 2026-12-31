@@ -59,6 +59,7 @@ pub async fn start_server(config: ServerConfig) -> AppResult<RunningServer> {
 
     std::fs::create_dir_all(&config.data_dir)?;
     let instance_lock = git::acquire_instance_lock(&config.pid_lock_path())?;
+    backup::remove_leftover(&config.backup_tmp_dir())?;
     git::ensure_pre_receive_symlink(&config.hooks_dir(), config.hook_binary.as_deref())?;
 
     let db = Db::open(&config.db_path(), &config.default_org)?;

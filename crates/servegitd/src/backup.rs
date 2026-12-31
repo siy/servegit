@@ -1,381 +1,250 @@
-use crate::db::{Db, now_ms, sha256_hex};
+//! One moment of the database and of every repository, taken while the server runs.
+//!
+//! Under the write side of `AppState::gate` nothing is half done: the database is copied and every
+//! file of the repositories gets a second name (a hard link). Git replaces files, it never writes
+//! into them, so these names keep the moment while the server goes on and `tar` reads.
+
+use crate::db::{Db, now_ms};
 use crate::error::{AppError, AppResult};
 use crate::git;
 use crate::service::AppState;
-use rusqlite::Connection;
-use servegit_core::{BackupManifest, BackupRepoEntry, BackupVerifyResult, validate_branch_name, validate_slug};
-use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use rusqlite::{Connection, OptionalExtension};
+use servegit_core::{BackupManifest, BackupVerifyResult};
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
+use std::time::Duration;
 use tempfile::TempDir;
+use tokio::process::Command;
+use tokio::sync::OwnedMutexGuard;
 
-pub const BACKUP_SCHEMA_VERSION: u32 = 1;
+pub const BACKUP_SCHEMA_VERSION: u32 = 2;
 
-/// Create a consistent point-in-time backup archive (`.tar.gz`) containing:
-/// - SQLite snapshot via `VACUUM INTO`
-/// - `git bundle create --all` for every repository
-/// - `manifest.json` with SHA-256 checksums
-/// Acquires all repo coordinator locks in sorted `repo_id` order so DB and Git refs match the exact same moment!
-pub async fn create_backup(state: &AppState, output_archive: &Path) -> AppResult<BackupManifest> {
-    let mut repos = state.list_all_repos_public()?;
-    repos.sort_by_key(|r| r.id);
+const DB: &str = "servegit.db";
+const HOST_KEY: &str = "ssh_host_ed25519_key";
+/// Last in the archive: an archive that has it is whole.
+const MANIFEST: &str = "manifest.json";
 
-    let mut guards = Vec::with_capacity(repos.len());
-    for r in &repos {
-        guards.push(state.coordinator.lock_repo(r.id).await);
-    }
+/// How long a backup waits for running work, new work waiting behind it.
+const GATE_WAIT: Duration = Duration::from_secs(10);
+const FSCK_TIMEOUT_SECS: u64 = 3600;
 
-    let staging = TempDir::new()?;
-    let staging_dir = staging.path();
-    let repos_stage = staging_dir.join("repos");
-    std::fs::create_dir_all(&repos_stage)?;
-
-    let db_stage = staging_dir.join("servegit.db");
-    let db_stage_str = db_stage
-        .to_str()
-        .ok_or_else(|| AppError::internal("non-UTF8 backup path"))?
-        .replace('\'', "''");
-    state.db.with_conn(|conn| {
-        conn.execute(&format!("VACUUM INTO '{db_stage_str}'"), [])?;
-        Ok(())
-    })?;
-    let db_bytes = std::fs::read(&db_stage)?;
-    let db_sha256 = sha256_hex(&db_bytes);
-
-    let mut repo_entries = Vec::with_capacity(repos.len());
-    for repo in &repos {
-        let repo_path = state.repo_path(&repo.org, &repo.name);
-        let refs = git::list_refs(&repo_path, "refs/", state.config.git_timeout_secs).await?;
-        if refs.is_empty() {
-            repo_entries.push(BackupRepoEntry {
-                org: repo.org.clone(),
-                name: repo.name.clone(),
-                default_branch: repo.default_branch.clone(),
-                bundle_file: None,
-                sha256: None,
-                empty: true,
-            });
-            continue;
-        }
-        let bundle_rel = format!("repos/{}__{}.bundle", repo.org, repo.name);
-        let bundle_path = staging_dir.join(&bundle_rel);
-        let bundle_str = bundle_path
-            .to_str()
-            .ok_or_else(|| AppError::internal("non-UTF8 bundle path"))?;
-
-        let out = git::run_git_output(
-            Some(&repo_path),
-            &["bundle", "create", bundle_str, "--all"],
-            None,
-            state.config.git_timeout_secs.max(120),
-        )
-        .await?;
-        if !out.status.success() {
-            return Err(AppError::git(format!(
-                "git bundle create failed for {}/{}: {}",
-                repo.org,
-                repo.name,
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-
-        let b_bytes = std::fs::read(&bundle_path)?;
-        repo_entries.push(BackupRepoEntry {
-            org: repo.org.clone(),
-            name: repo.name.clone(),
-            default_branch: repo.default_branch.clone(),
-            bundle_file: Some(bundle_rel),
-            sha256: Some(sha256_hex(&b_bytes)),
-            empty: false,
-        });
-    }
-
-    drop(guards);
-
-    let manifest = BackupManifest {
-        schema_version: BACKUP_SCHEMA_VERSION,
-        created_at: now_ms(),
-        db_file: "servegit.db".to_string(),
-        db_sha256,
-        repos: repo_entries,
-    };
-    std::fs::write(
-        staging_dir.join("manifest.json"),
-        serde_json::to_vec_pretty(&manifest)?,
-    )?;
-
-    if let Some(parent) = output_archive.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-
-    let tar_out = Command::new("tar")
-        .args(["-czf"])
-        .arg(output_archive)
-        .args(["-C"])
-        .arg(staging_dir)
-        .arg(".")
-        .output()?;
-    if !tar_out.status.success() {
-        return Err(AppError::internal(format!(
-            "tar archive creation failed: {}",
-            String::from_utf8_lossy(&tar_out.stderr).trim()
-        )));
-    }
-
-    Ok(manifest)
+/// The folder with the second names; gone when this is dropped.
+pub struct Snapshot {
+    dir: PathBuf,
+    pub manifest: BackupManifest,
+    /// A repack would make the disk hold the old packs and the new ones.
+    _maintenance: OwnedMutexGuard<()>,
 }
 
-/// Strictly inspect archive entries BEFORE extraction to block tar-slip (`..`, leading `/`),
-/// symlinks, hardlinks, and device nodes.
-fn validate_tar_archive_safety(archive: &Path) -> AppResult<()> {
-    let list_out = Command::new("tar").args(["-tvzf"]).arg(archive).output()?;
-    if !list_out.status.success() {
-        return Err(AppError::invalid(format!(
-            "failed inspecting backup archive: {}",
-            String::from_utf8_lossy(&list_out.stderr).trim()
-        )));
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
-    let text = String::from_utf8_lossy(&list_out.stdout);
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+}
+
+pub async fn snapshot(state: &AppState) -> AppResult<Snapshot> {
+    let maintenance = state.maintenance.clone().lock_owned().await;
+    let gate = tokio::time::timeout(GATE_WAIT, state.gate.clone().write_owned())
+        .await
+        .map_err(|_| AppError::conflict("work is running that does not end, try the backup again"))?;
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let _gate = gate;
+        let dir = state.config.backup_tmp_dir();
+        remove_leftover(&dir)?;
+        let mut snapshot = Snapshot {
+            manifest: BackupManifest {
+                schema_version: BACKUP_SCHEMA_VERSION,
+                created_at: now_ms(),
+                repos: Vec::new(),
+            },
+            dir: dir.clone(),
+            _maintenance: maintenance,
+        };
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let db = dir.join(DB);
+        let db = db.to_str().ok_or_else(|| AppError::internal("data_dir is not UTF-8"))?;
+        state.db.with_conn(|conn| {
+            conn.execute("VACUUM INTO ?1", [db])?;
+            Ok(())
+        })?;
+        let host_key = state.config.ssh_host_key_path();
+        if host_key.exists() {
+            std::fs::hard_link(host_key, dir.join(HOST_KEY))?;
+        }
+        std::fs::create_dir(dir.join("repos"))?;
+        for repo in state.list_all_repos_public()? {
+            let to = dir.join("repos").join(&repo.org).join(format!("{}.git", repo.name));
+            link_tree(&state.repo_path(&repo.org, &repo.name), &to)?;
+            snapshot.manifest.repos.push(format!("{}/{}", repo.org, repo.name));
+        }
+        std::fs::write(dir.join(MANIFEST), serde_json::to_vec_pretty(&snapshot.manifest)?)?;
+        Ok(snapshot)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("snapshot failed: {e}")))?
+}
+
+/// What a killed server left behind.
+pub fn remove_leftover(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Left out: what git has not finished (`tmp_*`, among it the objects of a push not yet accepted) and its locks.
+fn link_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        if text.starts_with("tmp_") || text.ends_with(".lock") {
             continue;
         }
-        // First mode char MUST be regular file '-' or directory 'd' (rejects 'l' symlink, 'h' hardlink, 'c'/'b'/'p').
-        let first = trimmed.chars().next().unwrap_or('?');
-        if first != '-' && first != 'd' {
-            return Err(AppError::invalid(format!(
-                "backup archive contains forbidden non-file entry: {trimmed}"
-            )));
-        }
-        // Check the entry path (last whitespace-separated token; also reject ` -> ` link syntax).
-        if trimmed.contains(" -> ") || trimmed.contains(" link to ") {
-            return Err(AppError::invalid("backup archive contains forbidden link entry"));
-        }
-        let path_part = trimmed.split_whitespace().last().unwrap_or("");
-        if path_part.starts_with('/') {
-            return Err(AppError::invalid(format!(
-                "backup archive contains absolute path '{path_part}'"
-            )));
-        }
-        for comp in Path::new(path_part).components() {
-            if matches!(comp, Component::ParentDir | Component::RootDir | Component::Prefix(_)) {
-                return Err(AppError::invalid(format!(
-                    "backup archive contains unsafe path component in '{path_part}'"
-                )));
-            }
+        if entry.file_type()?.is_dir() {
+            link_tree(&entry.path(), &to.join(name))?;
+        } else {
+            std::fs::hard_link(entry.path(), to.join(name))?;
         }
     }
     Ok(())
 }
 
-/// Safely resolve a validated relative regular file strictly inside `root` (rejecting symlinks & traversal).
-fn safe_regular_file_under(root: &Path, rel: &str) -> AppResult<PathBuf> {
-    let rel_path = Path::new(rel);
-    if rel_path.is_absolute() {
-        return Err(AppError::invalid(format!("absolute path forbidden: '{rel}'")));
-    }
-    for comp in rel_path.components() {
-        if !matches!(comp, Component::Normal(_)) {
-            return Err(AppError::invalid(format!("unsafe path component in '{rel}'")));
+impl Snapshot {
+    /// `tar` writing the archive to its standard output. Not compressed: git's files are.
+    pub fn tar(&self) -> Command {
+        let mut tar = Command::new("tar");
+        tar.arg("-cf").arg("-").arg("-C").arg(&self.dir).arg(DB);
+        if self.dir.join(HOST_KEY).exists() {
+            tar.arg(HOST_KEY);
         }
+        tar.args(["repos", MANIFEST]).stdin(Stdio::null()).kill_on_drop(true);
+        tar
     }
-    let joined = root.join(rel_path);
-    let meta = std::fs::symlink_metadata(&joined)?;
-    if !meta.file_type().is_file() {
-        return Err(AppError::invalid(format!("'{rel}' is not a regular file")));
-    }
-    let canon_root = std::fs::canonicalize(root)?;
-    let canon_file = std::fs::canonicalize(&joined)?;
-    if !canon_file.starts_with(&canon_root) {
-        return Err(AppError::invalid(format!("path '{rel}' escapes archive root")));
-    }
-    Ok(canon_file)
 }
 
-/// Restore a backup archive into a fresh, completely empty `target_data_dir`.
-pub async fn restore_backup(
-    archive: &Path,
-    target_data_dir: &Path,
-    max_push_bytes: u64,
-    timeout_secs: u64,
-) -> AppResult<BackupManifest> {
-    if target_data_dir.exists() {
-        let mut entries = std::fs::read_dir(target_data_dir)?;
-        if entries.next().is_some() {
-            return Err(AppError::conflict(
-                "target data_dir must be absent or completely empty (prevents stale WAL/repo corruption)",
-            ));
-        }
+/// GNU tar ends with 1 when a file's times changed while it was read. A push that sends an object
+/// the server has already touches its file's time, never its content.
+pub fn tar_succeeded(status: ExitStatus) -> bool {
+    status.success() || (cfg!(target_os = "linux") && status.code() == Some(1))
+}
+
+/// The archive as a file only its owner can read: it holds the server's host key.
+pub async fn create_backup(state: &AppState, output: &Path) -> AppResult<BackupManifest> {
+    let snapshot = snapshot(state).await?;
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(output)?;
+    let status = snapshot.tar().stdout(Stdio::from(file)).status().await?;
+    if !tar_succeeded(status) {
+        let _ = std::fs::remove_file(output);
+        return Err(AppError::internal(format!("tar failed: {status}")));
     }
+    Ok(snapshot.manifest.clone())
+}
 
-    validate_tar_archive_safety(archive)?;
-
-    let unpack = TempDir::new()?;
-    let tar_out = Command::new("tar")
-        .args(["-xzf"])
-        .arg(archive)
-        .args(["-C"])
-        .arg(unpack.path())
-        .output()?;
-    if !tar_out.status.success() {
-        return Err(AppError::invalid(format!(
-            "failed extracting backup archive: {}",
-            String::from_utf8_lossy(&tar_out.stderr).trim()
-        )));
+/// Unpack an archive into an empty folder; a server can be started on it. The repositories come with
+/// their git configuration, so an archive is trusted as much as the server it is from.
+pub async fn restore_backup(archive: &Path, target: &Path) -> AppResult<BackupManifest> {
+    std::fs::create_dir_all(target)?;
+    if std::fs::read_dir(target)?.next().is_some() {
+        return Err(AppError::conflict("the target folder is not empty"));
     }
-
-    let manifest_file = safe_regular_file_under(unpack.path(), "manifest.json")?;
-    let manifest_bytes = std::fs::read(manifest_file)?;
-    let manifest: BackupManifest = serde_json::from_slice(&manifest_bytes)?;
+    let tar = Command::new("tar").arg("-xpf").arg(archive).arg("-C").arg(target).output().await?;
+    if !tar.status.success() {
+        let why = String::from_utf8_lossy(&tar.stderr).trim().to_string();
+        return Err(AppError::invalid(format!("the archive cannot be unpacked: {why}")));
+    }
+    let manifest = std::fs::read(target.join(MANIFEST))
+        .map_err(|_| AppError::invalid("the archive is not whole: it has no manifest"))?;
+    let manifest: BackupManifest = serde_json::from_slice(&manifest)?;
     if manifest.schema_version != BACKUP_SCHEMA_VERSION {
-        return Err(AppError::invalid(format!(
-            "unsupported backup schema_version {}",
-            manifest.schema_version
-        )));
+        return Err(AppError::invalid(format!("unsupported backup version {}", manifest.schema_version)));
     }
-    if manifest.db_file != "servegit.db" {
-        return Err(AppError::invalid("manifest db_file must be 'servegit.db'"));
-    }
-
-    let db_src = safe_regular_file_under(unpack.path(), &manifest.db_file)?;
-    let db_bytes = std::fs::read(&db_src)?;
-    if sha256_hex(&db_bytes) != manifest.db_sha256 {
-        return Err(AppError::conflict("backup servegit.db SHA-256 mismatch"));
-    }
-
-    std::fs::create_dir_all(target_data_dir)?;
-    std::fs::write(target_data_dir.join("servegit.db"), &db_bytes)?;
-
-    let repos_dir = target_data_dir.join("repos");
-    std::fs::create_dir_all(&repos_dir)?;
-
-    for entry in &manifest.repos {
-        validate_slug(&entry.org).map_err(AppError::invalid)?;
-        validate_slug(&entry.name).map_err(AppError::invalid)?;
-        validate_branch_name(&entry.default_branch).map_err(AppError::invalid)?;
-
-        let dst_repo = repos_dir.join(&entry.org).join(format!("{}.git", entry.name));
-        if entry.empty {
-            git::init_bare_repo(&dst_repo, &entry.default_branch, max_push_bytes, timeout_secs)
-                .await?;
-            continue;
-        }
-        let expected_rel = format!("repos/{}__{}.bundle", entry.org, entry.name);
-        let rel = entry
-            .bundle_file
-            .as_deref()
-            .ok_or_else(|| AppError::invalid("missing bundle_file in manifest"))?;
-        if rel != expected_rel {
-            return Err(AppError::invalid(format!(
-                "unexpected bundle_file '{rel}' (expected '{expected_rel}')"
-            )));
-        }
-        let bundle_path = safe_regular_file_under(unpack.path(), rel)?;
-        let b_bytes = std::fs::read(&bundle_path)?;
-        if entry.sha256.as_deref() != Some(sha256_hex(&b_bytes).as_str()) {
-            return Err(AppError::conflict(format!(
-                "bundle SHA-256 mismatch for {}/{}",
-                entry.org, entry.name
-            )));
-        }
-
-        if let Some(parent) = dst_repo.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let out = git::run_git_output(
-            None,
-            &[
-                "clone",
-                "--mirror",
-                "--",
-                bundle_path.to_str().unwrap_or(""),
-                dst_repo.to_str().unwrap_or(""),
-            ],
-            None,
-            timeout_secs.max(120),
-        )
-        .await?;
-        if !out.status.success() {
-            return Err(AppError::git(format!(
-                "git clone --mirror from bundle failed for {}/{}: {}",
-                entry.org,
-                entry.name,
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-        let _ = git::run_git_output(
-            Some(&dst_repo),
-            &["remote", "remove", "origin"],
-            None,
-            timeout_secs,
-        )
-        .await;
-        git::configure_bare_repo(&dst_repo, max_push_bytes, timeout_secs).await?;
-    }
-
+    std::fs::remove_file(target.join(MANIFEST))?;
     Ok(manifest)
 }
 
-/// Automated restore-test: unpacks archive into a temporary directory, restores all bundles,
-/// runs SQLite integrity + foreign-key checks, and verifies every open PR's `head_oid` exists!
-pub async fn verify_backup_restore_test(
-    archive: &Path,
-    timeout_secs: u64,
-) -> AppResult<BackupVerifyResult> {
-    let tmp = TempDir::new()?;
-    let target = tmp.path().join("restored");
-    let manifest = restore_backup(archive, &target, 104_857_600, timeout_secs).await?;
-
+/// Restore beside the archive and look: the database is sound, `git fsck` finds nothing, and every
+/// object a row names is there.
+pub async fn verify_backup_restore_test(archive: &Path, timeout_secs: u64) -> AppResult<BackupVerifyResult> {
+    let beside = archive.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let tmp = TempDir::new_in(beside)?;
+    let manifest = restore_backup(archive, tmp.path()).await?;
     let mut errors = Vec::new();
 
-    let db_path = target.join("servegit.db");
-    let conn = Connection::open(&db_path)?;
-    let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-    if integrity != "ok" {
-        errors.push(format!("SQLite integrity_check failed: {integrity}"));
-    }
-    let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check")?;
-    let fk_rows = fk_stmt.query_map([], |_| Ok(()))?.count();
-    if fk_rows > 0 {
-        errors.push(format!("SQLite foreign_key_check found {fk_rows} violations"));
-    }
-    drop(fk_stmt);
-
-    let mut pr_stmt = conn.prepare(
-        "SELECT o.slug, r.name, pr.number, pr.head_oid
-         FROM pull_requests pr
-         JOIN repos r ON r.id = pr.repo_id
-         JOIN orgs o ON o.id = r.org_id
-         WHERE pr.state = 'open'",
-    )?;
-    let open_prs: Vec<(String, String, i64, String)> = pr_stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(pr_stmt);
-    drop(conn);
-
+    let db_path = tmp.path().join(DB);
     let _ = Db::open(&db_path, "default")?;
-
-    let mut open_prs_verified = 0usize;
-    for (org, name, num, head_oid) in open_prs {
-        if validate_slug(&org).is_err() || validate_slug(&name).is_err() {
-            errors.push(format!("invalid org/repo slug in DB: {org}/{name}"));
-            continue;
+    let named = {
+        let conn = Connection::open(&db_path)?;
+        let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        if integrity != "ok" {
+            errors.push(format!("database: {integrity}"));
         }
-        let repo_path = target.join("repos").join(&org).join(format!("{name}.git"));
-        match git::resolve_commit(&repo_path, &head_oid, timeout_secs).await {
-            Ok(_) => open_prs_verified += 1,
-            Err(e) => errors.push(format!("{org}/{name} PR #{num} missing head {head_oid}: {e}")),
+        if conn.query_row("PRAGMA foreign_key_check", [], |_| Ok(())).optional()?.is_some() {
+            errors.push("database: a row names a row that is not there".to_string());
+        }
+        named_objects(&conn)?
+    };
+
+    let mut objects_verified = 0;
+    for repo in &manifest.repos {
+        let path = tmp.path().join("repos").join(format!("{repo}.git"));
+        let fsck = git::run_git_output(Some(&path), &["fsck", "--full", "--no-dangling"], None, FSCK_TIMEOUT_SECS).await?;
+        if !fsck.status.success() {
+            errors.push(format!("{repo}: git fsck: {}", String::from_utf8_lossy(&fsck.stderr).trim()));
+        }
+        let Some(oids) = named.get(repo) else { continue };
+        let ask = oids.iter().map(|o| format!("{o}\n")).collect::<String>();
+        let out = git::run_git_output(Some(&path), &["cat-file", "--batch-check"], Some(ask.as_bytes()), timeout_secs).await?;
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if line.ends_with(" missing") {
+                errors.push(format!("{repo}: a row names an object that is not there: {line}"));
+            } else {
+                objects_verified += 1;
+            }
         }
     }
-
     Ok(BackupVerifyResult {
         ok: errors.is_empty(),
         schema_version: manifest.schema_version,
         repos_verified: manifest.repos.len(),
-        open_prs_verified,
+        objects_verified,
         errors,
     })
+}
+
+/// By repository, what the columns `*_oid` of all tables and the variants of the jobs name. Not the
+/// table `pushes`: it also has the commits of pushes git refused in the end.
+fn named_objects(conn: &Connection) -> AppResult<BTreeMap<String, BTreeSet<String>>> {
+    let mut columns = conn.prepare(
+        "SELECT t.name, c.name, EXISTS (SELECT 1 FROM pragma_table_info(t.name) WHERE name = 'repo_id')
+         FROM sqlite_master t, pragma_table_info(t.name) c
+         WHERE t.type = 'table' AND c.name LIKE '%\\_oid' ESCAPE '\\'",
+    )?;
+    let mut sources: Vec<String> = columns
+        .query_map([], |r| {
+            let (table, column, has_repo): (String, String, bool) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            Ok(if has_repo {
+                format!("SELECT repo_id, {column} AS oid FROM {table}")
+            } else {
+                format!("SELECT p.repo_id, x.{column} FROM {table} x JOIN pull_requests p ON p.id = x.pr_id")
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    sources.push("SELECT j.repo_id, json_extract(v.value, '$.commit_oid') FROM jobs j, json_each(j.variants_json) v".into());
+
+    let mut named: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut rows = conn.prepare(&format!(
+        "SELECT o.slug || '/' || r.name, n.oid FROM ({}) n JOIN repos r ON r.id = n.repo_id JOIN orgs o ON o.id = r.org_id
+         WHERE n.oid IS NOT NULL AND trim(n.oid, '0') <> ''",
+        sources.join(" UNION ")
+    ))?;
+    let mut rows = rows.query([])?;
+    while let Some(row) = rows.next()? {
+        named.entry(row.get(0)?).or_default().insert(row.get(1)?);
+    }
+    Ok(named)
 }

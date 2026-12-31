@@ -125,6 +125,10 @@ impl ServerConfig {
         self.data_dir.join("ssh_host_ed25519_key")
     }
 
+    pub fn backup_tmp_dir(&self) -> PathBuf {
+        self.data_dir.join("backup.tmp")
+    }
+
     pub fn logs_dir(&self) -> PathBuf {
         self.data_dir.join("logs")
     }

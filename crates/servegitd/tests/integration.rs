@@ -1349,7 +1349,7 @@ async fn m2_stacks_survive_squash_after_main_merge_approvals_drivers_and_backup(
     assert!(!pom_text.contains("<module>legacy</module>"), "deleted module must stay deleted!");
 
     // Backup + automated restore verification test!
-    let backup_file = work.path().join("backup.tar.gz");
+    let backup_file = work.path().join("backup.tar");
     let manifest = servegitd::backup::create_backup(&h.server.state, &backup_file)
         .await
         .expect("backup failed");
@@ -1359,7 +1359,7 @@ async fn m2_stacks_survive_squash_after_main_merge_approvals_drivers_and_backup(
         .expect("verify failed");
     assert!(verify.ok, "backup verify errors: {:?}", verify.errors);
     assert_eq!(verify.repos_verified, 1);
-    assert_eq!(verify.open_prs_verified, 1);
+    assert!(verify.objects_verified > 0);
 
     h.server.shutdown().await;
 }

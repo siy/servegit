@@ -646,27 +646,11 @@ pub struct ResolutionDiffResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BackupRepoEntry {
-    pub org: String,
-    pub name: String,
-    #[serde(default = "default_branch_main")]
-    pub default_branch: String,
-    pub bundle_file: Option<String>,
-    pub sha256: Option<String>,
-    pub empty: bool,
-}
-
-fn default_branch_main() -> String {
-    "main".to_string()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupManifest {
     pub schema_version: u32,
     pub created_at: i64,
-    pub db_file: String,
-    pub db_sha256: String,
-    pub repos: Vec<BackupRepoEntry>,
+    /// `<org>/<name>`
+    pub repos: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -674,7 +658,7 @@ pub struct BackupVerifyResult {
     pub ok: bool,
     pub schema_version: u32,
     pub repos_verified: usize,
-    pub open_prs_verified: usize,
+    pub objects_verified: usize,
     pub errors: Vec<String>,
 }
 

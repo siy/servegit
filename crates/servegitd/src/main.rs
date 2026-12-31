@@ -31,7 +31,7 @@ enum Commands {
         repo: String,
         source: PathBuf,
     },
-    /// Backup, restore, and automated restore-test operations.
+    /// Backup while the daemon is stopped (`sg backup` while it runs), restore, and restore-test.
     Backup {
         #[command(subcommand)]
         cmd: BackupCmd,
@@ -177,7 +177,7 @@ fn main() {
                 BackupCmd::Create { output } => {
                     // Acquire instance lock so offline backup never races with a live servegitd daemon (H6).
                     let _lock = servegitd::git::acquire_instance_lock(&cfg.pid_lock_path())
-                        .map_err(|e| format!("{e} (stop servegitd before running offline backup)"))?;
+                        .map_err(|e| format!("{e} (use `sg backup` while servegitd runs)"))?;
                     let db = Db::open(&cfg.db_path(), &cfg.default_org)
                         .map_err(|e| e.to_string())?;
                     let state = AppState::new(cfg, db);
@@ -191,12 +191,7 @@ fn main() {
                     archive,
                     target_dir,
                 } => {
-                    let manifest = servegitd::backup::restore_backup(
-                        &archive,
-                        &target_dir,
-                        cfg.max_push_bytes,
-                        cfg.git_timeout_secs,
-                    )
+                    let manifest = servegitd::backup::restore_backup(&archive, &target_dir)
                     .await
                     .map_err(|e| e.to_string())?;
                     println!("{}", serde_json::to_string_pretty(&manifest).unwrap());
