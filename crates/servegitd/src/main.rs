@@ -150,6 +150,7 @@ fn main() {
                             name: "bootstrap-admin".into(),
                             scopes: vec![TokenScope::Admin],
                             expires_in_secs: None,
+                            kinds: None,
                         },
                     )
                     .map_err(|e| e.to_string())?;

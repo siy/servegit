@@ -1,4 +1,4 @@
-//! The list of API tokens and their withdrawal.
+//! The list of API tokens, the kinds of jobs they may claim, and their withdrawal.
 //!
 //! A withdrawn token is refused from the next request on. A job it had claimed gets no more heartbeats
 //! and no verdict, so it goes back when its lease ends.
@@ -8,7 +8,7 @@ use crate::error::{AppError, AppResult};
 use crate::service::AppState;
 use rusqlite::{Connection, params};
 use serde_json::json;
-use servegit_core::{ApiToken, RevokeTokenRequest};
+use servegit_core::{ApiToken, JobKind, RevokeTokenRequest};
 
 /// The last use is written at most this often: every write is forced to the disk.
 const USE_STEP_MS: i64 = 60_000;
@@ -22,9 +22,14 @@ pub(crate) fn note_use(conn: &Connection, token_id: i64, now: i64) -> AppResult<
     Ok(())
 }
 
+/// A token from before the kinds has the default ones.
+pub(crate) fn kinds_of(json: Option<String>) -> AppResult<Vec<JobKind>> {
+    Ok(json.map_or(Ok(JobKind::CLAIMED_BY_DEFAULT.to_vec()), |k| serde_json::from_str(&k))?)
+}
+
 fn tokens(conn: &Connection) -> AppResult<Vec<ApiToken>> {
     let mut stmt = conn.prepare(
-        "SELECT t.id, p.name, t.name, t.scopes_json, t.created_at, t.expires_at, t.revoked_at, t.last_used_at
+        "SELECT t.id, p.name, t.name, t.scopes_json, t.created_at, t.expires_at, t.revoked_at, t.last_used_at, t.kinds_json
          FROM api_tokens t JOIN principals p ON p.id = t.principal_id
          ORDER BY t.id",
     )?;
@@ -40,6 +45,7 @@ fn tokens(conn: &Connection) -> AppResult<Vec<ApiToken>> {
             expires_at: r.get(5)?,
             revoked_at: r.get(6)?,
             last_used_at: r.get(7)?,
+            kinds: kinds_of(r.get(8)?)?,
         });
     }
     Ok(out)

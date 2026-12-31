@@ -51,6 +51,7 @@ impl TestHarness {
                     name: "root".into(),
                     scopes: vec![TokenScope::Admin],
                     expires_in_secs: None,
+                    kinds: None,
                 },
             )
             .unwrap();
@@ -101,6 +102,7 @@ impl TestHarness {
                 name: "test".into(),
                 scopes,
                 expires_in_secs: None,
+                kinds: Some(vec![JobKind::Trial, JobKind::PrCheck, JobKind::QueueStage]),
             })
             .send()
             .await

@@ -16,6 +16,7 @@ use tokio::sync::{Notify, RwLock};
 pub struct AuthContext {
     pub principal: Principal,
     pub scopes: Vec<TokenScope>,
+    pub kinds: Vec<JobKind>,
 }
 
 impl AuthContext {
@@ -105,7 +106,7 @@ impl AppState {
             let row = conn
                 .query_row(
                     "SELECT p.id, p.name, p.kind, p.is_admin, p.created_at,
-                            t.scopes_json, t.expires_at, t.revoked_at, t.id
+                            t.scopes_json, t.expires_at, t.revoked_at, t.id, t.kinds_json
                      FROM api_tokens t
                      JOIN principals p ON p.id = t.principal_id
                      WHERE t.token_hash = ?1",
@@ -121,6 +122,7 @@ impl AppState {
                             r.get::<_, Option<i64>>(6)?,
                             r.get::<_, Option<i64>>(7)?,
                             r.get::<_, i64>(8)?,
+                            r.get::<_, Option<String>>(9)?,
                         ))
                     },
                 )
@@ -136,6 +138,7 @@ impl AppState {
                 expires_at,
                 revoked_at,
                 token_id,
+                kinds_json,
             )) = row
             else {
                 return Err(AppError::unauthenticated("invalid bearer token"));
@@ -163,6 +166,7 @@ impl AppState {
                     created_at,
                 },
                 scopes,
+                kinds: crate::tokens::kinds_of(kinds_json)?,
             })
         })
     }
@@ -383,6 +387,8 @@ impl AppState {
         let raw_token = format!("sg_{}", random_hex(32));
         let token_hash = sha256_hex(raw_token.as_bytes());
         let scopes_json = serde_json::to_string(&req.scopes)?;
+        let kinds = req.kinds.unwrap_or(JobKind::CLAIMED_BY_DEFAULT.to_vec());
+        let kinds_json = serde_json::to_string(&kinds)?;
         let now = now_ms();
         let expires_at = match req.expires_in_secs {
             Some(0) => return Err(AppError::invalid("expires_in_secs must be >= 1")),
@@ -395,9 +401,9 @@ impl AppState {
 
         self.db.with_immediate_tx(|tx| {
             tx.execute(
-                "INSERT INTO api_tokens (principal_id, name, token_hash, scopes_json, expires_at, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![target.id, req.name, token_hash, scopes_json, expires_at, now],
+                "INSERT INTO api_tokens (principal_id, name, token_hash, scopes_json, expires_at, created_at, kinds_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![target.id, req.name, token_hash, scopes_json, expires_at, now, kinds_json],
             )?;
             let id = tx.last_insert_rowid();
             insert_audit_tx(
@@ -406,13 +412,14 @@ impl AppState {
                 "api_token.create",
                 "api_token",
                 &id.to_string(),
-                &json!({ "principal": target.name, "name": req.name, "scopes": req.scopes }),
+                &json!({ "principal": target.name, "name": req.name, "scopes": req.scopes, "kinds": kinds }),
             )?;
             Ok(CreatedToken {
                 id,
                 name: req.name,
                 token: raw_token,
                 scopes: req.scopes,
+                kinds,
                 expires_at,
                 created_at: now,
             })
@@ -1816,10 +1823,13 @@ impl AppState {
             None
         };
 
-        let allowed_kinds: Option<HashSet<String>> = req
+        // What the caller asks for can only narrow what its token allows.
+        let allowed_kinds: HashSet<&str> = auth
             .kinds
-            .as_ref()
-            .map(|ks| ks.iter().map(|k| k.as_str().to_string()).collect());
+            .iter()
+            .filter(|k| req.kinds.as_ref().is_none_or(|asked| asked.contains(k)))
+            .map(|k| k.as_str())
+            .collect();
         let allowed_profiles: Option<HashSet<String>> = req
             .profiles
             .as_ref()
@@ -1868,10 +1878,8 @@ impl AppState {
                 let batch_len = candidates.len();
 
                 for (job_id, repo_id, kind_s, profile, config_json) in candidates {
-                    if let Some(ref ks) = allowed_kinds {
-                        if !ks.contains(&kind_s) {
-                            continue;
-                        }
+                    if !allowed_kinds.contains(kind_s.as_str()) {
+                        continue;
                     }
                     if let Some(ref ps) = allowed_profiles {
                         if !ps.contains(&profile) {

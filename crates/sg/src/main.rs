@@ -142,6 +142,9 @@ enum PrincipalCmd {
         scopes: Vec<String>,
         #[arg(long)]
         expires_in_secs: Option<u64>,
+        /// Kinds of jobs it may claim: trial, pr_check, queue_stage [default: trial,pr_check]
+        #[arg(long, value_delimiter = ',')]
+        kinds: Option<Vec<String>>,
     },
 }
 
@@ -358,6 +361,11 @@ enum WorkerCmd {
         #[arg(long)]
         file: PathBuf,
     },
+}
+
+fn parse_kinds(kinds: Vec<String>) -> Result<Vec<JobKind>, CliErr> {
+    let parse = |k: &String| JobKind::parse(k).ok_or_else(|| CliErr::usage(format!("invalid kind '{k}'")));
+    kinds.iter().map(parse).collect()
 }
 
 fn ago(ms: i64) -> String {
@@ -735,6 +743,7 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                 token_name,
                 scopes,
                 expires_in_secs,
+                kinds,
             } => {
                 let mut parsed = Vec::new();
                 for s in scopes {
@@ -751,6 +760,7 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                             name: token_name,
                             scopes: parsed,
                             expires_in_secs,
+                            kinds: kinds.map(parse_kinds).transpose()?,
                         }),
                     )
                     .await?;
@@ -763,8 +773,12 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
             print_output(cli.json, &tokens, || {
                 let line = |t: &ApiToken| {
                     let scopes: Vec<&str> = t.scopes.iter().map(|s| s.as_str()).collect();
+                    let claims = match t.scopes.iter().any(|s| s.implies(TokenScope::CiWorker)) {
+                        true => t.kinds.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(","),
+                        false => "-".into(),
+                    };
                     format!(
-                        "{}\t{}\t{}\t{}\tlast used {}{}",
+                        "{}\t{}\t{}\t{}\tclaims {claims}\tlast used {}{}",
                         t.id,
                         t.principal,
                         t.name,
@@ -1407,19 +1421,7 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                 kinds,
                 profiles,
             } => {
-                let parsed_kinds = match kinds {
-                    Some(ks) => {
-                        let mut out = Vec::new();
-                        for k in ks {
-                            out.push(
-                                JobKind::parse(&k)
-                                    .ok_or_else(|| CliErr::usage(format!("invalid kind '{k}'")))?,
-                            );
-                        }
-                        Some(out)
-                    }
-                    None => None,
-                };
+                let parsed_kinds = kinds.map(parse_kinds).transpose()?;
                 let url = format!("{}/api/v1/jobs/claim", client.base_url.trim_end_matches('/'));
                 let resp = client
                     .http

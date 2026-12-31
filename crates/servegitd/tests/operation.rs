@@ -18,6 +18,8 @@ struct Site {
     http: String,
     ssh_port: u16,
     token: String,
+    /// The runners' token.
+    worker: String,
 }
 
 fn free_port() -> u16 {
@@ -44,7 +46,8 @@ impl Site {
         let (http_port, ssh_port) = Self::configure(d, config);
         let admin = ok(Self::command(d).args(["init-admin"]).output().unwrap());
         let admin: Value = serde_json::from_str(&admin).unwrap();
-        let site = Site {
+        let mut site = Site {
+            worker: String::new(),
             daemon: Self::spawn(d),
             http: format!("http://127.0.0.1:{http_port}/api/v1"),
             ssh_port,
@@ -53,6 +56,7 @@ impl Site {
         };
         site.wait_until_up().await;
         site.call(Method::POST, "/repos", json!({"name": "app"})).await;
+        site.worker = site.worker_token("runner", json!({"kinds": ["trial", "pr_check", "queue_stage"]})).await;
         ok(Command::new("ssh-keygen")
             .args(["-q", "-t", "ed25519", "-N", "", "-f"])
             .arg(site.path("key"))
@@ -313,7 +317,7 @@ impl Drop for Runner {
 impl Site {
     /// A runner whose command is the file `build.sh` of the commit.
     fn runner(&self, name: &str) -> Runner {
-        std::fs::write(self.path("token"), &self.token).unwrap();
+        std::fs::write(self.path("token"), &self.worker).unwrap();
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runner/servegit-runner.py");
         let log = std::fs::File::create(self.path(&format!("{name}.log"))).unwrap();
         let child = Command::new("python3")
@@ -498,7 +502,7 @@ async fn a_withdrawn_token_is_refused_and_its_job_goes_to_another() {
     assert_eq!(site.sg(&lost, &["token", "list"]).status.code(), Some(3));
     assert_eq!(site.sg(&lost, &["token", "revoke", "other"]).status.code(), Some(3));
     ok(site.sg(&site.token, &["token", "revoke", "lost"]));
-    ok(site.sg(&site.token, &["token", "revoke", "2"]));
+    ok(site.sg(&site.token, &["token", "revoke", "3"]));
     assert_eq!(site.sg(&site.token, &["token", "revoke", "nobody"]).status.code(), Some(4));
 
     assert_eq!(site.status_as(&lost, Method::POST, &format!("{at}/heartbeat"), who.clone()).await, 401);
@@ -516,11 +520,11 @@ async fn a_withdrawn_token_is_refused_and_its_job_goes_to_another() {
     let list = ok(site.sg(&site.token, &["--json", "token", "list"]));
     assert!(!list.contains(&lost) && !list.contains("hash"), "{list}");
     let list: Value = serde_json::from_str(&list).unwrap();
-    let row = &list[1];
+    let row = &list[2];
     assert_eq!((&row["principal"], &row["name"], &row["scopes"]), (&json!("lost"), &json!("lost"), &json!(["ci:worker"])));
     assert!(row["last_used_at"].is_i64() && row["revoked_at"].is_i64(), "{row}");
-    assert!(list[2]["last_used_at"].is_i64() && list[2]["revoked_at"].is_null(), "{list}");
-    assert!(ok(site.sg(&site.token, &["token", "list"])).contains("lost\tci:worker"));
+    assert!(list[3]["last_used_at"].is_i64() && list[3]["revoked_at"].is_null(), "{list}");
+    assert!(ok(site.sg(&site.token, &["token", "list"])).contains("lost\tci:worker\tclaims trial,pr_check\t"));
 
     let events = site.call(Method::GET, "/events?since=0&limit=500", json!({})).await;
     let events: Vec<&Value> = events.as_array().unwrap().iter().filter(|e| e["event_type"] == "token.revoked").collect();
@@ -530,6 +534,45 @@ async fn a_withdrawn_token_is_refused_and_its_job_goes_to_another() {
     // Two tokens of one name: which one is meant has to be said.
     site.worker_token("other", json!({})).await;
     assert_eq!(site.sg(&site.token, &["token", "revoke", "other"]).status.code(), Some(5));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queue_stage_goes_only_to_a_token_that_an_admin_gave_the_kind() {
+    let mut site = Site::start(QUICK).await;
+    let reviewer = site.open_the_row().await;
+    let usual = site.worker_token("usual", json!({})).await;
+    let old = site.worker_token("old", json!({"kinds": ["trial", "pr_check", "queue_stage"]})).await;
+    // The database as it was before a token had kinds and a last use.
+    site.signal(libc::SIGTERM);
+    assert!(site.wait_for_end().await.success());
+    let db = rusqlite::Connection::open(site.path("data/servegit.db")).unwrap();
+    db.execute_batch("ALTER TABLE api_tokens DROP COLUMN kinds_json; ALTER TABLE api_tokens DROP COLUMN last_used_at;").unwrap();
+    drop(db);
+    site.daemon = Site::spawn(site.dir.path());
+    site.wait_until_up().await;
+
+    site.send_into_row(&reviewer, "topic").await;
+    let start = Instant::now();
+    let jobs = "/repos/default/app/jobs?kind=queue_stage&state=queued";
+    while site.call(Method::GET, jobs, json!({})).await.as_array().unwrap().is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(30), "{}", site.log());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for token in [&usual, &old, &site.token] {
+        for asked in [json!({"worker_id": "w"}), json!({"worker_id": "w", "kinds": ["queue_stage"]})] {
+            assert_eq!(site.status_as(token, Method::POST, "/jobs/claim", asked).await, 204);
+        }
+    }
+    let trial = site.trial("other", "true", &[]).await;
+    let claimed = site.call_as(&usual, Method::POST, "/jobs/claim", json!({"worker_id": "w"})).await;
+    assert_eq!(format!("/repos/default/app/jobs/{}", claimed["job"]["id"]), trial);
+
+    let mint = ["principal", "mint-token", "usual", "--token-name", "merge", "--scopes", "ci:worker", "--kinds"];
+    assert_eq!(site.sg(&site.token, &[&mint[..], &["stage"]].concat()).status.code(), Some(2));
+    let made = ok(site.sg(&site.token, &[&["--json"], &mint[..], &["queue_stage"]].concat()));
+    let made: Value = serde_json::from_str(&made).unwrap();
+    let claimed = site.call_as(made["token"].as_str().unwrap(), Method::POST, "/jobs/claim", json!({"worker_id": "w"})).await;
+    assert_eq!(claimed["job"]["kind"], "queue_stage");
 }
 
 // ---- the row to `main`, and saving it --------------------------------------------------------
@@ -612,6 +655,7 @@ impl Site {
             http: format!("http://127.0.0.1:{http_port}/api/v1"),
             ssh_port,
             token: self.token.clone(),
+            worker: self.worker.clone(),
             dir,
         };
         site.wait_until_up().await;

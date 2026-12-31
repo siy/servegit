@@ -179,6 +179,9 @@ pub struct CreateTokenRequest {
     pub scopes: Vec<TokenScope>,
     #[serde(default)]
     pub expires_in_secs: Option<u64>,
+    /// The kinds of jobs it may claim; `JobKind::CLAIMED_BY_DEFAULT` when absent.
+    #[serde(default)]
+    pub kinds: Option<Vec<JobKind>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,6 +190,7 @@ pub struct CreatedToken {
     pub name: String,
     pub token: String,
     pub scopes: Vec<TokenScope>,
+    pub kinds: Vec<JobKind>,
     pub expires_at: Option<i64>,
     pub created_at: i64,
 }
@@ -198,6 +202,8 @@ pub struct ApiToken {
     pub principal: String,
     pub name: String,
     pub scopes: Vec<TokenScope>,
+    /// The kinds of jobs it may claim, if its scopes let it claim any.
+    pub kinds: Vec<JobKind>,
     pub created_at: i64,
     pub expires_at: Option<i64>,
     pub revoked_at: Option<i64>,
@@ -956,6 +962,9 @@ pub enum JobKind {
 }
 
 impl JobKind {
+    /// Not the builds which decide what enters a protected branch: an admin gives those by name.
+    pub const CLAIMED_BY_DEFAULT: [Self; 2] = [Self::Trial, Self::PrCheck];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Trial => "trial",

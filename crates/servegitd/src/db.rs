@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS api_tokens (
     name         TEXT NOT NULL,
     token_hash   TEXT NOT NULL UNIQUE,
     scopes_json  TEXT NOT NULL,
+    kinds_json   TEXT,
     expires_at   INTEGER,
     revoked_at   INTEGER,
     last_used_at INTEGER,
@@ -332,6 +333,7 @@ impl Db {
         conn.pragma_update(None, "busy_timeout", 5000i64)?;
         conn.execute_batch(SCHEMA_SQL)?;
         add_column(&conn, "api_tokens", "last_used_at", "INTEGER")?;
+        add_column(&conn, "api_tokens", "kinds_json", "TEXT")?;
 
         let now = now_ms();
         conn.execute(

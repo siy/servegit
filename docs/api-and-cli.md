@@ -39,8 +39,8 @@ All HTTP errors return:
 - `GET  /api/v1/principals/me`
 - `POST /api/v1/principals` *(admin)*
 - `POST /api/v1/principals/{name}/ssh-keys` *(admin)*
-- `POST /api/v1/principals/{name}/tokens` *(admin)*
-- `GET  /api/v1/tokens` *(admin)* — name, principal, scopes, last use (right to the minute); never the token itself.
+- `POST /api/v1/principals/{name}/tokens` *(admin)* — `name`, `scopes`, optional `expires_in_secs` and `kinds`: the kinds of jobs the token may claim, whatever the claim asks for. Default: `trial` and `pr_check`. A runner for the merge queue needs `queue_stage`, given here by name; without it such a runner is told `204`, though a stage waits. Tokens from before this field, admin tokens too, have the default.
+- `GET  /api/v1/tokens` *(admin)* — name, principal, scopes, kinds, last use (right to the minute); never the token itself.
 - `POST /api/v1/tokens/revoke` *(admin)* — `{ "id": 7 }` or `{ "name": "..." }`. The token is refused from the next request on. A job it had claimed gets no more heartbeats and no verdict from it, so the job goes back when its lease ends. SSH keys of the principal stay. A server restored from an older backup knows the token as valid again: withdraw it once more.
 - `POST /api/v1/repos` *(admin)*
 - `GET  /api/v1/repos/{org}/{repo}` *(read)*
@@ -110,6 +110,7 @@ sg auth status
 sg principal create <name> --kind <user|agent|service> [--admin]
 sg principal add-key <name> --title <t> --file <pub>
 sg principal mint-token <name> --token-name <n> --scopes repo:write
+sg principal mint-token <name> --token-name <n> --scopes ci:worker [--kinds trial,pr_check,queue_stage]
 sg token list
 sg token revoke <id|name>
 
