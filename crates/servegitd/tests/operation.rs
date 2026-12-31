@@ -332,13 +332,15 @@ impl Site {
             .args(["--git", &format!("ssh://git@127.0.0.1:{}", self.ssh_port)])
             .arg("--token-file")
             .arg(self.path("token"))
+            .arg("--ssh-key")
+            .arg(self.path("key"))
             .arg("--work")
             .arg(self.path(name))
             .args(["--name", name, "--time-limit", "5"])
             .args(more)
             .args(["--", "sh", "build.sh"])
             .env("RUNNERS_OWN", "runners-own-setting")
-            .env("GIT_SSH_COMMAND", self.ssh_command())
+            .env("GIT_SSH_COMMAND", "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null")
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log))
             .spawn()
@@ -478,6 +480,7 @@ async fn verdict_about_another_tree_is_refused_and_a_second_one_changes_nothing(
 const HOSTILE: &str = r#"
 got=$DIR/left/got
 grep -q sg_ $DIR/token && echo token-file >> $got
+grep -q PRIVATE $DIR/key && echo ssh-key >> $got
 env | grep -q runners-own && echo own-environment >> $got
 grep -qs runners-own /proc/[0-9]*/environ && echo environment-of-the-runner >> $got
 for p in $(pgrep -f servegit-runner); do head -c 1 /proc/$p/maps 2>/dev/null | grep -q . && echo memory-of-the-runner >> $got; done
@@ -489,7 +492,7 @@ git config core.fsmonitor $DIR/left/evil
 
 # Not a child of the runner any more, and /proc does not tell who owns it.
 setsid python3 -c 'import ctypes, time; ctypes.CDLL(None).prctl(4, 0); time.sleep(98766)' &
-ln -sf $DIR/token $SERVEGIT_FAILED_TESTS
+ln -sf $DIR/token $SERVEGIT_FAILED_TESTS || ln -sf $DIR/key $SERVEGIT_FAILED_TESTS
 echo tried as $(id -un)
 exit 1
 "#;
@@ -512,8 +515,8 @@ async fn a_hostile_build_gets_neither_the_token_nor_the_next_build() {
     site.verdict(&next).await;
     let next = site.call(Method::GET, &format!("{next}/log"), json!({})).await;
     let mut got = std::fs::read_to_string(site.path("left/got")).unwrap_or_default();
-    if job.to_string().contains(&site.worker) {
-        got += "token-in-the-verdict\n";
+    if job.to_string().contains(&site.worker) || job.to_string().contains("PRIVATE") {
+        got += "token-or-key-in-the-verdict\n";
     }
     if processes("98766") > 0 {
         got += "process-left\n";
@@ -560,6 +563,20 @@ async fn a_runner_whose_builds_could_reach_its_token_does_not_start() {
     let readable = site.path("readable");
     std::fs::write(&readable, "sg_x").unwrap();
     refused("r1", &["--build-user", "mail", "--token-file", readable.to_str().unwrap()], "can read").await;
+    refused("r1", &["--build-user", "mail", "--ssh-key", readable.to_str().unwrap()], "can read").await;
+    // ssh takes a key that belongs to somebody else, so the runner has to look.
+    mode("readable", 0o600);
+    std::os::unix::fs::chown(&readable, Some(8), Some(8)).unwrap();
+    refused("r1", &["--build-user", "mail", "--ssh-key", readable.to_str().unwrap()], "can read").await;
+
+    // Only its group may use the engine, and `mail` as a member of it.
+    let _engine = std::os::unix::net::UnixListener::bind(site.path("docker.sock")).unwrap();
+    mode("docker.sock", 0o660);
+    std::os::unix::fs::chown(site.path("docker.sock"), Some(0), Some(60)).unwrap();
+    let member = |how: &str| ok(Command::new("gpasswd").args([how, "mail", "games"]).output().unwrap());
+    member("-a");
+    refused("r1", &["--build-user", "mail"], "can use the container engine").await;
+    member("-d");
 
     let mut stray = Command::new("sleep").arg("98769").uid(8).gid(8).spawn().unwrap();
     refused("r1", &["--build-user", "mail"], "has running processes").await;

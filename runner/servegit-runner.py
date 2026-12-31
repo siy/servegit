@@ -2,7 +2,7 @@
 """servegit-runner: claim a build job, run one command on its commit, report the verdict.
 
 servegit-runner.py --server http://127.0.0.1:8080 --git ssh://git@127.0.0.1:2222 \\
-    --token-file FILE --work DIR (--build-user USER | --command-isolates) \\
+    --token-file FILE --ssh-key FILE --work DIR (--build-user USER | --command-isolates) \\
     [--repo ORG/NAME] [--name NAME] [--time-limit SECS] -- COMMAND...
 
 COMMAND runs in a new working copy of the commit. Its end is the verdict:
@@ -16,10 +16,14 @@ per line, into the file $SERVEGIT_FAILED_TESTS, which is there already and canno
 A build is code that nobody may have read, and the token of this program can report any verdict. So one of these
 has to be said:
   --build-user USER    This program is started by root; COMMAND, and git in the working copy, run as USER, who can
-                       neither read the token nor touch this program. USER is there for builds only: EVERY process
-                       of USER is killed before and after each build. Two runners on one machine need two of them.
-  --command-isolates   COMMAND itself keeps the build away from this program and its token, for example in a
-                       container which has neither the token file nor the socket of the container engine.
+                       neither read the token or the SSH key nor touch this program. It does not start if USER can,
+                       or if USER may use a container engine, for that is to be root. USER is there for builds only:
+                       EVERY process of USER is killed before and after each build. Two runners on one machine need
+                       two of them.
+  --command-isolates   Your word that COMMAND itself keeps the build away; nothing is checked. If it does not, or
+                       if it needs a container engine, a build can read the credentials of this machine: the token
+                       of this runner must then never carry the kind queue_stage.
+git goes over ssh with the key --ssh-key and no other; $GIT_SSH_COMMAND may say more about how.
 
 One process builds one job at a time; start as many as the machine can bear, each with a --work of its own.
 Linux only. No process of a build outlives it, even when this program is killed: a build that starts
@@ -33,7 +37,9 @@ import json
 import os
 import pathlib
 import pwd
+import re
 import select
+import shlex
 import signal
 import socket
 import stat
@@ -322,7 +328,9 @@ class Runner:
         for lock in bare.rglob("*.lock"):
             lock.unlink()  # of a run that was killed; this copy is ours alone
         url = f"{self.args.git}/{job['repo']}.git"
-        step("git fetch", [*git, "fetch", "-q", "--no-tags", url, f"+{variant['target_ref']}:refs/job"])
+        fetch = [*git, "fetch", "-q", "--no-tags", url, f"+{variant['target_ref']}:refs/job"]
+        ssh = f"{os.environ.get('GIT_SSH_COMMAND', 'ssh')} -o IdentitiesOnly=yes -i {shlex.quote(str(self.args.ssh_key))}"
+        step("git fetch", fetch, env={**os.environ, "GIT_SSH_COMMAND": ssh})
         argv = [*git, "rev-parse", "--verify", f"{commit}^{{tree}}"]
         tree = subprocess.run(argv, check=True, capture_output=True, text=True).stdout.strip()
 
@@ -390,8 +398,16 @@ class Runner:
                 time.sleep(POLL_SECS)
 
 
-def check_build_user(name, token_file, work):
-    """The account of the build user, or the end of this program if it could reach the token."""
+def engine_sockets():
+    """The sockets on which a container engine listens, by their names."""
+    engine = re.compile("docker|podman|containerd|crio|buildkit|lxd|incus")
+    lines = pathlib.Path("/proc/net/unix").read_text(errors="replace").splitlines()[1:]
+    paths = {line.split(None, 7)[7] for line in lines if line.count("/")}
+    return sorted(path for path in paths if path.startswith("/") and engine.search(path))
+
+
+def check_build_user(name, secrets, work):
+    """The account of the build user, or the end of this program if it could reach one of the secrets."""
     if os.geteuid() != 0:
         sys.exit("--build-user needs a runner that is started by root")
     try:
@@ -401,11 +417,17 @@ def check_build_user(name, token_file, work):
     if user.pw_uid == 0:
         sys.exit("root cannot be the build user")
 
-    def may(how, path):
-        return subprocess.run(["test", how, path], **become(user)).returncode == 0
+    def may(how, path, groups=()):
+        as_user = {**become(user), "extra_groups": groups}
+        return subprocess.run(["test", how, path], **as_user).returncode == 0
 
-    if may("-r", token_file):
-        sys.exit(f"{name} can read {token_file}")
+    for secret in secrets:
+        if may("-r", secret) or secret.stat().st_uid == user.pw_uid:
+            sys.exit(f"{name} can read {secret}")
+    for path in engine_sockets():
+        # With all groups of the account. A build has only the first of them, but who is in such a group is root.
+        if may("-w", path, os.getgrouplist(name, user.pw_gid)):
+            sys.exit(f"{name} can use the container engine at {path}, and with it be root on this machine")
     for folder in (work, *work.parents):
         st = folder.stat()
         if st.st_uid == user.pw_uid or (may("-w", folder) and not st.st_mode & stat.S_ISVTX):
@@ -428,6 +450,7 @@ def main():
     p.add_argument("--server", required=True)
     p.add_argument("--git", required=True)
     p.add_argument("--token-file", required=True, type=pathlib.Path)
+    p.add_argument("--ssh-key", required=True, type=pathlib.Path)
     p.add_argument("--work", required=True, type=pathlib.Path)
     how = p.add_mutually_exclusive_group(required=True)
     how.add_argument("--build-user")
@@ -438,7 +461,7 @@ def main():
     p.add_argument("command", nargs="+")
     args = p.parse_args()
     os.umask(0o022)  # the build user reads our copy of the repository
-    args.work, args.token_file = args.work.resolve(), args.token_file.resolve()
+    args.work, args.token_file, args.ssh_key = (p.resolve() for p in (args.work, args.token_file, args.ssh_key))
     args.work.mkdir(parents=True, exist_ok=True)
     lock = open(args.work / "lock", "w")
     try:
@@ -447,7 +470,7 @@ def main():
         sys.exit(f"{args.work} belongs to a runner that is alive")
     adopt_orphans()
     if args.build_user:
-        args.build_user = check_build_user(args.build_user, args.token_file, args.work)
+        args.build_user = check_build_user(args.build_user, (args.token_file, args.ssh_key), args.work)
     runner = Runner(args)
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, runner.stop)
