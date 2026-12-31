@@ -1,4 +1,4 @@
-//! A second server that has the same branches, for the day this one is gone.
+//! A second server that has the same branches and tags, for the day this one is gone.
 //!
 //! One task for each line of `mirrors`. It takes no lock and nobody waits for it: a second server
 //! that is slow or away holds nothing up.
@@ -31,11 +31,11 @@ pub async fn run(state: AppState, repo: String, address: MirrorAddress) {
         event.as_mut().enable();
 
         match bring(&path, &address, there.as_ref(), state.config.git_timeout_secs).await {
-            Ok(branches) => {
+            Ok(refs) => {
                 if failing || there.is_none() {
-                    tracing::info!(repo, "the mirror has the same branches");
+                    tracing::info!(repo, "the mirror has the same branches and tags");
                 }
-                (there, failing) = (Some(branches), false);
+                (there, failing) = (Some(refs), false);
                 let _ = tokio::time::timeout(AGAIN, event).await;
                 tokio::time::sleep(BURST).await;
             }
@@ -50,7 +50,7 @@ pub async fn run(state: AppState, repo: String, address: MirrorAddress) {
     }
 }
 
-/// Make the branches there the ones here, unless they are already. Returns the branches as they
+/// Make the branches and tags there the ones here, unless they are already. Returns them as they
 /// were before the push: what changed during it is seen as a difference the next time.
 async fn bring(
     path: &Path,
@@ -58,14 +58,19 @@ async fn bring(
     there: Option<&Vec<(String, String)>>,
     secs: u64,
 ) -> AppResult<Vec<(String, String)>> {
-    let here = git::list_refs(path, "refs/heads/", secs).await?;
+    let mut here = git::list_refs(path, "refs/heads/", secs).await?;
     // Without any branch here something is wrong here, and the mirror is what is left.
-    if there == Some(&here) || here.is_empty() {
+    if here.is_empty() {
+        return Ok(here);
+    }
+    here.extend(git::list_refs(path, "refs/tags/", secs).await?);
+    if there == Some(&here) {
         return Ok(here);
     }
     let push = [
         "-c", SSH, "-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=60",
-        "push", "--quiet", "--force", "--prune", "--", &address.0, "refs/heads/*:refs/heads/*",
+        "push", "--quiet", "--force", "--prune", "--", &address.0,
+        "refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*",
     ];
     let out = git::run_git_output(Some(path), &push, None, PUSH_TIMEOUT_SECS).await?;
     if !out.status.success() {

@@ -658,8 +658,8 @@ async fn both_backup_commands_write_for_their_owner_only_and_a_cut_archive_is_re
     }
 }
 
-fn branches_of(repo: &Path) -> String {
-    ok(Command::new("git").arg("--git-dir").arg(repo).args(["for-each-ref", "refs/heads"]).output().unwrap())
+fn branches_and_tags_of(repo: &Path) -> String {
+    ok(Command::new("git").arg("--git-dir").arg(repo).args(["for-each-ref", "refs/heads", "refs/tags"]).output().unwrap())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -672,15 +672,15 @@ async fn a_mirror_follows_and_holds_nothing_up_while_it_is_away() {
         ok(Command::new("git").args(["init", "-q", "--bare"]).arg(new).output().unwrap());
     }
     ok(Command::new("git").arg("--git-dir").arg(&other).args(["fetch", "-q"]).arg(site.repo()).arg("main:kept").output().unwrap());
-    let kept = branches_of(&other);
+    let kept = branches_and_tags_of(&other);
     ok(site.push("HEAD:refs/heads/before"));
     let mirrors = "[mirrors]\n\"default/app\" = \"$DIR/mirror-hunter2.git\"\n\"default/empty\" = \"$DIR/other.git\"\n";
     site.restart_with(mirrors).await;
     let _runner = site.runner("r1");
     let same_within = async |secs: u64| {
         let start = Instant::now();
-        while branches_of(&site.repo()) != branches_of(&mirror) {
-            assert!(start.elapsed() < Duration::from_secs(secs), "{}\n{}", branches_of(&mirror), site.log());
+        while branches_and_tags_of(&site.repo()) != branches_and_tags_of(&mirror) {
+            assert!(start.elapsed() < Duration::from_secs(secs), "{}\n{}", branches_and_tags_of(&mirror), site.log());
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     };
@@ -691,7 +691,19 @@ async fn a_mirror_follows_and_holds_nothing_up_while_it_is_away() {
     same_within(10).await;
     ok(site.push(":refs/heads/before"));
     same_within(10).await;
-    assert!(!branches_of(&mirror).contains("before"));
+    assert!(!branches_and_tags_of(&mirror).contains("before"));
+
+    // A tag that is set, moved and deleted.
+    let tag_there = || ok(Command::new("git").arg("--git-dir").arg(&mirror).args(["for-each-ref", "--format=%(*objectname)", "refs/tags/v1"]).output().unwrap());
+    for commit in ["HEAD~1", "HEAD"] {
+        ok(site.git(&["tag", "-f", "-a", "-m", "v1", "v1", commit]));
+        ok(site.push("+refs/tags/v1:refs/tags/v1"));
+        same_within(10).await;
+        assert_eq!(tag_there(), ok(site.git(&["rev-parse", commit])));
+    }
+    ok(site.push(":refs/tags/v1"));
+    same_within(10).await;
+    assert_eq!(tag_there(), "");
 
     // Away for a minute, and the push to it hangs all that time.
     site.slow_git("push", "60");
@@ -710,9 +722,9 @@ async fn a_mirror_follows_and_holds_nothing_up_while_it_is_away() {
     std::fs::remove_file(site.path("bin/git")).unwrap();
     std::fs::rename(&away, &mirror).unwrap();
     same_within(40).await;
-    let there = branches_of(&mirror);
+    let there = branches_and_tags_of(&mirror);
     assert!(there.contains("three") && !there.contains("one"), "{there}");
-    assert_eq!(branches_of(&other), kept);
+    assert_eq!(branches_and_tags_of(&other), kept);
 
     // The address holds a secret.
     let events = site.call(Method::GET, "/events?since=0&limit=1000", json!({})).await;

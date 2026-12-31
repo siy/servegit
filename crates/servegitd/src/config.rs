@@ -38,7 +38,7 @@ pub struct ServerConfig {
     /// The hour of the day, UTC, in which the repositories are repacked.
     #[serde(default = "default_repack_hour_utc")]
     pub repack_hour_utc: u8,
-    /// `"<org>/<name>" = "<address>"`: the branches of this repository are kept the same there.
+    /// `"<org>/<name>" = "<address>"`: the branches and tags of this repository are kept the same there.
     #[serde(default)]
     pub mirrors: BTreeMap<String, MirrorAddress>,
 }
