@@ -70,7 +70,11 @@ pub fn install(folder: Option<PathBuf>, places: u16, command: &[String]) -> Resu
     let mut changed = Vec::new();
     if let Some((from, access)) = &new_access {
         access.write()?;
-        std::fs::remove_dir_all(from).map_err(|e| at(&from.display().to_string(), e))?;
+        // Only what was moved: the folder may be the home of somebody.
+        for (name, _) in &access.0 {
+            gone(&from.join(name))?;
+        }
+        let _ = std::fs::remove_dir(from); // an error if there is more in it
         changed.push(format!("{ACCESS} (moved from {})", from.display()));
     }
     if only_for_root()? {
@@ -290,11 +294,17 @@ fn end(places: &[String], now: bool) -> Result<(), CliErr> {
         return Ok(());
     }
     systemctl(&["disable", "--quiet"], places)?;
-    let mut waited = 0;
-    while !now {
+    if !now {
+        let_builds_end(places);
+    }
+    systemctl(&["stop"], places).map(|_| ())
+}
+
+fn let_builds_end(places: &[String]) {
+    for waited in 0.. {
         let running: Vec<String> = places.iter().filter(|name| is(name, "is-active")).cloned().collect();
         if running.is_empty() {
-            break;
+            return;
         }
         // Again each time: one that was just starting did not hear it. It ends between two looks.
         let _ = systemctl(&["kill", "--kill-whom=main", "--signal=USR1"], &running);
@@ -302,9 +312,7 @@ fn end(places: &[String], now: bool) -> Result<(), CliErr> {
             println!("Waiting for places that are still at work: {}. Their builds end with their verdict; `sg runner remove --now` does not wait", running.len());
         }
         sleep(Duration::from_secs(1));
-        waited += 1;
     }
-    systemctl(&["stop"], places).map(|_| ())
 }
 
 fn is(place: &str, state: &str) -> bool {
