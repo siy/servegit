@@ -73,7 +73,7 @@ somebody has to act.
 No call and no push moves a protected branch: only the merge queue does. The first commit of `main` comes with `servegitd import`.
 
 ### Merge Queue & Flaky Tests
-- `POST /api/v1/repos/{org}/{repo}/pulls/{number}/enqueue` *(write)* — `{ "priority": 10 }`
+- `POST /api/v1/repos/{org}/{repo}/pulls/{number}/enqueue` *(write)* — `{ "priority": 10 }`. `409` if the PR closes an issue that somebody has claimed who is neither its author nor the caller; an admin may send `"despite_claim": true`
 - `POST /api/v1/repos/{org}/{repo}/pulls/{number}/dequeue` *(author or admin)*
 - `GET  /api/v1/repos/{org}/{repo}/pulls/{number}/queue-entry` *(read)* — the last entry of this PR in the queue, also when it was evicted or dequeued; 404 if it never was in it. `"no_builder": true` while it waits for a build and no builder for the queue is there, as for a job; `"held": "paused"` or `"disabled"` while the queue is
 - `GET  /api/v1/repos/{org}/{repo}/queue?branch=main` *(read)* — `paused`, `enabled`, the entries and the groups
@@ -110,7 +110,7 @@ stream that is silent for longer is broken, or something on the way holds it bac
 
 Every answer has the header `servegit-newest-event`: the number of the server's newest event. If it is lower than the one you ask from, the server was restored from a backup. It was too if `servegit-event-time` is not the `created_at` of the event you ask from: another event has its number now. (That header is not there if there is no such event; if you ask from beyond the newest, it is about the newest.)
 
-Key event types: `token.revoked`, `principal.disabled`, `principal.enabled`, `principal.key_removed` (admins only), `repo.member_removed`, `push.received`, `pr.created`, `pr.updated`, `pr.approved`, `approval.carried_over`, `approval.cancelled`, `pr.restacked`, `pr.restack_conflict`, `pr.merged`, `branch.landed`, `job.created`, `job.claimed`, `job.requeued`, `job.cancel_requested`, `job.finished`, `queue.enqueued`, `queue.dequeued`, `queue.batch_created`, `queue.stage_advanced`, `queue.flaky_retry`, `queue.bisecting`, `queue.batch_invalidated`, `queue.evicted`, `queue.paused`, `queue.resumed`, `issue.created`, `issue.updated`, `issue.claimed`, `issue.released`, `issue.commented`, `issue.closed`, `issue.unblocked`.
+Key event types: `token.revoked`, `principal.disabled`, `principal.enabled`, `principal.key_removed` (admins only), `repo.member_removed`, `push.received`, `pr.created`, `pr.updated`, `pr.approved`, `approval.carried_over`, `approval.cancelled`, `pr.restacked`, `pr.restack_conflict`, `pr.merged`, `branch.landed`, `job.created`, `job.claimed`, `job.requeued`, `job.cancel_requested`, `job.finished`, `queue.enqueued`, `queue.dequeued`, `queue.batch_created`, `queue.stage_advanced`, `queue.flaky_retry`, `queue.bisecting`, `queue.batch_invalidated`, `queue.evicted`, `queue.paused`, `queue.resumed`, `issue.created`, `issue.updated`, `issue.claimed`, `issue.claim_ends_soon`, `issue.claim_expired`, `issue.released`, `issue.commented`, `issue.closed`, `issue.unblocked`.
 
 ---
 
@@ -146,7 +146,7 @@ sg pr approve <n> [--expected-head <oid>]
 sg pr approvals <n>
 sg pr resolution-diff <n>
 sg pr sync <n> [--remote origin]
-sg pr enqueue <n> [--priority 10]
+sg pr enqueue <n> [--priority 10] [--despite-claim]
 sg pr dequeue <n>
 sg pr wait <n>
 

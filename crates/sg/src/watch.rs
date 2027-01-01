@@ -10,7 +10,7 @@ use reqwest::{Method, Response};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use servegit_core::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// So long without a byte, and the connection is dead or something on the way holds it back: the server sends an empty
@@ -344,9 +344,30 @@ struct Mine {
     name: String,
     pulls: HashMap<i64, bool>,
     jobs: HashMap<i64, bool>,
+    /// Issues whose claim I have lost; the next one who claims such an issue may do my work again.
+    lost: HashSet<i64>,
 }
 
 impl Mine {
+    /// What an event of an issue says to me: only what has happened to a claim of mine, and not by me.
+    fn issue(&mut self, number: i64, e: &Event) -> Option<String> {
+        let me = e.payload["assignee"] == self.name.as_str();
+        match e.event_type.as_str() {
+            "issue.claim_ends_soon" if me => {
+                let left = (e.payload["claim_expires_at"].as_i64().unwrap_or_default() - e.created_at).max(0);
+                Some(format!("{} min", left / 60_000))
+            }
+            "issue.claim_expired" if me => {
+                self.lost.insert(number);
+                Some(String::new())
+            }
+            "issue.released" if me => Some(String::new()),
+            "issue.closed" if me => Some(e.payload["closed_by_pr"].as_i64().map(|pr| format!("PR {pr}")).unwrap_or_default()),
+            "issue.claimed" => (self.lost.remove(&number) && !me).then(|| "somebody_else".into()),
+            _ => None,
+        }
+    }
+
     async fn pull(&mut self, tail: &mut Tail, number: i64) -> Result<bool, CliErr> {
         if let Some(mine) = self.pulls.get(&number) {
             return Ok(*mine);
@@ -375,12 +396,12 @@ impl Mine {
 pub async fn watch(client: &Client, (org, name): (String, String), since: Option<i64>, json: bool) -> Result<(), CliErr> {
     let mut tail = Tail::start(client, format!("{org}/{name}"), since).await?;
     let me: WhoAmI = tail.client.send(Method::GET, "/api/v1/principals/me", None::<&()>).await?;
-    let mut mine = Mine { name: me.principal.name, pulls: HashMap::new(), jobs: HashMap::new() };
+    let mut mine = Mine { name: me.principal.name, pulls: HashMap::new(), jobs: HashMap::new(), lost: HashSet::new() };
     loop {
         let next = tail.next().await?;
         if let Next::Gone(_) = next {
             // The restored server gives the same numbers again, to other things.
-            (mine.pulls, mine.jobs) = (HashMap::new(), HashMap::new());
+            (mine.pulls, mine.jobs, mine.lost) = (HashMap::new(), HashMap::new(), HashSet::new());
         }
         let read_on = match next {
             Next::Quiet => true,
@@ -388,15 +409,14 @@ pub async fn watch(client: &Client, (org, name): (String, String), since: Option
             Next::Gone(seq) => say(format_args!("{} {}", tail.seq, gone(seq))),
             Next::Event(e) => {
                 let Ok(number) = e.entity_id.parse::<i64>() else { continue };
-                let (what, is_mine) = match e.entity_type.as_str() {
-                    "pull_request" => ("PR", mine.pull(&mut tail, number).await?),
-                    "job" => ("job", mine.job(&mut tail, number).await?),
+                let (what, more) = match e.entity_type.as_str() {
+                    "pull_request" => ("PR", mine.pull(&mut tail, number).await?.then(|| more(&e))),
+                    "job" => ("job", mine.job(&mut tail, number).await?.then(|| more(&e))),
+                    "issue" => ("issue", mine.issue(number, &e)),
                     _ => continue,
                 };
-                if !is_mine {
-                    continue;
-                }
-                let (event, more) = (word(&e.event_type), more(&e));
+                let Some(more) = more else { continue };
+                let event = word(&e.event_type);
                 if json {
                     say(format_args!("{}", json!({ "seq": e.seq, what.to_lowercase(): number, "event": event, "more": more })))
                 } else {

@@ -1,5 +1,6 @@
 pub mod api;
 pub mod backup;
+pub mod claims;
 pub mod config;
 pub mod db;
 pub mod error;

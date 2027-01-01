@@ -305,10 +305,16 @@ enum PrCmd {
         #[arg(long, default_value = "origin")]
         remote: String,
     },
+    /// Put a PR in the merge queue
+    ///
+    /// Refused (exit code 5) if it closes an issue that somebody else has claimed.
     Enqueue {
         number: i64,
         #[arg(long, default_value_t = 10)]
         priority: i32,
+        /// Also if somebody else has claimed an issue that it closes (admin)
+        #[arg(long)]
+        despite_claim: bool,
     },
     Dequeue {
         number: i64,
@@ -1563,12 +1569,12 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                         || format!("Synced local branch '{}' to {refspec}", pr.head_branch),
                     );
                 }
-                PrCmd::Enqueue { number, priority } => {
+                PrCmd::Enqueue { number, priority, despite_claim } => {
                     let entry: QueueEntry = client
                         .send(
                             Method::POST,
                             &format!("/api/v1/repos/{org}/{name}/pulls/{number}/enqueue"),
-                            Some(&EnqueuePrRequest { priority }),
+                            Some(&EnqueuePrRequest { priority, despite_claim }),
                         )
                         .await?;
                     print_output(cli.json, &entry, || {

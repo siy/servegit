@@ -3278,3 +3278,69 @@ async fn another_machine_keeps_archives_with_a_token_that_can_do_nothing_else() 
     assert!(String::from_utf8_lossy(&failed.stderr).contains("not kept"), "{failed:?}");
     assert_eq!(names(), now);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
+async fn whoever_loses_a_claim_is_told_and_a_pull_request_in_the_queue_keeps_one() {
+    let site = Site::start(QUICK).await;
+    let reviewer = site.open_the_row().await;
+    let me = site.token.clone();
+    site.call(Method::POST, "/principals", json!({"name": "other", "kind": "agent"})).await;
+    site.call(Method::PUT, "/repos/default/app/members/other", json!({"role": "write"})).await;
+    let token = json!({"name": "t", "scopes": ["repo:write"]});
+    let other = site.call(Method::POST, "/principals/other/tokens", token).await["token"].as_str().unwrap().to_string();
+    let sg = |token: &str, args: &[&str]| site.sg(token, &[&["-R", "default/app"], args].concat());
+    let code = |out: Output| (out.status.code(), String::from_utf8_lossy(&out.stderr).to_string());
+    for title in ["lost", "kept"] {
+        ok(sg(&me, &["issue", "create", "--title", title]));
+    }
+    let theirs = site.waiting(&other, &["watch", "--mine"]).await;
+    let mine = site.waiting(&me, &["watch", "--mine"]).await;
+
+    ok(sg(&other, &["issue", "claim", "1", "--ttl-secs", "8"]));
+    theirs.until("issue 1 issue.claim_ends_soon 0 min\n").await;
+    assert_eq!(code(sg(&me, &["issue", "claim", "1"])).0, Some(5));
+    theirs.until("issue 1 issue.claim_expired\n").await;
+    ok(sg(&me, &["issue", "claim", "1"]));
+    theirs.until("issue 1 issue.claimed somebody_else\n").await;
+
+    // Renewed in time, a claim says nothing. One without a pull request in the queue ends, one with it does not.
+    let first = ok(site.git(&["rev-parse", "HEAD~1"]));
+    let number = site.strange_pull(&other, "kept", &first, &[], None).await;
+    let pull = number.to_string();
+    site.call_as(&other, Method::PATCH, &format!("/repos/default/app/pulls/{number}"), json!({"body": "Closes #2"})).await;
+    ok(sg(&other, &["issue", "claim", "2", "--ttl-secs", "4"]));
+    ok(sg(&other, &["pr", "enqueue", &pull]));
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let (refused, why) = code(sg(&me, &["issue", "claim", "2"]));
+    assert!(refused == Some(5) && why.contains("claimed by 'other'"), "{why}");
+    let issue = site.call(Method::GET, "/repos/default/app/issues/2", json!({})).await;
+    let left = issue["claim_expires_at"].as_i64().unwrap() - issue["updated_at"].as_i64().unwrap();
+    assert!(left > 14 * 60_000, "{issue}");
+    assert!(!theirs.said().contains("issue 2"), "{}", theirs.said());
+
+    // It leaves the queue, and an admin gives the issue to somebody else: now it does not come in again by itself.
+    ok(sg(&other, &["pr", "dequeue", &pull]));
+    ok(sg(&me, &["issue", "release", "2"]));
+    theirs.until("issue 2 issue.released\n").await;
+    ok(sg(&me, &["issue", "claim", "2"]));
+    let (refused, why) = code(sg(&other, &["pr", "enqueue", &pull]));
+    assert!(refused == Some(5) && why.contains("issue #2, which 'admin' has claimed"), "{why}");
+    assert_eq!(code(sg(&other, &["pr", "enqueue", &pull, "--despite-claim"])).0, Some(3));
+    assert_eq!(code(sg(&reviewer, &["pr", "enqueue", &pull])).0, Some(5));
+
+    // The holder may, for it is their word; they hear that it has closed their issue.
+    let _runner = site.runner("r");
+    site.approve_and_enqueue(&reviewer, number).await;
+    site.wait_until_merged(number).await;
+    mine.until(&format!("issue 2 issue.closed PR {number}\n")).await;
+    assert!(!theirs.said().contains("issue.closed"), "{}", theirs.said());
+
+    // An admin can go over the claim of a third one, but not by accident.
+    ok(sg(&me, &["issue", "release", "1"]));
+    ok(sg(&reviewer, &["issue", "claim", "1"]));
+    let number = site.strange_pull(&other, "again", &first, &[], None).await;
+    site.call_as(&other, Method::PATCH, &format!("/repos/default/app/pulls/{number}"), json!({"body": "Closes #1"})).await;
+    assert_eq!(code(sg(&me, &["pr", "enqueue", &number.to_string()])).0, Some(5));
+    ok(sg(&me, &["pr", "enqueue", &number.to_string(), "--despite-claim"]));
+}

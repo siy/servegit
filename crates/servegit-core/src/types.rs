@@ -776,6 +776,9 @@ impl QueueEntryState {
 pub struct EnqueuePrRequest {
     #[serde(default = "default_priority")]
     pub priority: i32,
+    /// An admin's word: also if it closes an issue that somebody else has claimed.
+    #[serde(default)]
+    pub despite_claim: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

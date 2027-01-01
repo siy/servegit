@@ -350,6 +350,7 @@ impl Db {
         add_column(&conn, "api_tokens", "last_used_at", "INTEGER")?;
         add_column(&conn, "api_tokens", "kinds_json", "TEXT")?;
         add_column(&conn, "queue_entries", "group_max", "INTEGER")?;
+        add_column(&conn, "issues", "claim_tell_at", "INTEGER")?;
         add_column(&conn, "jobs", "runner_faults", "INTEGER NOT NULL DEFAULT 0")?;
         forget_kept_tokens(&conn)?;
 

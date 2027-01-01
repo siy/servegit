@@ -85,10 +85,11 @@ is by now. So first `git fetch` and `git merge origin/main`, then repair, push, 
 
 1. `sg issue list --state open --unclaimed`, then `sg issue view 12`: its text and its comments.
 2. `sg issue claim 12 --ttl-secs 3600`. Code 5: somebody has it, or an issue in its `blocked_by` is open. Take another one.
-3. Work. **The claim ends without a word.** Claim again after half of the time; that renews it. If somebody else has it by
+3. Work, with `sg watch --mine` in the background: it says `issue 12 issue.claim_ends_soon`, and `issue.claim_expired` if you
+   were too late. Claim again after half of the time; that renews it. If somebody else has it by
    then, stop, and tell them with `sg issue comment 12 --body "..."` what you have.
-4. Claim once more right before `sg pr enqueue`: a claim locks nothing, and your PR would land and close the issue although
-   somebody else works on it by now. Then land the change as above, with `Closes #12` in the text of the PR. When it lands, the issue is closed.
+4. Land the change as above, with `Closes #12` in the text of the PR. When it lands, the issue is closed. `sg pr enqueue` ends with code 5
+   if somebody else has claimed it by now: talk to them. While your PR is in the queue the claim does not end.
 5. Not finished? `sg issue comment 12 --body "what is done, what is not"`, then `sg issue release 12`.
 
 A new issue: `sg issue create --title "..." --body "..." --blocked-by 11`. The number of an issue is not the number of a PR.

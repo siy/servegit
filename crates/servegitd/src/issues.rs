@@ -1,4 +1,5 @@
 use crate::db::{insert_event_tx, now_ms};
+use crate::claims;
 use crate::error::{AppError, AppResult};
 use crate::service::AppState;
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -251,6 +252,7 @@ impl AppState {
                 Some(m) => m,
                 None => serde_json::from_str(&old_meta_s).unwrap_or_else(|_| json!({})),
             };
+            let holder = name_of(tx, active_claimant)?;
             let (closed_at, clear_assignee) = match new_state {
                 IssueState::Closed => (Some(old_closed_at.unwrap_or(now)), true),
                 IssueState::Open => (None, false),
@@ -261,7 +263,7 @@ impl AppState {
                     "UPDATE issues
                      SET title = ?1, body = ?2, state = ?3, labels_json = ?4,
                          blocked_by_json = ?5, meta_json = ?6, closed_at = ?7,
-                         assignee_id = NULL, claim_expires_at = NULL, updated_at = ?8
+                         assignee_id = NULL, claim_expires_at = NULL, claim_tell_at = NULL, updated_at = ?8
                      WHERE id = ?9",
                     params![
                         new_title,
@@ -307,7 +309,7 @@ impl AppState {
                 ev_type,
                 "issue",
                 &number.to_string(),
-                &json!({ "number": number, "state": new_state }),
+                &json!({ "number": number, "state": new_state, "assignee": holder }),
             )?;
             if new_state == IssueState::Closed && old_state != IssueState::Closed {
                 emit_unblocked_dependents_tx(tx, repo.id, number)?;
@@ -374,16 +376,22 @@ impl AppState {
             }
 
             if let (Some(assignee_id), Some(exp)) = (cur_assignee, cur_exp) {
-                if exp > now && assignee_id != actor.id {
-                    return Err(AppError::conflict(format!(
-                        "issue #{number} is currently claimed until {exp}"
-                    )));
+                if assignee_id != actor.id {
+                    let holder: String = tx.query_row("SELECT name FROM principals WHERE id = ?1", [assignee_id], |r| r.get(0))?;
+                    if exp > now || claims::kept_by_the_queue(tx, repo.id, number, assignee_id)? {
+                        return Err(AppError::with_details(
+                            ErrorCode::Conflict,
+                            format!("issue #{number} is claimed by '{holder}'"),
+                            json!({ "assignee": holder, "claim_expires_at": exp }),
+                        ));
+                    }
+                    claims::end_claim_tx(tx, repo.id, issue_id, number, &holder)?; // no pass has come by yet
                 }
             }
 
             tx.execute(
-                "UPDATE issues SET assignee_id = ?1, claim_expires_at = ?2, updated_at = ?3 WHERE id = ?4",
-                params![actor.id, expires_at, now, issue_id],
+                "UPDATE issues SET assignee_id = ?1, claim_expires_at = ?2, updated_at = ?3, claim_tell_at = ?5 WHERE id = ?4",
+                params![actor.id, expires_at, now, issue_id, claims::tell_at(now, expires_at)],
             )?;
             insert_event_tx(
                 tx,
@@ -428,8 +436,9 @@ impl AppState {
                     ));
                 }
             }
+            let holder = name_of(tx, cur_assignee)?;
             tx.execute(
-                "UPDATE issues SET assignee_id = NULL, claim_expires_at = NULL, updated_at = ?1 WHERE id = ?2",
+                "UPDATE issues SET assignee_id = NULL, claim_expires_at = NULL, claim_tell_at = NULL, updated_at = ?1 WHERE id = ?2",
                 params![now, issue_id],
             )?;
             insert_event_tx(
@@ -439,7 +448,7 @@ impl AppState {
                 "issue.released",
                 "issue",
                 &number.to_string(),
-                &json!({ "number": number }),
+                &json!({ "number": number, "assignee": holder }),
             )?;
             Ok(())
         })?;
@@ -622,6 +631,11 @@ pub fn parse_closing_issue_numbers(text: &str) -> Vec<i64> {
     found.into_iter().collect()
 }
 
+fn name_of(tx: &Transaction, principal: Option<i64>) -> AppResult<Option<String>> {
+    let Some(id) = principal else { return Ok(None) };
+    Ok(Some(tx.query_row("SELECT name FROM principals WHERE id = ?1", [id], |r| r.get(0))?))
+}
+
 /// Auto-close referenced issues inside `finalize_land_op_committed` and emit `issue.unblocked`
 /// for any open issue whose `blocked_by` list now has zero open blockers.
 pub fn auto_close_issues_for_pr_tx(
@@ -636,10 +650,13 @@ pub fn auto_close_issues_for_pr_tx(
     let nums = parse_closing_issue_numbers(&combined);
     let now = now_ms();
     for num in nums {
+        let holder = "SELECT assignee_id FROM issues WHERE repo_id = ?1 AND number = ?2 AND claim_expires_at > ?3";
+        let holder: Option<i64> = tx.query_row(holder, [repo_id, num, now], |r| r.get(0)).optional()?.flatten();
+        let holder = name_of(tx, holder)?;
         let updated = tx.execute(
             "UPDATE issues
              SET state = 'closed', closed_at = ?1, assignee_id = NULL,
-                 claim_expires_at = NULL, updated_at = ?1
+                 claim_expires_at = NULL, claim_tell_at = NULL, updated_at = ?1
              WHERE repo_id = ?2 AND number = ?3 AND state = 'open'",
             params![now, repo_id, num],
         )?;
@@ -651,7 +668,7 @@ pub fn auto_close_issues_for_pr_tx(
                 "issue.closed",
                 "issue",
                 &num.to_string(),
-                &json!({ "number": num, "closed_by_pr": pr_number }),
+                &json!({ "number": num, "closed_by_pr": pr_number, "assignee": holder }),
             )?;
             emit_unblocked_dependents_tx(tx, repo_id, num)?;
         }

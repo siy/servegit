@@ -2378,6 +2378,8 @@ impl AppState {
             self.notify_events();
         }
 
+        self.look_at_claims()?;
+
         // 4. Reconcile open PRs & advance merge queues across all repos & prune old finished trial refs.
         let repos = self.list_all_repos()?;
         for repo in repos {

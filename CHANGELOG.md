@@ -11,6 +11,12 @@
 - **One port is enough.** `ssh://git@HOST:2222` is an address of the server for `sg`, too: its requests go through the SSH
   port, encrypted, and the server is known by its key. `sg server add ... --ssh HOST:2222` makes a builder that needs no
   other way, and `sg runner add --ssh` a runner.
+- **Claims of issues:**
+  - `sg watch --mine` says when a claim of yours ends soon, has ended, or was taken by somebody else, and when somebody has
+    closed or released the issue. Events: `issue.claim_ends_soon`, `issue.claim_expired`. Before, a claim ended in silence.
+  - A claim does not end while a pull request of its holder that closes the issue is in the queue.
+  - A pull request that closes an issue which somebody else has claimed is refused by the queue (exit code 5). An admin can say
+    `sg pr enqueue <n> --despite-claim`.
 - The documentation has the steps for [a builder on the machine of the server](docs/runner.md#on-the-machine-of-the-server).
 - **Backups on another machine.** `sg backup --keep-in <folder>` fetches an archive and deletes the old ones that are too
   many, `--verify` restores it for a test, and `sg backup --check <folder>` ends with 1 if the newest one is too old. The new

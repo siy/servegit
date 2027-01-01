@@ -178,6 +178,9 @@ impl AppState {
         if !repo.is_protected_branch(&pr.base_branch) {
             return Err(AppError::conflict(format!("PR #{pr_number} is for '{}', which has no queue", pr.base_branch)));
         }
+        if req.despite_claim && !role.is_admin() {
+            return Err(AppError::forbidden("only an admin may put a PR in the queue despite the claim of somebody else"));
+        }
         // `waiting` until the next pass looks at approval and parent: nothing here depends on how many others wait.
         self.db.with_immediate_tx(|tx| {
             let now = now_ms();
@@ -190,6 +193,9 @@ impl AppState {
                 params![repo.id, priority, now, pr_number],
             )?;
             if new == 1 {
+                if !req.despite_claim {
+                    crate::claims::respect_claims_tx(tx, repo.id, pr_number, actor.id)?;
+                }
                 insert_event_tx(tx, Some(repo.id), Some(actor.id), "queue.enqueued", "pull_request", &pr_number.to_string(),
                     &json!({ "pr_number": pr_number, "branch": pr.base_branch, "priority": priority }))?;
             }

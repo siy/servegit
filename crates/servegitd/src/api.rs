@@ -868,7 +868,7 @@ async fn enqueue_pr(
     };
     run_idempotent(&state, &auth, &headers, &method, &uri, &body, StatusCode::CREATED, |_| async {
         let req: EnqueuePrRequest = if body.is_empty() {
-            EnqueuePrRequest { priority: 10 }
+            EnqueuePrRequest { priority: 10, despite_claim: false }
         } else {
             parse_json(&body)?
         };

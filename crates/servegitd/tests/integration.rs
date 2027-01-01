@@ -1586,7 +1586,7 @@ async fn m3_and_m4_speculative_queue_flaky_compile_suspect_and_issues() {
             .http
             .post(format!("{}/api/v1/repos/default/qrepo/pulls/{n}/enqueue", h.base_url))
             .bearer_auth(&author_tok)
-            .json(&EnqueuePrRequest { priority: 10 })
+            .json(&EnqueuePrRequest { priority: 10, despite_claim: false })
             .send()
             .await
             .unwrap();
