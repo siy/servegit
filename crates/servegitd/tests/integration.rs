@@ -2650,7 +2650,8 @@ impl Stack {
         let h = TestHarness::start().await;
         let author = h.create_principal_with_token("author", PrincipalKind::Agent, vec![TokenScope::RepoWrite]).await;
         let reviewer = h.create_principal_with_token("reviewer", PrincipalKind::User, vec![TokenScope::RepoWrite]).await;
-        let repo = h.create_repo("stack", None).await;
+        // Without a rule no PR is ever approved in full, and no approval could rest on a parent's.
+        let repo = h.create_repo("stack", Some(one_approval())).await;
         h.add_member("stack", "author", RepoRole::Write).await;
         h.add_member("stack", "reviewer", RepoRole::Write).await;
         let work = TempDir::new().unwrap();
