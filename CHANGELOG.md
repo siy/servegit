@@ -1,5 +1,10 @@
 # Changes
 
+## Unreleased
+
+- A stacked pull request's base follows its parent's head, also when the child was pushed first or both in one push.
+  Before, approving it could fail with "cannot compute clean stack base".
+
 ## 0.2.0
 
 **Before you update from 0.1.0** read [a newer version](docs/operation.md#the-service). In short:

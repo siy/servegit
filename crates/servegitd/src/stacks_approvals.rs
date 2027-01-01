@@ -179,6 +179,13 @@ impl AppState {
             .await
             .unwrap_or(false)
             {
+                // The child may hold a newer commit of the parent that never was a head by itself.
+                let shared = git::merge_base(&repo_path, &parent_head, child_head_oid, self.config.git_timeout_secs).await?;
+                if let Some(shared) = shared {
+                    if git::is_ancestor(&repo_path, hist_oid, &shared, self.config.git_timeout_secs).await? {
+                        return Ok(Some(shared));
+                    }
+                }
                 return Ok(Some(hist_oid.clone()));
             }
         }
@@ -191,6 +198,44 @@ impl AppState {
             self.config.git_timeout_secs,
         )
         .await
+    }
+
+    /// Moves the base of an open stacked pull request up to the newest commit of its parent that its head contains:
+    /// a head pushed before the server knew the parent's has an older one. Never down: commits that a parent has
+    /// dropped since would then land with the child, approved by nobody.
+    pub(crate) async fn advance_stack_base_locked(&self, repo: &Repo, pr_number: i64) -> AppResult<()> {
+        let pr = self.get_pr_row(repo.id, pr_number)?;
+        let (PrState::Open, Some(parent_num), Some(old)) = (pr.state, pr.depends_on_pr, pr.parent_base_oid.as_deref()) else {
+            return Ok(());
+        };
+        let parent = self.get_pr_row(repo.id, parent_num)?;
+        let Some(new) = self.find_parent_base_oid(repo, parent.id, &pr.head_oid).await? else { return Ok(()) };
+        let repo_path = self.repo_path(&repo.org, &repo.name);
+        if new == old || !git::is_ancestor(&repo_path, old, &new, self.config.git_timeout_secs).await? {
+            return Ok(());
+        }
+        self.db.with_immediate_tx(|tx| {
+            tx.execute("UPDATE pull_requests SET parent_base_oid = ?1, updated_at = ?2 WHERE id = ?3", params![new, now_ms(), pr.id])?;
+            insert_event_tx(tx, Some(repo.id), None, "pr.updated", "pull_request", &pr.number.to_string(),
+                &json!({ "number": pr.number, "old_head_oid": pr.head_oid, "head_oid": pr.head_oid, "parent_base_oid": new }))?;
+            Ok(())
+        })?;
+        self.take_out_locked(repo, pr.number, "parent_base_updated", false)
+    }
+
+    /// The heads of `parents` have moved: the bases of their open children may be older than what these now show.
+    pub(crate) async fn advance_children_locked(&self, repo: &Repo, parents: &[i64]) -> AppResult<()> {
+        if parents.is_empty() {
+            return Ok(());
+        }
+        for child in self.list_prs(repo.id, Some(PrState::Open), None, None)? {
+            if child.depends_on_pr.is_some_and(|p| parents.contains(&p)) {
+                if let Err(e) = self.advance_stack_base_locked(repo, child.number).await {
+                    tracing::warn!(pr = child.number, "stack base not advanced: {e}");
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Compute effective changed files for a PR:
@@ -258,6 +303,7 @@ impl AppState {
         req: ApprovePrRequest,
     ) -> AppResult<PrApproval> {
         let _guard = self.coordinator.lock_repo(repo.id).await;
+        self.advance_stack_base_locked(repo, pr_number).await?;
         let pr = self.get_pr_row(repo.id, pr_number)?;
         if pr.state != PrState::Open {
             return Err(AppError::conflict(format!(

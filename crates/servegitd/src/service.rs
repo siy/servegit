@@ -1045,6 +1045,7 @@ impl AppState {
                 tracing::warn!(pr = number, "reopen approval re-evaluation failed: {e}");
                 self.cancel_all_pr_approvals_fail_closed(repo, number, "reopen_verification_error");
             }
+            self.advance_children_locked(repo, &[number]).await?;
         }
 
         if new_state == PrState::Open {
@@ -1080,7 +1081,9 @@ impl AppState {
         repo: &Repo,
         actor_id: Option<i64>,
     ) -> AppResult<usize> {
-        let open_prs = self.list_prs(repo.id, Some(PrState::Open), None, None)?;
+        let mut open_prs = self.list_prs(repo.id, Some(PrState::Open), None, None)?;
+        // A parent is older than its children: with its new head stored first, a child of the same push sees it.
+        open_prs.sort_by_key(|pr| pr.number);
         if open_prs.is_empty() {
             return Ok(0);
         }
@@ -1097,6 +1100,7 @@ impl AppState {
                 .collect();
 
         let mut synced = 0usize;
+        let mut moved = Vec::new();
         for pr in open_prs {
             let branch_ref = format!("refs/heads/{}", pr.head_branch);
             let pr_ref = format!("refs/pull/{}/head", pr.number);
@@ -1199,8 +1203,11 @@ impl AppState {
                     self.cancel_all_pr_approvals_fail_closed(repo, pr.number, "reevaluation_error");
                 }
                 synced += 1;
+                moved.push(pr.number);
             }
         }
+        // Only now: a child pushed together with its parent may have been looked at first.
+        self.advance_children_locked(repo, &moved).await?;
 
         if synced > 0 {
             self.notify_events();

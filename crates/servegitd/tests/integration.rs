@@ -2577,3 +2577,123 @@ async fn a_queue_without_a_stage_is_refused() {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }
+
+/// A parent PR on `a` and its child on `b`, both known to the server; `main` moved since, the parent merged it and
+/// resolved the conflict, and the child took that over. Nothing of the last part is pushed yet.
+struct Stack {
+    h: TestHarness,
+    repo: Repo,
+    reviewer: String,
+    work: TempDir,
+    a1: String,
+    a2: String,
+}
+
+impl Stack {
+    async fn start() -> Self {
+        let h = TestHarness::start().await;
+        let author = h.create_principal_with_token("author", PrincipalKind::Agent, vec![TokenScope::RepoWrite]).await;
+        let reviewer = h.create_principal_with_token("reviewer", PrincipalKind::User, vec![TokenScope::RepoWrite]).await;
+        let repo = h.create_repo("stack", None).await;
+        h.add_member("stack", "author", RepoRole::Write).await;
+        h.add_member("stack", "reviewer", RepoRole::Write).await;
+        let work = TempDir::new().unwrap();
+        let mut s = Self { h, repo, reviewer, work, a1: String::new(), a2: String::new() };
+        s.git(&["init", "-q", "-b", "main"]);
+        s.commit("f", "one\ntwo\nthree\n");
+        s.git(&["checkout", "-q", "-b", "a"]);
+        s.a1 = s.commit("f", "a\ntwo\nthree\n");
+        s.git(&["checkout", "-q", "-b", "b"]);
+        s.commit("g", "child\n");
+        s.push(&["main", "a", "b"]).await;
+        for (branch, parent) in [("a", None), ("b", Some(1))] {
+            let pr = json!({ "title": branch, "head_branch": branch, "base_branch": "main", "depends_on_pr": parent });
+            s.h.ok("POST", "repos/default/stack/pulls", &author, pr).await;
+        }
+        s.git(&["checkout", "-q", "main"]);
+        s.commit("f", "main\ntwo\nthree\n");
+        s.push(&["main"]).await;
+        s.git(&["checkout", "-q", "a"]);
+        assert!(!git_in(s.work.path(), &["merge", "-q", "main"], None).status.success());
+        s.a2 = s.commit("f", "both\ntwo\nthree\n");
+        s.git(&["checkout", "-q", "b"]);
+        s.git(&["merge", "-q", "--no-edit", "a"]);
+        s
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let out = git_in(self.work.path(), args, None);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn commit(&self, file: &str, content: &str) -> String {
+        std::fs::write(self.work.path().join(file), content).unwrap();
+        self.git(&["add", file]);
+        self.git(&["commit", "-q", "-m", file]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+
+    /// One push of all these branches, and the pass that follows it.
+    async fn push(&self, branches: &[&str]) {
+        let bare = self.h.server.state.repo_path("default", "stack");
+        self.git(&[&["push", "-q", "--force", bare.to_str().unwrap()], branches].concat());
+        self.h.server.state.reconcile_repo_prs(&self.repo, None).await.unwrap();
+    }
+
+    async fn child_base(&self) -> String {
+        let pr = self.h.ok("GET", "repos/default/stack/pulls/2", &self.reviewer, json!({})).await;
+        pr["parent_base_oid"].as_str().unwrap().to_string()
+    }
+
+    async fn approve_child(&self) {
+        self.h.ok("POST", "repos/default/stack/pulls/2/approve", &self.reviewer, json!({})).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_pushed_before_its_parent_gets_the_new_base_with_the_parents_push() {
+    let s = Stack::start().await;
+    s.push(&["b"]).await;
+    assert_eq!(s.child_base().await, s.a1);
+    s.push(&["a"]).await;
+    assert_eq!(s.child_base().await, s.a2);
+    s.approve_child().await;
+
+    // Back is another matter: what the parent drops is not silently the parent's no more.
+    s.push(&[&format!("{}:a", s.a1)]).await;
+    assert_eq!(s.child_base().await, s.a2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_and_its_parent_pushed_together_can_be_approved() {
+    let s = Stack::start().await;
+    s.push(&["a", "b"]).await;
+    assert_eq!(s.child_base().await, s.a2);
+    s.approve_child().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approval_brings_an_old_stack_base_up_to_date() {
+    let s = Stack::start().await;
+    s.push(&["a", "b"]).await;
+    // As an older server left it.
+    let db = rusqlite::Connection::open(s.h._tmp.path().join("data/servegit.db")).unwrap();
+    assert_eq!(db.execute("UPDATE pull_requests SET parent_base_oid = ?1 WHERE number = 2", [&s.a1]).unwrap(), 1);
+    s.approve_child().await;
+    assert_eq!(s.child_base().await, s.a2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parent_commit_that_never_was_a_head_counts_as_the_parents() {
+    let s = Stack::start().await;
+    s.push(&["a", "b"]).await;
+    s.git(&["checkout", "-q", "a"]);
+    let middle = s.commit("h", "middle\n");
+    s.commit("i", "last\n");
+    s.git(&["checkout", "-q", "b"]);
+    s.git(&["merge", "-q", "--no-edit", &middle]);
+    s.push(&["b"]).await;
+    s.push(&["a"]).await;
+    assert_eq!(s.child_base().await, middle);
+}
