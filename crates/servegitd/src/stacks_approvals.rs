@@ -552,6 +552,8 @@ impl AppState {
                 cancel_reason: None,
                 created_at: now,
                 updated_at: now,
+                hand_edited_paths: Vec::new(),
+                not_counting_for: Vec::new(),
             })
         })?;
 
@@ -616,6 +618,7 @@ impl AppState {
         .await?
         .unwrap_or_else(|| pr.base_oid.clone());
 
+        let limit = repo.config.changed_files_limit as usize;
         let actual_head_tree =
             merge::rev_tree(&repo_path, effective_head, self.config.git_timeout_secs).await?;
 
@@ -636,7 +639,7 @@ impl AppState {
         for (app_id, approver_id, approver_name, orig_base_oid, orig_base_tree_oid, orig_head_oid, verified_head_oid) in
             valid_approvals
         {
-            if verified_head_oid == effective_head {
+            if verified_head_oid.strip_prefix(HAND).unwrap_or(&verified_head_oid) == effective_head {
                 continue;
             }
             // Empty since it was put on another PR or taken off one (`update_pr`).
@@ -713,8 +716,9 @@ impl AppState {
                 }
             };
 
-            let (carried, reason, delta_diff) = match trusted_new_base_tree {
-                Err(why) => (false, Some(why), None),
+            // `hand_edited`: nothing when the approval ends, else the files changed by hand, none for a clean carry-over.
+            let (hand_edited, reason, delta_diff) = match trusted_new_base_tree {
+                Err(why) => (None, Some(why), None),
                 Ok(new_base_tree) => {
                     // Always compare against ORIGINAL approval (orig_base_tree_oid, orig_head_oid)!
                     match merge::merge_tree_3way(
@@ -744,9 +748,9 @@ impl AppState {
                                 !matches!(back, MergeOutcome::Clean { tree_oid } if tree_oid == approved)
                             };
                             if smaller {
-                                (false, Some("the pull request's own change is another one on its new base".into()), None)
+                                (None, Some("the pull request's own change is another one on its new base".into()), None)
                             } else {
-                                (true, None, None)
+                                (Some(Vec::new()), None, None)
                             }
                         }
                         MergeOutcome::Clean { tree_oid: expected } => {
@@ -759,8 +763,13 @@ impl AppState {
                             )
                             .await
                             .ok();
+                            let edited = merge::edited_paths(&repo_path, &expected, &actual_head_tree, limit, self.config.git_timeout_secs)
+                                .await
+                                .ok()
+                                .flatten()
+                                .filter(|paths| !paths.is_empty());
                             (
-                                false,
+                                edited,
                                 Some("content changed relative to original approved patch".into()),
                                 diff,
                             )
@@ -776,6 +785,7 @@ impl AppState {
                             )
                             .await
                             .ok();
+                            let mut edited = None;
                             let delta = if let Some(out) = raw_conflict {
                                 let end = out
                                     .stdout
@@ -785,6 +795,7 @@ impl AppState {
                                 let conflict_tree =
                                     String::from_utf8_lossy(&out.stdout[..end]).trim().to_string();
                                 if validate_oid(&conflict_tree).is_ok() {
+                                    edited = self.edited_after_conflict(&repo_path, &conflict_tree, &actual_head_tree, &files, limit).await;
                                     merge::diff_trees_text(
                                         &repo_path,
                                         &conflict_tree,
@@ -801,7 +812,7 @@ impl AppState {
                                 None
                             };
                             (
-                                false,
+                                edited,
                                 Some(format!(
                                     "manual conflict resolution required re-review (files: {:?})",
                                     files
@@ -813,7 +824,20 @@ impl AppState {
                 }
             };
 
-            if !carried {
+            // On another base an approval is kept only without edits: the test for a smaller change cannot be made over them.
+            let mut hand_edited = hand_edited.filter(|paths| !moved || paths.is_empty());
+            let mut not_counting_for = Vec::new();
+            if let Some(paths) = hand_edited.as_ref().filter(|paths| !paths.is_empty()) {
+                let changed = &self.pr_facts(repo, &pr).await?.changed;
+                let (counting, not): (Vec<_>, Vec<_>) = (repo.config.approval_rules.iter())
+                    .filter(|rule| applies(rule, changed))
+                    .partition(|rule| rule.counts(&approver_name, paths));
+                not_counting_for = not.iter().map(|rule| rule.path_glob.clone()).collect();
+                if counting.is_empty() {
+                    hand_edited = None;
+                }
+            }
+            if hand_edited.is_none() {
                 any_cancelled = true;
             }
             if delta_diff.is_some() && captured_resolution_diff.is_none() {
@@ -822,24 +846,40 @@ impl AppState {
 
             let now = now_ms();
             self.db.with_immediate_tx(|tx| {
-                if carried {
+                if let Some(paths) = &hand_edited {
+                    // The mark keeps an older server, which knows nothing of rules here, from counting the approval: to it
+                    // this is another head.
+                    let (verified, stored) = if paths.is_empty() {
+                        (effective_head.to_string(), None)
+                    } else {
+                        (format!("{HAND}{effective_head}"), Some(json!(paths).to_string()))
+                    };
                     tx.execute(
                         "UPDATE pr_approvals
-                         SET state = 'carried_over', verified_head_oid = ?1, updated_at = ?2
+                         SET state = 'carried_over', verified_head_oid = ?1, updated_at = ?2, hand_edits_json = ?4
                          WHERE id = ?3",
-                        params![effective_head, now, app_id],
+                        params![verified, now, app_id, stored],
                     )?;
+                    let mut told = json!({
+                        "number": pr_number,
+                        "approver": approver_name,
+                        "orig_head_oid": orig_head_oid,
+                        "verified_head_oid": effective_head,
+                    });
+                    if !paths.is_empty() {
+                        told["hand_edited_paths"] = json!(paths);
+                        told["not_counting_for"] = json!(not_counting_for);
+                        if !not_counting_for.is_empty() {
+                            told["action_required_by"] = json!("reviewer");
+                        }
+                    }
                     insert_audit_tx(
                         tx,
                         Some(approver_id),
                         "pr.approval_carried_over",
                         "pull_request",
                         &format!("{}/{}#{}", repo.org, repo.name, pr_number),
-                        &json!({
-                            "pr_number": pr_number,
-                            "orig_head_oid": orig_head_oid,
-                            "verified_head_oid": effective_head,
-                        }),
+                        &told,
                     )?;
                     insert_event_tx(
                         tx,
@@ -848,12 +888,7 @@ impl AppState {
                         "approval.carried_over",
                         "pull_request",
                         &pr_number.to_string(),
-                        &json!({
-                            "number": pr_number,
-                            "approver": approver_name,
-                            "orig_head_oid": orig_head_oid,
-                            "verified_head_oid": effective_head,
-                        }),
+                        &told,
                     )?;
                 } else {
                     let why = reason
@@ -910,7 +945,9 @@ impl AppState {
             // Clear stale resolution diff when all approvals carry over cleanly!
             self.db.with_immediate_tx(|tx| {
                 tx.execute(
-                    "UPDATE pull_requests SET resolution_diff = NULL WHERE id = ?1",
+                    "UPDATE pull_requests SET resolution_diff = NULL WHERE id = ?1
+                     AND NOT EXISTS (SELECT 1 FROM pr_approvals WHERE pr_id = ?1 AND state = 'carried_over'
+                                     AND verified_head_oid LIKE 'hand:%')",
                     params![pr.id],
                 )?;
                 Ok(())
@@ -921,6 +958,29 @@ impl AppState {
             self.notify_events();
         }
         Ok(())
+    }
+
+    /// What was changed by hand in the resolution of a conflict: what differs from the merge with its marks, and every file in
+    /// conflict, also one left as git put it, for nobody has seen that. `None` when this cannot be told.
+    async fn edited_after_conflict(
+        &self,
+        repo_path: &std::path::Path,
+        conflict_tree: &str,
+        head_tree: &str,
+        conflicted: &[String],
+        limit: usize,
+    ) -> Option<Vec<String>> {
+        let timeout = self.config.git_timeout_secs;
+        // A name that is not UTF-8 arrives with this character in it.
+        if conflicted.is_empty() || conflicted.iter().any(|p| p.contains('\u{FFFD}')) {
+            return None;
+        }
+        if !merge::only_files(repo_path, head_tree, conflicted, timeout).await.ok()? {
+            return None;
+        }
+        let mut paths: BTreeSet<String> = merge::edited_paths(repo_path, conflict_tree, head_tree, limit, timeout).await.ok()??.into_iter().collect();
+        paths.extend(conflicted.iter().cloned());
+        (paths.len() <= limit).then(|| paths.into_iter().collect())
     }
 
     async fn is_commit_fully_approved_on_pr(
@@ -964,7 +1024,7 @@ impl AppState {
             let mut stmt = conn.prepare(
                 "SELECT DISTINCT p.repo_id, p.number FROM pull_requests p JOIN pr_approvals a ON a.pr_id = p.id
                  WHERE p.state = 'open' AND a.state IN ('active', 'carried_over')
-                   AND a.verified_head_oid != COALESCE(p.restacked_oid, p.head_oid)",
+                   AND a.verified_head_oid NOT IN (COALESCE(p.restacked_oid, p.head_oid), 'hand:' || COALESCE(p.restacked_oid, p.head_oid))",
             )?;
             Ok(stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?)
         })?;
@@ -996,11 +1056,11 @@ impl AppState {
     ) -> AppResult<ApprovalStatus> {
         let pr = self.get_pr_row(repo.id, pr_number)?;
         let effective_head = pr.restacked_oid.as_deref().unwrap_or(&pr.head_oid);
-        let approvals: Vec<PrApproval> = self.db.with_conn(|conn| {
+        let mut approvals: Vec<PrApproval> = self.db.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT a.id, p.name, a.orig_base_oid, a.orig_base_tree_oid,
                         a.orig_head_oid, a.orig_head_tree_oid, a.verified_head_oid,
-                        a.state, a.cancel_reason, a.created_at, a.updated_at
+                        a.state, a.cancel_reason, a.created_at, a.updated_at, a.hand_edits_json
                  FROM pr_approvals a
                  JOIN principals p ON p.id = a.approver_id
                  WHERE a.pr_id = ?1
@@ -1008,6 +1068,16 @@ impl AppState {
             )?;
             let rows = stmt.query_map(params![pr.id], |r| {
                 let st_s: String = r.get(7)?;
+                let mut verified_head_oid: String = r.get(6)?;
+                let mut hand_edited_paths = Vec::new();
+                if let Some(head) = verified_head_oid.strip_prefix(HAND) {
+                    let stored: Option<String> = r.get(11)?;
+                    match stored.and_then(|s| serde_json::from_str(&s).ok()) {
+                        Some(paths) => (hand_edited_paths, verified_head_oid) = (paths, head.to_string()),
+                        // Which files, is not known: the approval is of no head.
+                        None => verified_head_oid = String::new(),
+                    }
+                }
                 Ok(PrApproval {
                     id: r.get(0)?,
                     pr_number,
@@ -1016,7 +1086,9 @@ impl AppState {
                     orig_base_tree_oid: r.get(3)?,
                     orig_head_oid: r.get(4)?,
                     orig_head_tree_oid: r.get(5)?,
-                    verified_head_oid: r.get(6)?,
+                    verified_head_oid,
+                    hand_edited_paths,
+                    not_counting_for: Vec::new(),
                     state: ApprovalState::parse(&st_s).unwrap_or(ApprovalState::Cancelled),
                     cancel_reason: r.get(8)?,
                     created_at: r.get(9)?,
@@ -1032,7 +1104,15 @@ impl AppState {
 
         let facts = self.pr_facts(repo, &pr).await?;
         let pushers = self.pushers_of(repo.id, &facts.commits)?;
-        let mut valid_approvers = BTreeSet::new();
+        let changed = &facts.changed;
+        let applying: Vec<_> = repo.config.approval_rules.iter().filter(|rule| applies(rule, changed)).collect();
+        for a in approvals.iter_mut().filter(|a| a.state.is_valid()) {
+            a.not_counting_for = (applying.iter())
+                .filter(|rule| !rule.counts(&a.approver, &a.hand_edited_paths))
+                .map(|rule| rule.path_glob.clone())
+                .collect();
+        }
+        let mut current = Vec::new();
         for a in &approvals {
             if a.state.is_valid()
                 && a.approver != pr.author
@@ -1040,11 +1120,14 @@ impl AppState {
                 && a.verified_head_oid == effective_head
                 && self.may_approve(repo.id, &a.approver)?
             {
-                valid_approvers.insert(a.approver.clone());
+                current.push(a);
             }
         }
+        let valid_approvers: BTreeSet<String> = (current.iter())
+            .filter(|a| a.hand_edited_paths.is_empty() || applying.iter().any(|rule| rule.counts(&a.approver, &a.hand_edited_paths)))
+            .map(|a| a.approver.clone())
+            .collect();
 
-        let changed = &facts.changed;
         let mut missing_rules = Vec::new();
 
         // A file no rule speaks of may be approved by nobody; with no rules at all that is every PR. One approval is the least.
@@ -1066,23 +1149,16 @@ impl AppState {
             missing_rules.push(least("**".into()));
         }
 
-        for rule in &repo.config.approval_rules {
-            let rule_applies = changed.truncated
-                || changed.files.iter().any(|f| {
-                    glob_match(&rule.path_glob, &f.path)
-                        || f.old_path
-                            .as_deref()
-                            .map(|op| glob_match(&rule.path_glob, op))
-                            .unwrap_or(false)
-                });
-            if !rule_applies {
-                continue;
-            }
-            let have = valid_approvers.len() as u32;
+        for rule in &applying {
+            let counting: BTreeSet<&String> = (current.iter())
+                .filter(|a| rule.counts(&a.approver, &a.hand_edited_paths))
+                .map(|a| &a.approver)
+                .collect();
+            let have = counting.len() as u32;
             let missing_named: Vec<String> = rule
                 .required_approvers
                 .iter()
-                .filter(|req| !valid_approvers.contains(*req))
+                .filter(|req| !counting.contains(req))
                 .cloned()
                 .collect();
             if have < rule.required_count || !missing_named.is_empty() {
@@ -1230,6 +1306,17 @@ impl AppState {
         self.notify_events();
         Ok(())
     }
+}
+
+/// Before the head in `verified_head_oid` of an approval which was kept although files were edited by hand.
+const HAND: &str = "hand:";
+
+/// Does the rule speak of a file of this list? A list that was cut off may hide one for every rule.
+fn applies(rule: &PathApprovalRule, changed: &ChangedFilesSummary) -> bool {
+    changed.truncated
+        || changed.files.iter().any(|f| {
+            glob_match(&rule.path_glob, &f.path) || f.old_path.as_deref().is_some_and(|op| glob_match(&rule.path_glob, op))
+        })
 }
 
 fn cancel_approvals_tx(tx: &Transaction<'_>, pr_id: i64, reason: &str) -> AppResult<()> {

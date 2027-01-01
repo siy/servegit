@@ -354,6 +354,7 @@ impl Db {
         add_column(&conn, "queue_batches", "tree_oid", "TEXT")?;
         add_column(&conn, "issues", "claim_tell_at", "INTEGER")?;
         add_column(&conn, "jobs", "runner_faults", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column(&conn, "pr_approvals", "hand_edits_json", "TEXT")?;
         forget_kept_tokens(&conn)?;
 
         let now = now_ms();

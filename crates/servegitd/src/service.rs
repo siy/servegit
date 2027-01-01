@@ -2797,6 +2797,9 @@ fn validate_repo_config(cfg: &RepoConfig) -> AppResult<()> {
         if r.path_glob.trim().is_empty() || r.path_glob.len() > 256 {
             return Err(AppError::invalid("approval_rule path_glob must be 1..=256 chars"));
         }
+        if r.hand_edits_allowed.len() > 32 || r.hand_edits_allowed.iter().any(|g| g.trim().is_empty() || g.len() > 256) {
+            return Err(AppError::invalid("approval_rule hand_edits_allowed must be at most 32 globs of 1..=256 chars"));
+        }
     }
     for d in &cfg.merge_drivers {
         if d.path_glob.trim().is_empty() || d.path_glob.len() > 256 {

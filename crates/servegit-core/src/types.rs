@@ -262,6 +262,21 @@ pub struct PathApprovalRule {
     pub required_count: u32,
     #[serde(default)]
     pub required_approvers: Vec<String>,
+    /// Files whose edit by hand does not end an approval for this rule. Empty: every such edit ends it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hand_edits_allowed: Vec<String>,
+}
+
+impl PathApprovalRule {
+    /// Does an approval of `approver` still count for this rule after `hand_edited` was changed?
+    pub fn counts(&self, approver: &str, hand_edited: &[String]) -> bool {
+        // Where the named ones fill the number, the approval of somebody else says nothing.
+        let asked = self.required_approvers.is_empty()
+            || self.required_approvers.iter().any(|a| a == approver)
+            || self.required_count as usize > self.required_approvers.len();
+        hand_edited.is_empty()
+            || (asked && hand_edited.iter().all(|p| self.hand_edits_allowed.iter().any(|g| glob_match(g, p))))
+    }
 }
 
 fn default_required_approvals() -> u32 {
@@ -683,6 +698,12 @@ pub struct PrApproval {
     pub cancel_reason: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Files which differ from what this approval would give on the present base.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hand_edited_paths: Vec<String>,
+    /// The rules, by their `path_glob`, for which the approval no longer counts because of these files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_counting_for: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

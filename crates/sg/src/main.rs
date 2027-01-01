@@ -1479,13 +1479,21 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                         )
                         .await?;
                     print_output(cli.json, &status, || {
-                        format!(
+                        let mut text = format!(
                             "PR #{} satisfied={} approvers={:?} missing_rules={}",
                             status.pr_number,
                             status.satisfied,
                             status.valid_approvers,
                             status.missing_rules.len()
-                        )
+                        );
+                        for a in status.approvals.iter().filter(|a| a.state.is_valid() && !a.not_counting_for.is_empty()) {
+                            text.push_str(&format!(
+                                "\n{}'s approval no longer counts for {}: files were edited by hand since",
+                                a.approver,
+                                a.not_counting_for.join(", ")
+                            ));
+                        }
+                        text
                     });
                 }
                 PrCmd::ResolutionDiff { number } => {

@@ -177,6 +177,49 @@ pub async fn compute_stack_virtual_base_tree(
     }
 }
 
+/// The paths whose entry differs between two trees, both names of a moved file among them. `None`, which ends an approval: the
+/// list is longer than `limit`, a name is not UTF-8, or an entry is a symlink, a submodule or changed its mode.
+pub async fn edited_paths(repo_path: &Path, a: &str, b: &str, limit: usize, timeout_secs: u64) -> AppResult<Option<Vec<String>>> {
+    validate_oid(a).map_err(AppError::invalid)?;
+    validate_oid(b).map_err(AppError::invalid)?;
+    let args = ["diff-tree", "-r", "-z", "--no-renames", "--ignore-submodules=none", a, b];
+    let out = run_git_output(Some(repo_path), &args, None, timeout_secs).await?;
+    if !out.status.success() {
+        return Err(AppError::git(format!("git diff-tree failed: {}", String::from_utf8_lossy(&out.stderr).trim())));
+    }
+    let mut paths = Vec::new();
+    let mut tokens = out.stdout.split(|&c| c == 0).filter(|t| !t.is_empty());
+    while let Some(meta) = tokens.next() {
+        let meta = String::from_utf8_lossy(meta);
+        let mut fields = meta.trim_start_matches(':').split(' ');
+        let (Some(old), Some(new)) = (fields.next(), fields.next()) else { return Ok(None) };
+        let file = |m: &str| m == "100644" || m == "100755";
+        let plain = match (old, new) {
+            ("000000", new) => new == "100644",
+            (old, "000000") => file(old),
+            (old, new) => file(old) && old == new,
+        };
+        let Some(Ok(path)) = tokens.next().map(std::str::from_utf8) else { return Ok(None) };
+        if !plain || paths.len() >= limit {
+            return Ok(None);
+        }
+        paths.push(path.to_string());
+    }
+    Ok(Some(paths))
+}
+
+/// Are all of these paths in `tree` files or nothing?
+pub async fn only_files(repo_path: &Path, tree: &str, paths: &[String], timeout_secs: u64) -> AppResult<bool> {
+    validate_oid(tree).map_err(AppError::invalid)?;
+    let mut args = vec!["--literal-pathspecs", "ls-tree", "-z", tree, "--"];
+    args.extend(paths.iter().map(String::as_str));
+    let out = run_git_output(Some(repo_path), &args, None, timeout_secs).await?;
+    if !out.status.success() {
+        return Err(AppError::git(format!("git ls-tree failed: {}", String::from_utf8_lossy(&out.stderr).trim())));
+    }
+    Ok(out.stdout.split(|&c| c == 0).filter(|t| !t.is_empty()).all(|t| t.starts_with(b"100644 ") || t.starts_with(b"100755 ")))
+}
+
 /// Compute unified diff between two tree/commit OIDs (capped at `max_bytes`).
 pub async fn diff_trees_text(
     repo_path: &Path,

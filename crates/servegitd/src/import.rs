@@ -50,7 +50,7 @@ impl AppState {
         }
         std::fs::write(&importing, "")?;
         if let Some(required_count) = approvals {
-            let rule = PathApprovalRule { path_glob: "**".into(), required_count, required_approvers: Vec::new() };
+            let rule = PathApprovalRule { path_glob: "**".into(), required_count, required_approvers: Vec::new(), hand_edits_allowed: Vec::new() };
             let config = RepoConfig { approval_rules: vec![rule], ..repo.config.clone() };
             repo = self.update_repo_config(admin, &repo, config)?;
         }
