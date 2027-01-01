@@ -50,10 +50,8 @@ jobs:
       - name: Run the tests that need root
         if: runner.os == 'Linux'
         env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
-          # Built above: under sudo there is no rustc on the path to build it with.
-          SERVEGIT_TEST_SG: ${{ github.workspace }}/target/debug/sg
-          SERVEGIT_SMALL_DISK: /small
+          # `env` names the variables, because not every sudo knows -E. `sg` is built above: under sudo there is no rustc on the path.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo env SERVEGIT_TEST_SG=${{ github.workspace }}/target/debug/sg SERVEGIT_SMALL_DISK=/small
         run: |
           sudo mkdir /small
           sudo mount -t tmpfs -o size=300m,mode=1777 tmpfs /small
