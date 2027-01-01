@@ -2,6 +2,16 @@
 
 ## Next
 
+- **`sg status`.** What is stuck in a repository and who has to act, then what is being built and what has landed, in one
+  call. `sg status --check` says only the first and ends with 1 if something needs somebody. The server has one read call
+  for it, `GET /api/v1/repos/{org}/{repo}/status`.
+- **An approval can stay for a rule after an edit by hand.** A rule may name such files in `hand_edits_allowed`, none by
+  default: if every file edited since the approval is one of them, the approval still counts for that rule, and for no
+  other. The first start adds one column to the database. A server of before does not count a kept approval and cancels it at
+  its next start, and it drops the setting when the configuration is changed through it.
+- **A `*` in a file name led past a rule, in every release so far.** A file `src/*evil.rs` was not matched by a rule for
+  `src/*`, so only the other rules which cover it, such as `**`, were asked for. Fixed. Look for such names in your
+  repositories: `git log --all -m --name-only --format= | grep '\*' | sort -u`.
 - **A runner that is not let in** asks again after `--ask-again SECONDS`, 60 as before.
 - **Pause a builder.** `sg server pause <host>` gives the machine no new build, its running ones end with their verdict,
   and `sg server resume <host>` takes it back. The server keeps it, so it holds over a restart and for a machine that does
