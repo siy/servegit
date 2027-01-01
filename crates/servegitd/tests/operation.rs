@@ -26,9 +26,17 @@ struct Site {
     worker: String,
 }
 
+/// Each port once: the system gives one that nobody holds again, also to a test whose neighbour is about to start its server.
 fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
+    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    loop {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut given = GIVEN.lock().unwrap();
+        if !given.contains(&port) {
+            given.push(port);
+            return port;
+        }
+    }
 }
 
 /// Below 1024 for root, because the runner sends no token of builds under another user to a port that such a user could take.
@@ -132,9 +140,10 @@ impl Site {
             .unwrap()
     }
 
-    /// Both ports answer, and the one for HTTP knows the token: a server of another test that got the same port does not.
-    async fn wait_until_up(&self) {
+    /// Both ports answer, and the one for HTTP knows the token, which the server of another test does not.
+    async fn wait_until_up(&mut self) {
         for _ in 0..100 {
+            assert!(self.daemon.try_wait().unwrap().is_none(), "the server has ended");
             let me = reqwest::Client::new().get(format!("{}/principals/me", self.http)).bearer_auth(&self.token).send().await;
             if me.is_ok_and(|answer| answer.status().is_success())
                 && tokio::net::TcpStream::connect(("127.0.0.1", self.ssh_port)).await.is_ok()
@@ -1661,7 +1670,7 @@ impl Site {
         let (dir, http_port, ssh_port) = self.restored_from(archive);
         let mut file = std::fs::File::options().append(true).open(dir.path().join("servegit.toml")).unwrap();
         std::io::Write::write_all(&mut file, config.as_bytes()).unwrap();
-        let site = Site {
+        let mut site = Site {
             daemon: Self::spawn(dir.path()),
             http: format!("http://127.0.0.1:{http_port}/api/v1"),
             ssh_port,
@@ -2087,9 +2096,9 @@ async fn a_server_from_a_backup_leaves_a_newer_mirror_alone_until_an_admin_says_
 async fn a_call_cut_off_by_a_kill_is_not_done_again_under_its_key() {
     let mut site = Site::start("").await;
     ok(site.push("HEAD:refs/heads/topic"));
-    let http = site.http.clone();
+    let (http, token) = (site.http.clone(), site.token.clone());
     let post = |path: &str, key: &str, body: Value| {
-        let request = reqwest::Client::new().post(format!("{http}/repos/default/app/{path}")).bearer_auth(&site.token);
+        let request = reqwest::Client::new().post(format!("{http}/repos/default/app/{path}")).bearer_auth(&token);
         let request = request.header("Idempotency-Key", key).json(&body);
         async move {
             let resp = request.send().await?;
@@ -2199,21 +2208,24 @@ impl Site {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// How often each git command forced a file to the disk since the last call.
-    fn forced_to_disk(&self) -> std::collections::BTreeMap<String, u64> {
+    /// How often each git command forced a file to the disk after the first `seen` lines of the trace; `seen` moves to its end.
+    /// The trace stays, because a git that still runs writes on in it.
+    fn forced_to_disk(&self, seen: &mut usize) -> std::collections::BTreeMap<String, u64> {
         let trace = std::fs::read_to_string(self.path("trace")).unwrap();
-        std::fs::remove_file(self.path("trace")).unwrap();
         let (mut names, mut forced) = (std::collections::HashMap::new(), std::collections::BTreeMap::new());
-        for event in trace.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()) {
+        let whole = trace.split_inclusive('\n').filter(|line| line.ends_with('\n')).count();
+        for (i, line) in trace.lines().take(whole).enumerate() {
+            let event: Value = serde_json::from_str(line).unwrap();
             let process = event["sid"].as_str().unwrap().to_string();
             if event["event"] == "cmd_name" {
-                let name = event["name"].as_str().unwrap().to_string();
-                forced.entry(name.clone()).or_insert(0);
-                names.insert(process, name);
-            } else if event["category"] == "fsync" && event["name"] == "hardware-flush" {
-                *forced.get_mut(&names[&process]).unwrap() += event["count"].as_u64().unwrap();
+                names.insert(process.clone(), event["name"].as_str().unwrap().to_string());
+            }
+            let flushed = event["category"] == "fsync" && event["name"] == "hardware-flush";
+            if i >= *seen && (flushed || event["event"] == "cmd_name") {
+                *forced.entry(names[&process].clone()).or_insert(0) += if flushed { event["count"].as_u64().unwrap() } else { 0 };
             }
         }
+        *seen = whole;
         forced
     }
 
@@ -2234,6 +2246,7 @@ impl Site {
 async fn a_push_is_forced_to_the_disk_whatever_the_file_of_the_repository_says() {
     let site = Site::start("").await;
     site.trace_git();
+    let mut seen = 0;
     let plain = site.path("plain.git");
     ok(Command::new("git").args(["init", "-q", "--bare"]).arg(&plain).output().unwrap());
     ok(Command::new("git").arg("--git-dir").arg(&plain).args(["config", "core.fsync", "none"]).output().unwrap());
@@ -2245,10 +2258,10 @@ async fn a_push_is_forced_to_the_disk_whatever_the_file_of_the_repository_says()
             site.commit(&name);
             let refspec = format!("HEAD:refs/heads/{name}");
             ok(site.push(&refspec));
-            let forced = site.forced_to_disk();
+            let forced = site.forced_to_disk(&mut seen);
             // Some versions of git force a file of their own in each push, so the ref is what comes on top of that.
             ok(Command::new(site.path("bin/git")).arg("-C").arg(site.path("work")).args(["push", "-q"]).arg(&plain).arg(&refspec).output().unwrap());
-            let unforced = site.forced_to_disk();
+            let unforced = site.forced_to_disk(&mut seen);
             // A commit, its tree and its file, or a pack and its index.
             let files = if writer == "unpack-objects" { 3 } else { 2 };
             assert!(forced.get(writer) >= Some(&files), "{name}: {forced:?}");
@@ -2263,13 +2276,14 @@ async fn a_landing_is_forced_to_the_disk_whatever_the_file_of_the_repository_say
     let site = Site::start(QUICK).await;
     let reviewer = site.open_the_row().await;
     let _runner = site.runner("r1");
+    site.trace_git();
+    let mut seen = 0;
     for fsync in [None, Some("none")] {
         site.force_by_file(fsync);
         let name = fsync.unwrap_or("unset");
-        site.trace_git();
         let number = site.send_into_row(&reviewer, name).await;
         site.wait_until_merged(number).await;
-        let forced = site.forced_to_disk();
+        let forced = site.forced_to_disk(&mut seen);
         assert!(forced["commit-tree"] >= 1 && forced["update-ref"] >= 1, "{name}: {forced:?}");
     }
 }
