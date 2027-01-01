@@ -1753,6 +1753,7 @@ impl AppState {
         repo_id: i64,
         kind: Option<JobKind>,
         state: Option<JobState>,
+        commit: Option<&str>,
         limit: u32,
     ) -> AppResult<Vec<Job>> {
         let cap = limit.clamp(1, 200) as i64;
@@ -1770,12 +1771,13 @@ impl AppState {
                  WHERE j.repo_id = ?1
                    AND (?2 IS NULL OR j.kind = ?2)
                    AND (?3 IS NULL OR j.state = ?3)
+                   AND (?5 IS NULL OR substr(j.head_oid, 1, length(?5)) = ?5)
                  ORDER BY j.id DESC
                  LIMIT ?4",
             )?;
             let kind_s = kind.map(|k| k.as_str());
             let state_s = state.map(|s| s.as_str());
-            let rows = stmt.query_map(params![repo_id, kind_s, state_s, cap], row_to_job)?;
+            let rows = stmt.query_map(params![repo_id, kind_s, state_s, cap, commit], row_to_job)?;
             let mut out = Vec::new();
             for row in rows {
                 out.push(row?);

@@ -87,7 +87,7 @@ No call and no push moves a protected branch: only the merge queue does. The fir
 
 ### Trials & CI Worker Protocol
 - `POST /api/v1/repos/{org}/{repo}/trials` *(write)* — single (`commit_oid` + optional `expect_fail`) or multi-variant (`variants: [{ name, commit_oid, expect_fail }]`), `base_ref`, `profile`, `priority`, `supersede_key`, `meta`.
-- `GET  /api/v1/repos/{org}/{repo}/jobs?kind=&state=&limit=` *(read)*
+- `GET  /api/v1/repos/{org}/{repo}/jobs?kind=&state=&commit=&limit=` *(read)* — newest first. `commit`: only the builds of this commit, named by at least 8 of its characters; the limit counts those.
 - `GET  /api/v1/repos/{org}/{repo}/jobs/{id}` *(read)* — `"no_builder": true` while it is queued and no builder is there for it: none with a valid key for jobs of its kind in this repository has used that key for 10 minutes. The answer to a new trial has it too, the list has not. Left out otherwise. The key of an admin, which may claim everything, is not one of a builder.
 - `GET  /api/v1/repos/{org}/{repo}/jobs/{id}/log` *(read)* — what the runner sent, as text; `404` if there is none.
 - `POST /api/v1/repos/{org}/{repo}/jobs/{id}/cancel` *(requester or admin)*
@@ -163,7 +163,8 @@ sg flaky list
 
 sg trial create --commit <oid> [--base main] [--expect-fail <test>]... [--profile quick] [--priority 10] [--supersede-key <k>]
 sg trial create --variants-file variants.json [--profile quick]
-sg job list [--kind k] [--state s] [--limit 50] | view <id> | cancel <id> | wait <id> [--poll-secs 2]
+sg job list [--kind k] [--state s] [--limit 50] [--commit c] | view <id> | log <id> | cancel <id> | wait <id> [--poll-secs 2]
+sg job log --commit <at least 8 characters>      # of the newest build of the commit
 
 sg server add [<user>@]<host> --places <number> [--memory 90] [--for trials|queue] [--git ssh://git@host:2222 | --ssh <host>[:2222]] [--program <file>] [-- <command>...]
 sg server list | retire [<user>@]<host> [--now]

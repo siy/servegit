@@ -738,6 +738,8 @@ async fn create_trial(
 struct ListJobsQuery {
     kind: Option<String>,
     state: Option<String>,
+    /// The start of the commit that was built, at least 8 characters.
+    commit: Option<String>,
     limit: Option<u32>,
 }
 
@@ -763,7 +765,11 @@ async fn list_jobs(
         ),
         None => None,
     };
-    let jobs = state.list_jobs(repo.id, kind, st, q.limit.unwrap_or(50))?;
+    let commit = q.commit.map(|c| c.to_ascii_lowercase());
+    if commit.as_ref().is_some_and(|c| !(8..=64).contains(&c.len()) || !c.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err(AppError::invalid("a commit is named by at least 8 of its characters"));
+    }
+    let jobs = state.list_jobs(repo.id, kind, st, commit.as_deref(), q.limit.unwrap_or(50))?;
     Ok(Json(jobs))
 }
 

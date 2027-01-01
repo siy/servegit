@@ -464,7 +464,7 @@ async fn runner_reports_what_the_command_said() {
     assert_eq!(red_job["result"]["first_error"], "exit code 3");
     let id = red.rsplit('/').next().unwrap();
     let view = ok(site.sg(&site.token, &["-R", "default/app", "job", "view", id]));
-    assert!(view.contains("exit code 3") && view.contains(&format!("{red}/log")), "{view}");
+    assert!(view.contains("exit code 3") && view.contains(&format!("sg -R default/app job log {id}")), "{view}");
     assert!(view.contains("\n  | boom\n  | ==> exit code 3, after"), "{view}");
 
     let loud = "seq 100; printf 'a\\033]0;title\\007b\\n'; exit 3";
@@ -855,6 +855,82 @@ async fn a_build_finds_the_base_it_is_compared_with() {
     let job = site.trial("old", r#"[ "$(git merge-base HEAD $SERVEGIT_BASE)" != $SERVEGIT_BASE ] && git log -1 --format=%s $SERVEGIT_BASE"#, &[]).await;
     let end = site.verdict(&job).await;
     assert_eq!((&end["state"], end["base_oid"].as_str()), (&json!("passed"), Some(newer.trim())), "{end}");
+}
+
+/// Claims the next job and says that its commit passed, with `log` as its output.
+async fn build(site: &Site, log: &str) {
+    let claimed = site.call(Method::POST, "/jobs/claim", json!({"worker_id": "w"})).await;
+    let commit = claimed["job"]["head_oid"].as_str().unwrap();
+    let tree = ok(site.git(&["rev-parse", &format!("{commit}^{{tree}}")]));
+    let report = json!({
+        "worker_id": "w", "lease_token": claimed["lease_token"], "outcome": "completed", "log": log,
+        "variant_results": [{"index": 0, "commit_oid": commit, "tree_oid": tree.trim(), "test_runner_completed": true}],
+    });
+    site.call(Method::POST, &format!("/jobs/{}/report", claimed["job"]["id"]), report).await;
+}
+
+fn job_sg(site: &Site, args: &[&str]) -> (i32, String, String) {
+    let out = site.sg(&site.token, &[&["-R", "default/app", "job"][..], args].concat());
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    (out.status.code().unwrap(), text(&out.stdout), text(&out.stderr))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn job_log_gives_what_the_runner_sent_and_says_when_there_is_none() {
+    let site = Site::start("").await;
+    let job = site.trial("topic", "true", &[]).await;
+    let id = job.rsplit('/').next().unwrap();
+    let (code, out, err) = job_sg(&site, &["log", id]);
+    assert_eq!((code, out.as_str()), (0, format!("job #{id} has no log yet\n").as_str()), "{err}");
+
+    build(&site, "first\n\tsecond \u{1b}]0;title\u{7}\nlast").await;
+    let (code, out, err) = job_sg(&site, &["log", id]);
+    // The whole text, with nothing in it that a terminal would obey.
+    assert_eq!((code, out.as_str()), (0, "first\n\tsecond \u{fffd}]0;title\u{fffd}\nlast\n"), "{err}");
+    let json: Value = serde_json::from_str(&ok(site.sg(&site.token, &["--json", "-R", "default/app", "job", "log", id]))).unwrap();
+    assert_eq!(json["log"], "first\n\tsecond \u{1b}]0;title\u{7}\nlast", "{json}");
+
+    let (code, out, err) = job_sg(&site, &["log", "999"]);
+    assert_eq!((code, out.as_str()), (4, ""), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_builds_of_a_commit_are_found_however_many_came_after() {
+    let site = Site::start("").await;
+    let first = site.trial("first", "true", &[]).await;
+    let commit = site.call(Method::GET, &first, json!({})).await["head_oid"].as_str().unwrap().to_string();
+    build(&site, "the first build\n").await;
+    let again = site.call(Method::POST, "/repos/default/app/trials", json!({"commit_oid": commit})).await["id"].to_string();
+    assert_ne!(first.rsplit('/').next().unwrap(), again);
+    build(&site, "the second build\n").await;
+    let other = site.trial("other", "true", &[]).await;
+    build(&site, "another commit\n").await;
+
+    // The list is cut after the commit is picked, not before.
+    let short = &commit[..8];
+    let listed = site.call(Method::GET, &format!("/repos/default/app/jobs?commit={short}&limit=1"), json!({})).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed[0]["id"].to_string(), again, "{listed}");
+    let short_one = format!("/repos/default/app/jobs?commit={}", &commit[..7]);
+    assert_eq!(site.status_as(&site.token, Method::GET, &short_one, json!({})).await, 400);
+    let (code, out, err) = job_sg(&site, &["list", "--commit", &short.to_uppercase()]);
+    let ids: Vec<&str> = out.lines().map(|line| line.split(' ').next().unwrap()).collect();
+    assert_eq!((code, ids), (0, vec![format!("#{again}").as_str(), format!("#{}", first.rsplit('/').next().unwrap()).as_str()]), "{err}");
+    assert!(!out.contains(&format!("#{} ", other.rsplit('/').next().unwrap())), "{out}");
+
+    let (code, out, err) = job_sg(&site, &["log", "--commit", &commit]);
+    assert_eq!((code, out.as_str()), (0, "the second build\n"), "{err}");
+
+    // A commit of which nothing was built is not a commit of which the build has no log.
+    let (code, out, err) = job_sg(&site, &["log", "--commit", "0000000000"]);
+    assert!((code, out.as_str()) == (4, "") && err.contains("no build of commit 0000000000"), "{code} {out} {err}");
+    let (code, out, err) = job_sg(&site, &["list", "--commit", "0000000000"]);
+    assert_eq!((code, out.trim()), (0, ""), "{err}");
+
+    for wrong in [&["list", "--commit", &commit[..7]][..], &["log", "--commit", "not-a-commit"], &["log"], &["log", "1", "--commit", short]] {
+        let (code, out, err) = job_sg(&site, wrong);
+        assert_eq!((code, out.as_str()), (2, ""), "{wrong:?} {err}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

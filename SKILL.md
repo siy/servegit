@@ -74,6 +74,7 @@ It says nothing for a long time? [My PR does not move](docs/queue.md#why-a-queue
 
 ```sh
 sg job view 31                                  # why, and the last lines of the log; the number is in the line above
+sg job log 31                                   # the whole log; sg job log --commit <c> for the newest build of a commit
 sg job list --kind queue_stage --state failed   # if you have no number: the newest first; for a trial --kind trial
 ```
 

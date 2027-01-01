@@ -35,7 +35,7 @@ had to do anything for 1 and 3.
    `waiting_reason` is explained under [Every state and reason](#every-state-and-reason).
 3. `sg queue status`: `paused=true` means that no new build starts, until an admin calls `sg queue resume`. A group whose job stays `queued` has no free runner that takes such
    jobs. `attempts=2/3` means that a build ended without a verdict and is tried again.
-4. It was red: `sg job list --kind queue_stage --state failed`, then `sg job view <id>` shows the end of the log.
+4. It was red: `sg job list --kind queue_stage --state failed`, then `sg job view <id>` shows the end of the log, `sg job log <id>` all of it.
 
 ## The way of a pull request
 

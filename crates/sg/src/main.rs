@@ -455,9 +455,20 @@ enum JobCmd {
         state: Option<String>,
         #[arg(long, default_value_t = 50)]
         limit: u32,
+        /// Only the builds of this commit, named by at least 8 of its characters
+        #[arg(long, value_parser = commit_start)]
+        commit: Option<String>,
     },
     View {
         id: i64,
+    },
+    /// What a build has printed, as the runner sent it
+    Log {
+        #[arg(required_unless_present = "commit", conflicts_with = "commit")]
+        id: Option<i64>,
+        /// Of the newest build of this commit, named by at least 8 of its characters
+        #[arg(long, value_parser = commit_start)]
+        commit: Option<String>,
     },
     Cancel {
         id: i64,
@@ -471,6 +482,22 @@ enum JobCmd {
         #[arg(long, default_value_t = 2)]
         poll_secs: u64,
     },
+}
+
+/// The start of a commit, long enough to name one.
+fn commit_start(text: &str) -> Result<String, String> {
+    let right = (8..=64).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_hexdigit());
+    right.then(|| text.to_ascii_lowercase()).ok_or_else(|| "a commit is named by at least 8 of its characters".into())
+}
+
+/// The builds of a repository, newest first, of one commit if it is named.
+async fn jobs_of(client: &Client, (org, name): (&str, &str), mut query: Vec<String>, commit: Option<&str>) -> Result<Vec<Job>, CliErr> {
+    query.extend(commit.map(|c| format!("commit={c}")));
+    let mut jobs: Vec<Job> =
+        client.send(Method::GET, &format!("/api/v1/repos/{org}/{name}/jobs?{}", query.join("&")), None::<&()>).await?;
+    // A server which does not know the question gives all: none of another commit is ever shown for this one.
+    jobs.retain(|job| commit.is_none_or(|c| job.head_oid.starts_with(c)));
+    Ok(jobs)
 }
 
 /// The words of a build, or of anybody, in one line and without control characters.
@@ -509,7 +536,7 @@ struct IssueWithComments {
 /// Of a job without a green verdict: the first error, and where the output of the build is.
 fn why(job: &Job) -> String {
     match job.result.as_ref().and_then(|r| r.first_error.as_ref()) {
-        Some(error) => format!("\n  {}\n  output: GET /api/v1/repos/{}/jobs/{}/log", one_line(error), job.repo, job.id),
+        Some(error) => format!("\n  {}\n  output: sg -R {} job log {}", one_line(error), job.repo, job.id),
         None => String::new(),
     }
 }
@@ -1945,7 +1972,7 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
         Commands::Job { cmd } => {
             let (org, name) = resolve_repo(cli.repo.as_deref())?;
             match cmd {
-                JobCmd::List { kind, state, limit } => {
+                JobCmd::List { kind, state, limit, commit } => {
                     let mut qs = vec![format!("limit={limit}")];
                     if let Some(k) = kind {
                         qs.push(format!("kind={k}"));
@@ -1953,13 +1980,7 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                     if let Some(s) = state {
                         qs.push(format!("state={s}"));
                     }
-                    let jobs: Vec<Job> = client
-                        .send(
-                            Method::GET,
-                            &format!("/api/v1/repos/{org}/{name}/jobs?{}", qs.join("&")),
-                            None::<&()>,
-                        )
-                        .await?;
+                    let jobs = jobs_of(&client, (&org, &name), qs, commit.as_deref()).await?;
                     print_output(cli.json, &jobs, || {
                         jobs.iter()
                             .map(|j| format!("#{} [{:?}] {:?} profile={} prio={}", j.id, j.state, j.kind, j.profile, j.priority))
@@ -1989,6 +2010,29 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                             job.id, job.state, job.kind, job.profile, job.attempt, job.max_attempts, why(&job),
                             nobody(&job).map(|n| format!("\n  {n}")).unwrap_or_default()
                         )
+                    });
+                }
+                JobCmd::Log { id, commit } => {
+                    let id = match (id, commit) {
+                        (Some(id), _) => id,
+                        (None, commit) => {
+                            let commit = commit.unwrap_or_default();
+                            let jobs = jobs_of(&client, (&org, &name), vec!["limit=1".into()], Some(&commit)).await?;
+                            let none = || CliErr { exit_code: 4, ..CliErr::generic(format!("no build of commit {commit}")) };
+                            jobs.first().ok_or_else(none)?.id
+                        }
+                    };
+                    let job = format!("/api/v1/repos/{org}/{name}/jobs/{id}");
+                    // A job which is not there is an error; one without output is not.
+                    let _: Job = client.send(Method::GET, &job, None::<&()>).await?;
+                    let log = match client.text(Method::GET, &format!("{job}/log"), None::<&()>).await {
+                        Ok(log) => Some(log),
+                        Err(e) if e.envelope.as_ref().is_some_and(|e| e.error.code == ErrorCode::NotFound) => None,
+                        Err(e) => return Err(e),
+                    };
+                    print_output(cli.json, &serde_json::json!({"job": id, "log": log}), || match &log {
+                        Some(log) => log.strip_suffix('\n').unwrap_or(log).replace(|c: char| c.is_control() && !"\n\t".contains(c), "\u{fffd}"),
+                        None => format!("job #{id} has no log yet"),
                     });
                 }
                 JobCmd::Cancel { id } => {

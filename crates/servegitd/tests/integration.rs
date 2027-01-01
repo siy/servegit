@@ -944,7 +944,7 @@ async fn crash_recovery_heals_pending_ref_ops_stale_locks_and_drifted_prs() {
     let pr2_after = h.server.state.get_pr_row(repo.id, pr2.number).unwrap();
     assert_eq!(pr2_after.head_oid, c2, "drifted PR #2 head must reconcile to live Git ref");
 
-    let jobs = h.server.state.list_jobs(repo.id, None, None, 10).unwrap();
+    let jobs = h.server.state.list_jobs(repo.id, None, None, None, 10).unwrap();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].state, JobState::Cancelled);
 

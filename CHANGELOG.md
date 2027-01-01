@@ -2,6 +2,8 @@
 
 ## Next
 
+- **Builds of a commit.** `sg job log <job>` prints what the runner sent. `sg job list --commit <c>` has the builds of a
+  commit, and `sg job log --commit <c>` the output of its newest one, however many builds came after.
 - **A backup only when something landed.** `sg backup --keep-in <folder> --at-least-every 1h` asks the server, which makes
   an archive only when a default branch has moved or the newest one is older than that; `sg backup --output <file> --unless
   <fingerprint>` makes no file then and ends with 9. The call has an `ETag` and takes `If-None-Match`.
