@@ -53,7 +53,7 @@ Optional environment variables:
 ```bash
 # Pin a specific release tag and custom install directory
 curl -fsSL https://raw.githubusercontent.com/siy/servegit/main/install.sh |
-  SERVEGIT_VERSION=v0.2.0 SERVEGIT_INSTALL_DIR=/usr/local/bin sh
+  SERVEGIT_VERSION=v0.3.0 SERVEGIT_INSTALL_DIR=/usr/local/bin sh
 ```
 
 By default, binaries are installed to `~/.local/bin` (or `/usr/local/bin` when run as root). Only root may write to

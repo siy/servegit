@@ -1,6 +1,11 @@
 # Changes
 
-## Unreleased
+## 0.3.0
+
+**To update from 0.2.0** stop the server, take a backup, put the new programs in place, start it: the first start adds one
+column to the database. Runners of 0.2.0 go on working. Look at scripts that use two things: `sg pr wait` and `sg job wait`
+end with 7 instead of 1 when the fault is not the pull request's or the build's, and `sg pr enqueue` can refuse a pull request
+because of a claim. Both are described below.
 
 - A stacked pull request's base follows its parent's head, also when the child was pushed first or both in one push.
   Before, approving it could fail with "cannot compute clean stack base".
