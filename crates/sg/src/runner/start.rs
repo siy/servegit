@@ -34,7 +34,6 @@ const GIT_LIMIT: Duration = Duration::from_secs(1800);
 const PAUSE: Duration = Duration::from_secs(10);
 const LONGEST_PAUSE: Duration = Duration::from_secs(300);
 /// Between two questions while the server does not take the token.
-const SHUT_OUT: Duration = Duration::from_secs(60);
 const REPORT_FOR: Duration = Duration::from_secs(600);
 /// Of the log its end, of the names of failed tests the first. With three bytes for each of these the verdict stays
 /// below the 32 MB that the server takes.
@@ -108,6 +107,7 @@ struct Runner {
     name: String,
     work: PathBuf,
     time_limit: Duration,
+    ask_again: Duration,
     cache: Option<PathBuf>,
     until: Option<u64>,
     command: Vec<OsString>,
@@ -115,7 +115,7 @@ struct Runner {
 
 pub fn start(cmd: RunnerCmd, repo: Option<String>) -> Result<(), CliErr> {
     let RunnerCmd::Start {
-        folder, server, git, token_file, ssh_key, work, build_user, command_isolates, name, time_limit, cache, until, command,
+        folder, server, git, token_file, ssh_key, work, build_user, command_isolates, name, time_limit, ask_again, cache, until, command,
     } = cmd
     else {
         unreachable!("only for `start`")
@@ -172,6 +172,7 @@ pub fn start(cmd: RunnerCmd, repo: Option<String>) -> Result<(), CliErr> {
         name: name.or(settings.name).unwrap_or_else(here),
         work,
         time_limit: Duration::from_secs(time_limit),
+        ask_again: Duration::from_secs(ask_again),
         cache,
         until,
         command,
@@ -249,10 +250,11 @@ impl Runner {
                 },
                 Ok((401, text)) => {
                     if let_in {
-                        println!("the server does not let this runner in, asking once a minute: 401 {text}");
+                        let every = self.ask_again.as_secs();
+                        println!("the server does not let this runner in, asking every {every} s: 401 {text}");
                     }
                     let_in = false;
-                    self.wait(SHUT_OUT);
+                    self.wait(self.ask_again);
                     continue;
                 }
                 Ok((204, _)) => let_in = true,

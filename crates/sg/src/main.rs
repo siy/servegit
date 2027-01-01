@@ -636,6 +636,9 @@ enum RunnerCmd {
         /// Seconds after which a build is red
         #[arg(long, default_value_t = 3600)]
         time_limit: u64,
+        /// Seconds after which a runner that the server does not let in (401) asks again
+        #[arg(long, value_name = "SECONDS", default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
+        ask_again: u64,
         /// A folder that stays from build to build; COMMAND finds it as $SERVEGIT_CACHE. Without this option there is none.
         /// Whoever writes into it decides about every later build. It is made for the build user if it is not there
         #[arg(long, value_name = "FOLDER")]

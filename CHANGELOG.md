@@ -2,6 +2,7 @@
 
 ## Next
 
+- **A runner that is not let in** asks again after `--ask-again SECONDS`, 60 as before.
 - **Pause a builder.** `sg server pause <host>` gives the machine no new build, its running ones end with their verdict,
   and `sg server resume <host>` takes it back. The server keeps it, so it holds over a restart and for a machine that does
   not answer. `sg server list` and `sg status` show it, and a job that only paused builders would take says so. The first

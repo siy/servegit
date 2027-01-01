@@ -632,13 +632,18 @@ async fn a_disabled_runner_says_so_once_and_works_again_when_it_is_enabled() {
     let site = Site::start("").await;
     let runner = |what: &str| ok(site.sg(&site.token, &["principal", what, "runner"]));
     runner("disable");
-    let _runner = site.runner("r1");
-    tokio::time::sleep(Duration::from_secs(9)).await;
+    // It asks again every second here, not every minute.
+    let _runner = site.runner_with("r1", &["--command-isolates", "--ask-again", "1"]);
+    let start = Instant::now();
+    while !site.said("r1").contains("is disabled") {
+        assert!(start.elapsed() < Duration::from_secs(60), "{}", site.said("r1"));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Some more askings pass, and it has said so once.
+    tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(site.said("r1").matches("401").count(), 1, "{}", site.said("r1"));
-    assert!(site.said("r1").contains("is disabled"), "{}", site.said("r1"));
     runner("enable");
     let job = site.trial("job", "true", &[]).await;
-    tokio::time::sleep(Duration::from_secs(30)).await;
     assert_eq!(site.verdict(&job).await["state"], "passed", "{}", site.said("r1"));
     assert_eq!(site.said("r1").matches("401").count(), 1, "{}", site.said("r1"));
 }

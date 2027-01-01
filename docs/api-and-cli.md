@@ -175,7 +175,7 @@ sg server pause | resume [<user>@]<host>
 sg runner add <name> <new folder> --for <queue|trials> [--git ssh://git@host:2222 | --ssh <host>[:2222]]
 sg runner install [<folder>] --places <number> [--memory 90] [-- <command>...]
 sg runner remove [--now]
-sg runner start <folder> (--build-user <user> | --command-isolates) [--work <folder>] [--name <name>] [--time-limit 3600] [--cache <folder>] [--until 2030-01-31T18:00] [--server <url>] [--git <url>] [--token-file <file>] [--ssh-key <file>] -- <command>...
+sg runner start <folder> (--build-user <user> | --command-isolates) [--work <folder>] [--name <name>] [--time-limit 3600] [--ask-again 60] [--cache <folder>] [--until 2030-01-31T18:00] [--server <url>] [--git <url>] [--token-file <file>] [--ssh-key <file>] -- <command>...
 sg worker claim --worker-id <id> [--kinds queue_stage,trial] [--profiles merge]
 sg worker heartbeat <id> --worker-id <id> --lease-token <tok>
 sg worker report <id> --worker-id <id> --lease-token <tok> --file report.json

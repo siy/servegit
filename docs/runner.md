@@ -302,7 +302,7 @@ The end of the log is kept, 8 MB of it, and the first 1 MiB of the names of fail
 takes less, the verdict is sent without both.
 
 If the server does not let the runner in (401: its login is disabled, its token withdrawn), the runner says so once and
-asks once a minute, without end.
+asks once a minute, without end (`--ask-again SECONDS`, default 60).
 
 ## Ending a runner
 
