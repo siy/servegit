@@ -78,7 +78,7 @@ async fn work_without_a_builder_for_it_needs_an_admin() {
     h.queue_pass("demo").await;
     h.sql("UPDATE jobs SET created_at = created_at - 90000");
     match &h.needs().await[..] {
-        [Need::NoBuilder { builds: JobKind::QueueStage, waiting: Waiting { count: 1, longest_secs } }] => assert!((90..200).contains(longest_secs)),
+        [Need::NoBuilder { builds: JobKind::QueueStage, waiting: Waiting { count: 1, longest_secs }, paused: false }] => assert!((90..200).contains(longest_secs)),
         other => panic!("{other:?}"),
     }
     let st = h.repo_status(&h.admin_token).await;

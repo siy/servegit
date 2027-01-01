@@ -3,6 +3,7 @@
 //! Each part takes the connection of the database for itself and gives it back, as the parts of `sg queue status` do, so
 //! that nobody waits long for it. A change in between can show in one part and not yet in another.
 
+use crate::tokens::Builders;
 use crate::db::{now_ms, Db};
 use crate::error::AppResult;
 use crate::git;
@@ -60,8 +61,10 @@ fn read(db: &Db, repo: &Repo, admin: bool, head: Option<String>) -> AppResult<Re
                 waiting.count += count;
                 waiting.longest_secs = waiting.longest_secs.max(longest_secs);
             }
-            if !crate::tokens::a_builder_is_there(conn, repo.id, builds)? {
-                needs.push(Need::NoBuilder { builds, waiting: Waiting { count, longest_secs } });
+            let there = crate::tokens::builders_for(conn, repo.id, builds)?;
+            if there != Builders::There {
+                let paused = there == Builders::Paused;
+                needs.push(Need::NoBuilder { builds, waiting: Waiting { count, longest_secs }, paused });
             }
         }
         Ok(())
@@ -179,7 +182,7 @@ fn stage_of(meta: Value) -> String {
 /// build. Adds to `needs` those which have not asked for anything for longer than a lease.
 fn builders(conn: &Connection, repo: &Repo, now: i64, needs: &mut Vec<Need>) -> AppResult<Vec<BuilderStatus>> {
     let mut stmt = conn.prepare(
-        "SELECT p.name, MAX(t.last_used_at), MIN(t.created_at)
+        "SELECT p.name, MAX(t.last_used_at), MIN(t.created_at), p.paused_at IS NOT NULL
          FROM api_tokens t
          JOIN principals p ON p.id = t.principal_id
          LEFT JOIN repo_memberships m ON m.principal_id = p.id AND m.repo_id = ?1
@@ -187,19 +190,19 @@ fn builders(conn: &Connection, repo: &Repo, now: i64, needs: &mut Vec<Need>) -> 
            AND t.scopes_json = '[\"ci:worker\"]' AND (p.is_admin = 1 OR m.role IN ('ci_worker', 'admin'))
          GROUP BY p.id ORDER BY p.name",
     )?;
-    let found: Vec<(String, Option<i64>, i64)> =
-        stmt.query_map(params![repo.id, now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+    let found: Vec<(String, Option<i64>, i64, bool)> =
+        stmt.query_map(params![repo.id, now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
     let mut stmt = conn.prepare("SELECT worker_id FROM jobs WHERE state IN ('running', 'cancelling') AND worker_id IS NOT NULL")?;
     let at_work: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
     let silent_after = (repo.config.lease_timeout_secs as i64).saturating_mul(1000) + HEARD_STEP_MS;
     Ok(found
         .into_iter()
-        .map(|(name, heard, created)| {
+        .map(|(name, heard, created, paused)| {
             let busy = at_work.iter().any(|w| *w == name || is_place_of(w, &name));
-            if now - heard.unwrap_or(created) > silent_after {
+            if !paused && now - heard.unwrap_or(created) > silent_after {
                 needs.push(Need::SilentBuilder { name: name.clone(), heard_secs_ago: heard.map(|at| secs(at, now)) });
             }
-            BuilderStatus { name, busy, heard_secs_ago: heard.map(|at| secs(at, now)) }
+            BuilderStatus { name, busy, paused, heard_secs_ago: heard.map(|at| secs(at, now)) }
         })
         .collect())
 }

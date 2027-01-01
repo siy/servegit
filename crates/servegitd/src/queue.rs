@@ -828,9 +828,11 @@ impl AppState {
                 QueueEntryState::Waiting | QueueEntryState::Queued if queue.paused => Some("paused".into()),
                 _ => None,
             };
-            entry.no_builder = entry.held.is_none()
-                && waits_for_a_build(&entry)
-                && !crate::tokens::a_builder_is_there(conn, repo_id, JobKind::QueueStage)?;
+            if entry.held.is_none() && waits_for_a_build(&entry) {
+                let builders = crate::tokens::builders_for(conn, repo_id, JobKind::QueueStage)?;
+                entry.no_builder = builders != crate::tokens::Builders::There;
+                entry.builders_paused = builders == crate::tokens::Builders::Paused;
+            }
             Ok(entry)
         })
     }
@@ -868,6 +870,7 @@ fn row_to_queue_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueEntry> {
         updated_at: r.get(13)?,
         group_max: r.get(14)?,
         no_builder: false,
+        builders_paused: false,
         held: None,
     })
 }

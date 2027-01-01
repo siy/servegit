@@ -25,6 +25,20 @@ sg server list -R default/demo                  # what each may take, what it bu
 sg server retire ops@build1.example.org         # waits for its running builds; --now stops them, another builder takes their jobs
 ```
 
+To keep a machine but give it no new build for a while, say for an update or when something else needs its power:
+
+```sh
+sg server pause ops@build1.example.org          # running builds end with their verdict; sg server list shows "paused"
+sg server resume ops@build1.example.org         # takes builds again
+```
+
+The server keeps the pause, not the machine. So it holds over a restart of either, it works for a machine that does not
+answer and for a runner that no systemd holds, and it needs no ssh. The runners stay up and are told that there is no job.
+A pause is for the login of the machine, in every repository; a builder added by hand is named as its login. While only
+paused builders would take a job, `sg job wait`, `sg pr wait` and `sg status` say so. A job whose lease ends, because the
+machine went away, goes to another builder as always. A server restored from an older backup may not know the pause: look
+at `sg server list` afterwards.
+
 `retire` takes everything away there but `sg` itself, and the server lets this builder in no more. It names what else
 stays: files that are not of the runner, and a disk that is mounted at its work folder. If the machine is gone or hangs, `retire --now` does the second half alone. A machine that comes back gets a new login, `build1.example.org_2`.
 
@@ -46,7 +60,7 @@ If your terminal closes while `add` copies the access, a valid login remains, an
 `$TMPDIR` or `/tmp` here and in `~/servegit.*` there. `sg server retire ops@build1.example.org` makes the login void. Then
 these folders are worth nothing: delete them, and type the first line again if you want the builder.
 
-Why does a builder take no work? `sg status` says first whether anything [needs somebody](api-and-cli.md#status-what-is-stuck-and-who-has-to-act). `sg server list` says what it may take and when it was last heard, `sg job list` whether
+Why does a builder take no work? Is it `paused` in `sg server list`? `sg status` says first whether anything [needs somebody](api-and-cli.md#status-what-is-stuck-and-who-has-to-act). `sg server list` says what it may take and when it was last heard, `sg job list` whether
 there is work of that kind, and `journalctl -fu 'servegit-runner@*'` on the builder what its runners do. And however many
 places there are, the server lets 4 trials of a repository run at once, until
 [`max_concurrent_trials`](operation.md#settings) says another number, and builds 2 groups of the queue at once, until

@@ -348,6 +348,7 @@ impl Db {
         conn.pragma_update(None, "busy_timeout", 5000i64)?;
         conn.execute_batch(SCHEMA_SQL)?;
         add_column(&conn, "principals", "disabled_at", "INTEGER")?;
+        add_column(&conn, "principals", "paused_at", "INTEGER")?;
         add_column(&conn, "api_tokens", "last_used_at", "INTEGER")?;
         add_column(&conn, "api_tokens", "kinds_json", "TEXT")?;
         add_column(&conn, "queue_entries", "group_max", "INTEGER")?;

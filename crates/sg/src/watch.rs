@@ -222,7 +222,7 @@ async fn look(tail: &mut Tail, number: i64, made: &mut Option<i64>, restored: bo
     let nobody = match entry.held.as_deref() {
         Some("paused") => Some(format!("{who} waits: the queue is paused. An admin lets it go on with sg queue resume -R {}", tail.repo)),
         Some(_) => Some(format!("{who} waits: the queue is switched off, by the setting queue.enabled")),
-        None => entry.no_builder.then(|| crate::no_builder(&who, JobKind::QueueStage, &tail.repo)),
+        None => entry.no_builder.then(|| crate::no_builder(&who, JobKind::QueueStage, &tail.repo, entry.builders_paused)),
     };
     let reason = entry.eviction_reason.unwrap_or_default();
     // What a person has to do comes before the word that nobody builds.

@@ -72,9 +72,10 @@ fn need(need: &Need, repo: &str) -> String {
     match need {
         Need::QueuePaused => format!("the queue is paused: it starts no build (an admin: sg queue resume -R {repo})"),
         Need::QueueOff => "the queue is switched off, and PRs are in it: nothing happens to them".into(),
-        Need::NoBuilder { builds: kind, waiting } => format!(
-            "no builder for {} builds has asked for work for 10 minutes; waiting: {}, the longest {}",
+        Need::NoBuilder { builds: kind, waiting, paused } => format!(
+            "no builder for {} builds {}; waiting: {}, the longest {}",
             builds(*kind),
+            if *paused { "takes work: a paused one is there for them" } else { "has asked for work for 10 minutes" },
             waiting.count,
             took(waiting.longest_secs)
         ),
@@ -185,7 +186,8 @@ fn builder(b: &BuilderStatus) -> String {
         Some(secs) if secs < 120 => String::new(),
         Some(secs) => format!(" (heard {} ago)", took(secs)),
     };
-    format!("{} {at}{heard}", b.name)
+    let paused = if b.paused { ", paused" } else { "" };
+    format!("{} {at}{paused}{heard}", b.name)
 }
 
 #[cfg(test)]
@@ -214,7 +216,7 @@ mod tests {
         let lost = |job| Need::LostBuild { job, prs: vec![1, 2], error: "disk full\nmore".into(), attempts: 1, max_attempts: 3 };
         let waiting = Waiting { count: 4, longest_secs: 180 };
         let mut needs = vec![Need::QueuePaused, Need::QueueOff];
-        needs.extend([JobKind::Trial, JobKind::PrCheck, JobKind::QueueStage].map(|builds| Need::NoBuilder { builds, waiting: waiting.clone() }));
+        needs.extend([JobKind::Trial, JobKind::PrCheck, JobKind::QueueStage].map(|builds| Need::NoBuilder { builds, waiting: waiting.clone(), paused: false }));
         needs.extend([silent(1), silent(2), lost(8), lost(9), waits("reviewer"), waits("author"), waits("admin")]);
         RepoStatus {
             needs,
@@ -222,7 +224,7 @@ mod tests {
             running: (1..=5).map(|job| RunningBuild { job, builds: JobKind::PrCheck, what: "topic".into(), secs: 10, builder: "w".into() }).collect(),
             behind: waiting.clone(),
             waiting,
-            builders: Some((0..20).map(|n| BuilderStatus { name: format!("b{n}"), busy: n == 19, heard_secs_ago: Some(5) }).collect()),
+            builders: Some((0..20).map(|n| BuilderStatus { name: format!("b{n}"), busy: n == 19, paused: false, heard_secs_ago: Some(5) }).collect()),
             ..quiet()
         }
     }

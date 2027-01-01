@@ -120,6 +120,7 @@ A builder is a Linux machine with systemd, git and ssh. You need a login there a
 sg server add ops@build1.example.org --places 4 -R org/repo
 sg server list -R org/repo
 sg server retire ops@build1.example.org         # waits for its running builds; --now does not
+sg server pause ops@build1.example.org          # no new build, the running ones end; undone by: sg server resume
 ```
 
 - `add` tests from there that the machine reaches the server and git, before it installs anything. It says what to do if not.
@@ -139,7 +140,7 @@ More: [backup](docs/operation.md#on-another-machine).
 
 **Why does a builder take no work?**
 
-1. `sg server list`: may it take this kind of job, and when was it last heard?
+1. `sg server list`: may it take this kind of job, is it `paused`, and when was it last heard?
 2. `sg job list --state queued`: is there work of that kind?
 3. `sg queue status`: is the queue paused?
 4. On the builder `journalctl -fu 'servegit-runner@*'`: what do its runners say?

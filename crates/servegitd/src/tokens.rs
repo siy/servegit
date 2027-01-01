@@ -34,7 +34,7 @@ pub(crate) fn kinds_of(json: Option<String>) -> AppResult<Vec<JobKind>> {
 fn tokens(conn: &Connection) -> AppResult<Vec<ApiToken>> {
     let mut stmt = conn.prepare(
         "SELECT t.id, p.name, t.name, t.scopes_json, t.created_at, t.expires_at, t.revoked_at, t.last_used_at, t.kinds_json,
-                p.disabled_at
+                p.disabled_at, p.paused_at
          FROM api_tokens t JOIN principals p ON p.id = t.principal_id
          ORDER BY t.id",
     )?;
@@ -52,31 +52,52 @@ fn tokens(conn: &Connection) -> AppResult<Vec<ApiToken>> {
             last_used_at: r.get(7)?,
             kinds: kinds_of(r.get(8)?)?,
             principal_disabled_at: r.get(9)?,
+            principal_paused_at: r.get(10)?,
         });
     }
     Ok(out)
 }
 
-/// Whether a builder that is there has a valid key for jobs of this kind. It names `ci:worker`: the key of an admin, which
-/// may do everything, is not one of a builder.
-pub(crate) fn a_builder_is_there(conn: &Connection, repo_id: i64, kind: JobKind) -> AppResult<bool> {
+/// Who would build jobs of one kind of one repository.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Builders {
+    /// One that is there has a valid key for them and is not paused.
+    There,
+    /// None such, but a paused one has a key for them, heard lately or not.
+    Paused,
+    None,
+}
+
+/// A builder's key names `ci:worker`: the key of an admin, which may do everything, is not one of a builder.
+pub(crate) fn builders_for(conn: &Connection, repo_id: i64, kind: JobKind) -> AppResult<Builders> {
     let mut stmt = conn.prepare_cached(
-        "SELECT t.kinds_json
+        "SELECT t.kinds_json, p.paused_at IS NOT NULL, IFNULL(t.last_used_at > ?2 - ?3, 0)
          FROM api_tokens t
          JOIN principals p ON p.id = t.principal_id
          LEFT JOIN repo_memberships m ON m.principal_id = p.id AND m.repo_id = ?1
          WHERE t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?2) AND p.disabled_at IS NULL
-           AND t.last_used_at > ?2 - ?3
            AND (p.is_admin = 1 OR m.role IN ('ci_worker', 'admin'))
            AND EXISTS (SELECT 1 FROM json_each(t.scopes_json) WHERE value = 'ci:worker')",
     )?;
     let mut rows = stmt.query(params![repo_id, now_ms(), BUILDER_GONE_MS])?;
+    let mut found = Builders::None;
     while let Some(r) = rows.next()? {
-        if kinds_of(r.get(0)?)?.contains(&kind) {
-            return Ok(true);
+        if !kinds_of(r.get(0)?)?.contains(&kind) {
+            continue;
+        }
+        let (paused, heard): (bool, bool) = (r.get(1)?, r.get(2)?);
+        if paused {
+            found = Builders::Paused;
+        } else if heard {
+            return Ok(Builders::There);
         }
     }
-    Ok(false)
+    Ok(found)
+}
+
+pub(crate) fn is_paused(conn: &Connection, principal_id: i64) -> AppResult<bool> {
+    let sql = "SELECT paused_at IS NOT NULL FROM principals WHERE id = ?1";
+    Ok(conn.prepare_cached(sql)?.query_row([principal_id], |r| r.get(0))?)
 }
 
 pub(crate) fn is_disabled(conn: &Connection, principal_id: i64) -> AppResult<bool> {
@@ -106,6 +127,28 @@ impl AppState {
                 insert_event_tx(tx, None, Some(actor_id), event, "principal", &id, &what)?;
             }
             Ok(json!({ "name": name, "disabled": disabled }))
+        })?;
+        self.notify_events();
+        Ok(answer)
+    }
+
+    /// A paused principal is given no new job. Everything else it may do as before, so what it builds ends with its
+    /// verdict. Kept here, not on the machine: that holds also for one which does not answer.
+    pub fn set_principal_paused(&self, actor_id: i64, name: &str, paused: bool) -> AppResult<Value> {
+        let principal = self.get_principal_by_name(name)?;
+        let answer = self.db.with_immediate_tx(|tx| {
+            if is_paused(tx, principal.id)? != paused {
+                let at = paused.then(now_ms);
+                tx.execute("UPDATE principals SET paused_at = ?1 WHERE id = ?2", params![at, principal.id])?;
+                let (id, what) = (principal.id.to_string(), json!({ "name": name }));
+                let (act, event) = match paused {
+                    true => ("principal.pause", "principal.paused"),
+                    false => ("principal.resume", "principal.resumed"),
+                };
+                insert_audit_tx(tx, Some(actor_id), act, "principal", &id, &what)?;
+                insert_event_tx(tx, None, Some(actor_id), event, "principal", &id, &what)?;
+            }
+            Ok(json!({ "name": name, "paused": paused }))
         })?;
         self.notify_events();
         Ok(answer)

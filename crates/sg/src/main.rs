@@ -543,14 +543,17 @@ fn why(job: &Job) -> String {
 
 /// Why nobody takes a job, and what an admin does about it, if the server knows that nobody is there.
 fn nobody(job: &Job) -> Option<String> {
-    job.no_builder.then(|| no_builder(&format!("job #{}", job.id), job.kind, &job.repo))
+    job.no_builder.then(|| no_builder(&format!("job #{}", job.id), job.kind, &job.repo, job.builders_paused))
 }
 
-fn no_builder(who: &str, kind: JobKind, repo: &str) -> String {
+fn no_builder(who: &str, kind: JobKind, repo: &str, paused: bool) -> String {
     let (what, queue) = match kind {
         JobKind::QueueStage => ("the merge queue", " --for queue"),
         _ => ("trials", ""),
     };
+    if paused {
+        return format!("{who} waits: no builder for {what} takes work: a paused one is there for it. An admin sees them with sg server list, and lets one work again with sg server resume [<user>@]<host>");
+    }
     let add = format!("sg server add [<user>@]<host> --places 1{queue} -R {repo} [-- <command>...]");
     format!("{who} waits: no builder for {what} has asked for work for 10 minutes. An admin sees them with sg server list, or adds one: {add}")
 }
@@ -724,6 +727,19 @@ enum ServerCmd {
         #[arg(long)]
         now: bool,
     },
+    /// No new build for this machine: the running ones end with their verdict (admin)
+    ///
+    /// The server keeps it, so it holds over a restart of the machine, and for one that does not answer. No ssh.
+    #[command(verbatim_doc_comment)]
+    Pause {
+        #[arg(value_name = "[USER@]HOST")]
+        host: String,
+    },
+    /// Let a paused builder take builds again (admin)
+    Resume {
+        #[arg(value_name = "[USER@]HOST")]
+        host: String,
+    },
     /// All builders: what they may take, what they build in the repository of -R, when they were last heard (admin)
     List,
 }
@@ -831,6 +847,10 @@ impl CliErr {
 
     fn no_answer(msg: impl Into<String>) -> Self {
         Self { passing: true, ..Self::generic(msg) }
+    }
+
+    fn not_found(msg: impl Into<String>) -> Self {
+        Self { exit_code: 4, ..Self::generic(msg) }
     }
 
     fn generic(msg: impl Into<String>) -> Self {
@@ -1361,6 +1381,8 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                     server::add(&client, repo, &host, setup).await?
                 }
                 ServerCmd::Retire { host, now } => server::retire(&client, &host, now).await?,
+                ServerCmd::Pause { host } => server::pause(&client, &host, true).await?,
+                ServerCmd::Resume { host } => server::pause(&client, &host, false).await?,
                 ServerCmd::List => {
                     let servers = server::list(&client, repo).await?;
                     print_output(cli.json, &servers, || servers.iter().map(|s| s.text()).collect::<Vec<_>>().join("\n"));

@@ -1,4 +1,5 @@
 use crate::config::ServerConfig;
+use crate::tokens::Builders;
 use crate::db::{Db, insert_audit_tx, insert_event_tx, now_ms, random_hex, sha256_hex};
 use crate::error::{AppError, AppResult};
 use crate::git::{self, RefUpdate, RepoCoordinator};
@@ -1743,7 +1744,11 @@ impl AppState {
                 )
                 .optional()?;
             let mut job = job.ok_or_else(|| AppError::not_found(format!("job #{job_id} not found")))?;
-            job.no_builder = job.state == JobState::Queued && !crate::tokens::a_builder_is_there(conn, job.repo_id, job.kind)?;
+            if job.state == JobState::Queued {
+                let builders = crate::tokens::builders_for(conn, job.repo_id, job.kind)?;
+                job.no_builder = builders != Builders::There;
+                job.builders_paused = builders == Builders::Paused;
+            }
             Ok(job)
         })
     }
@@ -1883,6 +1888,10 @@ impl AppState {
         let claimed_id: Option<(i64, i64)> = self.db.with_immediate_tx(|tx| {
             // Filter kind/profile in SQL and paginate so saturated trial repos never starve later jobs.
             let mut offset: i64 = 0;
+            // Asked here, so that nothing is claimed after the answer to the pause.
+            if crate::tokens::is_paused(tx, auth.principal.id)? {
+                return Ok(None);
+            }
             loop {
                 let mut stmt = tx.prepare(
                     "SELECT j.id, j.repo_id, j.kind, j.profile, r.config_json
@@ -2871,6 +2880,7 @@ fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         started_at: r.get(20)?,
         finished_at: r.get(21)?,
         no_builder: false,
+        builders_paused: false,
     })
 }
 

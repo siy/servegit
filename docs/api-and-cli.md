@@ -53,7 +53,9 @@ out (see [status](#status-what-is-stuck-and-who-has-to-act)).
 - `POST /api/v1/principals/{name}/tokens` *(admin)* — `name`, `scopes`, optional `expires_in_secs` and `kinds`: the kinds of jobs the token may claim, whatever the claim asks for. Default: `trial` and `pr_check`. A runner for the merge queue needs `queue_stage`, given here by name; without it such a runner is told `204`, though a stage waits. Tokens from before this field, admin tokens too, have the default.
 - `POST /api/v1/principals/{name}/disable` *(admin)* — all tokens and SSH keys of the principal are void at once, also on a connection that is open and for a push that is under way. A job it had claimed goes back when its lease ends. Its branches and PRs stay. Its approvals do not count until it is enabled again. The last admin cannot be disabled. A server restored from an older backup knows the principal as valid again.
 - `POST /api/v1/principals/{name}/enable` *(admin)* — takes it back; a token withdrawn by itself stays withdrawn.
-- `GET  /api/v1/tokens` *(admin)* — name, principal, scopes, kinds, last use (right to the minute); never the token itself.
+- `POST /api/v1/principals/{name}/pause` *(admin)* — from the answer on, a claim of this principal is told `204`: it gets no new job. All else stays as it was, so a job it has claimed goes on to its verdict. A second time changes nothing.
+- `POST /api/v1/principals/{name}/resume` *(admin)* — it is given jobs again.
+- `GET  /api/v1/tokens` *(admin)* — name, principal, scopes, kinds, last use (right to the minute), and `principal_paused_at` while it is paused; never the token itself.
 - `POST /api/v1/tokens/revoke` *(admin)* — `{ "id": 7 }` or `{ "name": "..." }`. The token is refused from the next request on. A job it had claimed gets no more heartbeats and no verdict from it, so the job goes back when its lease ends. SSH keys of the principal stay: `disable` ends both. A server restored from an older backup knows the token as valid again: withdraw it once more.
 - `POST /api/v1/repos` *(admin)*
 - `GET  /api/v1/repos/{org}/{repo}` *(read)*
@@ -77,7 +79,7 @@ No call and no push moves a protected branch: only the merge queue does. The fir
 ### Merge Queue & Flaky Tests
 - `POST /api/v1/repos/{org}/{repo}/pulls/{number}/enqueue` *(write)* — `{ "priority": 10 }`. `409` if the PR closes an issue that somebody has claimed who is neither its author nor the caller; an admin may send `"despite_claim": true`
 - `POST /api/v1/repos/{org}/{repo}/pulls/{number}/dequeue` *(author or admin)*
-- `GET  /api/v1/repos/{org}/{repo}/pulls/{number}/queue-entry` *(read)* — the last entry of this PR in the queue, also when it was evicted or dequeued; 404 if it never was in it. `"no_builder": true` while it waits for a build and no builder for the queue is there, as for a job; `"held": "paused"` or `"disabled"` while the queue is
+- `GET  /api/v1/repos/{org}/{repo}/pulls/{number}/queue-entry` *(read)* — the last entry of this PR in the queue, also when it was evicted or dequeued; 404 if it never was in it. `"no_builder": true` while it waits for a build and no builder for the queue is there, as for a job, with `"builders_paused"` likewise; `"held": "paused"` or `"disabled"` while the queue is
 - `GET  /api/v1/repos/{org}/{repo}/queue?branch=main` *(read)* — `paused`, `enabled`, the entries and the groups
 - `GET  /api/v1/repos/{org}/{repo}/status` *(read)* — what [`sg status`](#status-what-is-stuck-and-who-has-to-act) shows: `needs`, then `head`, `landed_secs_ago`, `groups`, `behind`, `running`, `waiting` and, for an admin only, `builders`. Times are seconds of age by the server's clock
 - `POST /api/v1/repos/{org}/{repo}/queue/pause` *(admin)* — changes `queue.paused` and no other setting
@@ -88,7 +90,7 @@ No call and no push moves a protected branch: only the merge queue does. The fir
 ### Trials & CI Worker Protocol
 - `POST /api/v1/repos/{org}/{repo}/trials` *(write)* — single (`commit_oid` + optional `expect_fail`) or multi-variant (`variants: [{ name, commit_oid, expect_fail }]`), `base_ref`, `profile`, `priority`, `supersede_key`, `meta`.
 - `GET  /api/v1/repos/{org}/{repo}/jobs?kind=&state=&commit=&limit=` *(read)* — newest first. `commit`: only the builds of this commit, named by at least 8 of its characters; the limit counts those.
-- `GET  /api/v1/repos/{org}/{repo}/jobs/{id}` *(read)* — `"no_builder": true` while it is queued and no builder is there for it: none with a valid key for jobs of its kind in this repository has used that key for 10 minutes. The answer to a new trial has it too, the list has not. Left out otherwise. The key of an admin, which may claim everything, is not one of a builder.
+- `GET  /api/v1/repos/{org}/{repo}/jobs/{id}` *(read)* — `"no_builder": true` while it is queued and no builder is there for it: none with a valid key for jobs of its kind in this repository has used that key for 10 minutes. A paused builder does not count as there; if one has a key for the job, `"builders_paused": true` says so, however long ago it was heard. The answer to a new trial has these too, the list has not. Left out otherwise. The key of an admin, which may claim everything, is not one of a builder.
 - `GET  /api/v1/repos/{org}/{repo}/jobs/{id}/log` *(read)* — what the runner sent, as text; `404` if there is none.
 - `POST /api/v1/repos/{org}/{repo}/jobs/{id}/cancel` *(requester or admin)*
 - `POST /api/v1/jobs/claim` *(`ci:worker`)* — returns `200 ClaimedJob` or `204 No Content`.
@@ -113,7 +115,7 @@ stream that is silent for longer is broken, or something on the way holds it bac
 
 Every answer has the header `servegit-newest-event`: the number of the server's newest event. If it is lower than the one you ask from, the server was restored from a backup. It was too if `servegit-event-time` is not the `created_at` of the event you ask from: another event has its number now. (That header is not there if there is no such event; if you ask from beyond the newest, it is about the newest.)
 
-Key event types: `token.revoked`, `principal.disabled`, `principal.enabled`, `principal.key_removed` (admins only), `repo.member_removed`, `push.received`, `pr.created`, `pr.updated`, `pr.approved`, `approval.carried_over`, `approval.cancelled`, `pr.restacked`, `pr.restack_conflict`, `pr.merged`, `branch.landed`, `job.created`, `job.claimed`, `job.requeued`, `job.cancel_requested`, `job.finished`, `queue.enqueued`, `queue.dequeued`, `queue.batch_created`, `queue.stage_advanced`, `queue.flaky_retry`, `queue.bisecting`, `queue.batch_invalidated`, `queue.evicted`, `queue.paused`, `queue.resumed`, `issue.created`, `issue.updated`, `issue.claimed`, `issue.claim_ends_soon`, `issue.claim_expired`, `issue.released`, `issue.commented`, `issue.closed`, `issue.unblocked`.
+Key event types: `token.revoked`, `principal.disabled`, `principal.enabled`, `principal.paused`, `principal.resumed`, `principal.key_removed` (admins only), `repo.member_removed`, `push.received`, `pr.created`, `pr.updated`, `pr.approved`, `approval.carried_over`, `approval.cancelled`, `pr.restacked`, `pr.restack_conflict`, `pr.merged`, `branch.landed`, `job.created`, `job.claimed`, `job.requeued`, `job.cancel_requested`, `job.finished`, `queue.enqueued`, `queue.dequeued`, `queue.batch_created`, `queue.stage_advanced`, `queue.flaky_retry`, `queue.bisecting`, `queue.batch_invalidated`, `queue.evicted`, `queue.paused`, `queue.resumed`, `issue.created`, `issue.updated`, `issue.claimed`, `issue.claim_ends_soon`, `issue.claim_expired`, `issue.released`, `issue.commented`, `issue.closed`, `issue.unblocked`.
 
 ---
 
@@ -168,6 +170,7 @@ sg job log --commit <at least 8 characters>      # of the newest build of the co
 
 sg server add [<user>@]<host> --places <number> [--memory 90] [--for trials|queue] [--git ssh://git@host:2222 | --ssh <host>[:2222]] [--program <file>] [-- <command>...]
 sg server list | retire [<user>@]<host> [--now]
+sg server pause | resume [<user>@]<host>
 
 sg runner add <name> <new folder> --for <queue|trials> [--git ssh://git@host:2222 | --ssh <host>[:2222]]
 sg runner install [<folder>] --places <number> [--memory 90] [-- <command>...]
@@ -209,7 +212,8 @@ builders: build1 busy, build2 free (heard 22 min ago)
 The lines with `!` are what needs somebody; without one, the first line is `Nothing needs anybody.` They tell of: a
 queue which is paused, or switched off with PRs in it; builds which wait while no builder for them has asked for work
 for 10 minutes; a builder not heard for a minute longer than a lease (`lease_timeout_secs`; the use of a key is written
-down once a minute); a group whose build ended without a verdict and is tried again; and the PRs of the queue which wait
+down once a minute). A [paused builder](runner.md#add-a-builder) is marked `paused` in the last line and is not told as
+silent; builds which only paused ones would take are told as that. Further: a group whose build ended without a verdict and is tried again; and the PRs of the queue which wait
 for a reviewer, their author or an admin, the longest first, counted from the last change of what the queue says about
 them. PRs which the queue has thrown out are not listed: they are no longer in it.
 

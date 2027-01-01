@@ -228,6 +228,9 @@ pub struct ApiToken {
     pub last_used_at: Option<i64>,
     /// Set while its principal is disabled: the token is void, whatever the rest says.
     pub principal_disabled_at: Option<i64>,
+    /// Set while its principal is paused: the token is good for everything, but it is given no new job.
+    #[serde(default)]
+    pub principal_paused_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -828,6 +831,9 @@ pub struct QueueEntry {
     /// It waits for a build of the queue, and no builder for the queue is there. Only in the answer about one entry.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_builder: bool,
+    /// With `no_builder`: one would be there for it, but is paused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub builders_paused: bool,
     /// `paused` or `disabled`: the queue does nothing for it until an admin says so. Only in the answer about one entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<String>,
@@ -1300,6 +1306,9 @@ pub struct Job {
     /// the answer about one job.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_builder: bool,
+    /// With `no_builder`: one would be there for it, but is paused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub builders_paused: bool,
 }
 
 // ---------------------------------------------------------------------------

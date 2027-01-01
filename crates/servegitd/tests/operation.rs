@@ -3112,6 +3112,104 @@ async fn a_job_without_a_builder_says_so_until_one_is_there() {
     assert!(!nobody().await, "it has ended");
 }
 
+/// What a job that only paused builders would take says.
+const PAUSED: &str = "takes work: a paused one is there for it";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_builder_takes_no_new_build_and_says_so_wherever_it_is_missed() {
+    let mut site = Site::start(QUICK).await;
+    let admin = site.token.clone();
+    site.call(Method::POST, "/principals/runner/disable", json!({})).await;
+    // Two logins of one machine, as after `retire --now` of a machine which came back.
+    let first = site.worker_token("box", json!({})).await;
+    let second = site.worker_token("box_2", json!({})).await;
+    ok(site.push("HEAD:refs/heads/topic"));
+    let head = ok(site.git(&["rev-parse", "HEAD"]));
+    let trial = async |site: &Site| {
+        let made = site.call(Method::POST, "/repos/default/app/trials", json!({"commit_oid": head.trim()})).await;
+        format!("/repos/default/app/jobs/{}", made["id"])
+    };
+    let present = trial(&site).await;
+    let claimed = site.call_as(&first, Method::POST, "/jobs/claim", json!({"worker_id": "box-1"})).await;
+    let claim = async |site: &Site, key: &str| site.status_as(key, Method::POST, "/jobs/claim", json!({"worker_id": "box-2"})).await;
+    let cli = |site: &Site, args: &[&str]| ok(site.sg(&site.token, &[&["-R", "default/app"], args].concat()));
+
+    // Only an admin, and never the builder itself; a machine which the server does not know is no silent success.
+    for (key, args, code) in [(&first, ["server", "pause", "box"], 3), (&admin, ["server", "pause", "bo"], 4)] {
+        let out = site.sg(key, &args);
+        assert_eq!(out.status.code(), Some(code), "{args:?} {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let said = cli(&site, &["server", "pause", "ops@Box"]);
+    assert!(said.contains("box, box_2") && said.contains("sg server resume ops@Box"), "{said}");
+    assert_eq!(site.sg(&first, &["server", "resume", "box"]).status.code(), Some(3));
+    // The server itself refuses it too, not only the list of keys which the command reads first.
+    for path in ["/principals/box/resume", "/principals/box_2/pause"] {
+        assert_eq!(site.status_as(&first, Method::POST, path, json!({})).await, 403, "{path}");
+    }
+
+    // What waits is not taken, and it is said why.
+    let next = trial(&site).await;
+    assert_eq!((claim(&site, &first).await, claim(&site, &second).await), (204, 204));
+    let job = site.call(Method::GET, &next, json!({})).await;
+    assert_eq!((&job["state"], &job["no_builder"], &job["builders_paused"]), (&json!("queued"), &json!(true), &json!(true)), "{job}");
+    let id = next.rsplit('/').next().unwrap();
+    let view = cli(&site, &["job", "view", id]);
+    assert!(view.contains(PAUSED) && view.contains("sg server resume") && !view.contains("has asked for work"), "{view}");
+    site.waiting(&site.token, &["job", "wait", id, "--poll-secs", "1"]).await.until(PAUSED).await;
+
+    // The build which runs goes on to its verdict.
+    let (job_id, lease) = (claimed["job"]["id"].clone(), claimed["lease_token"].clone());
+    let beat = json!({"worker_id": "box-1", "lease_token": lease});
+    let beat = site.call_as(&first, Method::POST, &format!("/jobs/{job_id}/heartbeat"), beat).await;
+    assert_eq!(beat["cancelled"], json!(false), "{beat}");
+    let tree = ok(site.git(&["rev-parse", "HEAD^{tree}"]));
+    let report = json!({"worker_id": "box-1", "lease_token": claimed["lease_token"], "outcome": "completed",
+        "variant_results": [{"index": 0, "commit_oid": head.trim(), "tree_oid": tree.trim(), "test_runner_completed": true}]});
+    site.call_as(&first, Method::POST, &format!("/jobs/{job_id}/report"), report).await;
+    assert_eq!(site.call(Method::GET, &present, json!({})).await["state"], "passed");
+
+    // Paused is not silent, however long it has not been heard, and it stays paused.
+    let db = rusqlite::Connection::open(site.path("data/servegit.db")).unwrap();
+    db.execute("UPDATE api_tokens SET last_used_at = CAST(1000 * unixepoch('subsec') AS INTEGER) - ?1", [3_600_000]).unwrap();
+    site.restart_with("").await;
+    let list = cli(&site, &["server", "list"]);
+    assert!(list.lines().filter(|l| l.starts_with("box")).all(|l| l.contains("\tpaused")) && list.contains("box_2"), "{list}");
+    let status = cli(&site, &["status"]);
+    assert!(status.contains("box free, paused") && status.contains("box_2 free, paused"), "{status}");
+    assert!(!status.contains("is silent") && !status.contains("never been heard"), "{status}");
+    assert!(status.contains("builds takes work: a paused one is there for them; waiting: 1"), "{status}");
+    assert_eq!(claim(&site, &first).await, 204);
+
+    // One which is not paused takes it: then nothing says that nobody does.
+    let other = site.worker_token("other", json!({})).await;
+    assert_eq!(site.status_as(&other, Method::GET, "/principals/me", json!({})).await, 200);
+    let job = site.call(Method::GET, &next, json!({})).await;
+    assert!(job["no_builder"].is_null() && job["builders_paused"].is_null(), "{job}");
+    site.call(Method::POST, "/principals/other/disable", json!({})).await;
+
+    let said = cli(&site, &["server", "resume", "box"]);
+    assert!(said.contains("box, box_2"), "{said}");
+    assert!(!cli(&site, &["server", "list"]).contains("paused"));
+    assert_eq!(claim(&site, &second).await, 200);
+    let events = site.call(Method::GET, "/events?limit=500", json!({})).await.to_string();
+    assert!(events.contains("principal.paused") && events.contains("principal.resumed"), "{events}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pull_request_whose_queue_builders_are_paused_says_so() {
+    let site = Site::start(QUICK).await;
+    let reviewer = site.open_the_row().await;
+    site.call(Method::POST, "/principals/runner/disable", json!({})).await;
+    let key = site.worker_token("queue", json!({"kinds": ["queue_stage"]})).await;
+    assert_eq!(site.status_as(&key, Method::GET, "/principals/me", json!({})).await, 200);
+    ok(site.sg(&site.token, &["server", "pause", "queue"]));
+    let number = site.send_into_row(&reviewer, "alone").await;
+    let waiting = site.waiting(&site.token, &["pr", "wait", &number.to_string()]).await;
+    waiting.until(PAUSED).await;
+    let entry = site.call(Method::GET, &format!("/repos/default/app/pulls/{number}/queue-entry"), json!({})).await;
+    assert_eq!((&entry["no_builder"], &entry["builders_paused"]), (&json!(true), &json!(true)), "{entry}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
 async fn a_pull_request_in_a_queue_without_a_builder_says_so_once_and_lands_when_one_comes() {

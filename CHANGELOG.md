@@ -2,6 +2,10 @@
 
 ## Next
 
+- **Pause a builder.** `sg server pause <host>` gives the machine no new build, its running ones end with their verdict,
+  and `sg server resume <host>` takes it back. The server keeps it, so it holds over a restart and for a machine that does
+  not answer. `sg server list` and `sg status` show it, and a job that only paused builders would take says so. The first
+  start adds one column to the database.
 - **Builds of a commit.** `sg job log <job>` prints what the runner sent. `sg job list --commit <c>` has the builds of a
   commit, and `sg job log --commit <c>` the output of its newest one, however many builds came after.
 - **A backup only when something landed.** `sg backup --keep-in <folder> --at-least-every 1h` asks the server, which makes

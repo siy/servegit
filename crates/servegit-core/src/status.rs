@@ -42,7 +42,13 @@ pub enum Need {
     /// The repository has its queue switched off, and PRs are in it.
     QueueOff,
     /// Builds of one kind wait, and no builder for them has asked for work lately.
-    NoBuilder { builds: JobKind, waiting: Waiting },
+    NoBuilder {
+        builds: JobKind,
+        waiting: Waiting,
+        /// One would be there for them, but is paused.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        paused: bool,
+    },
     /// Not heard for longer than a lease. Only an admin gets this.
     SilentBuilder {
         name: String,
@@ -92,6 +98,9 @@ pub struct BuilderStatus {
     pub name: String,
     /// It runs a job, of any repository.
     pub busy: bool,
+    /// It is given no new job. Then it is not told as silent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heard_secs_ago: Option<u64>,
 }

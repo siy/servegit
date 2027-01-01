@@ -186,6 +186,26 @@ pub async fn retire(client: &Client, host: &str, now: bool) -> Result<(), CliErr
     Ok(())
 }
 
+/// Pauses every valid builder login of the machine, or lets them work again. Only the server is told: no ssh.
+pub async fn pause(client: &Client, host: &str, paused: bool) -> Result<(), CliErr> {
+    let machine = name_of(host)?;
+    let names: Vec<String> = builders(client).await?.into_iter().filter(|name| is_of(name, &machine)).collect();
+    if names.is_empty() {
+        return Err(CliErr::not_found(format!("{host}: the server has no valid builder login of this name; sg server list shows all")));
+    }
+    let what = if paused { "pause" } else { "resume" };
+    for name in &names {
+        let path = format!("/api/v1/principals/{name}/{what}");
+        client.step(&format!("{what} {name}")).send::<Value>(Method::POST, &path, None::<&()>).await?;
+    }
+    let names = names.join(", ");
+    match paused {
+        true => println!("{host} takes no new build, what it builds goes on to its verdict: paused {names}. Back to work: sg server resume {host}"),
+        false => println!("{host} takes builds again: resumed {names}"),
+    }
+    Ok(())
+}
+
 #[derive(Serialize)]
 pub struct Server {
     name: String,
@@ -194,6 +214,8 @@ pub struct Server {
     building: Vec<i64>,
     /// Right to the minute.
     last_heard: Option<i64>,
+    /// It is given no new job.
+    paused: bool,
 }
 
 impl Server {
@@ -201,11 +223,12 @@ impl Server {
         let kinds: Vec<&str> = self.kinds.iter().map(|kind| kind.as_str()).collect();
         let jobs: Vec<String> = self.building.iter().map(|id| format!("#{id}")).collect();
         format!(
-            "{}\ttakes {}\tbuilds {}\tlast heard {}",
+            "{}\ttakes {}\tbuilds {}\tlast heard {}{}",
             self.name,
             kinds.join(","),
             if jobs.is_empty() { "nothing".into() } else { jobs.join(" ") },
-            self.last_heard.map_or("never".into(), ago)
+            self.last_heard.map_or("never".into(), ago),
+            if self.paused { "\tpaused" } else { "" }
         )
     }
 }
@@ -222,6 +245,7 @@ pub async fn list(client: &Client, repo: Result<(String, String), CliErr>) -> Re
             name: token.principal,
             kinds: token.kinds,
             last_heard: token.last_used_at,
+            paused: token.principal_paused_at.is_some(),
         });
     }
     Ok(servers)

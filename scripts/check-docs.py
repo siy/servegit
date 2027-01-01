@@ -80,7 +80,7 @@ compare("route", routes, set(re.findall(r"^- `(GET|POST|PUT|PATCH|DELETE) +([^`?
 daemon = "".join(p.read_text() for p in sorted((ROOT / "crates/servegitd/src").glob("*.rs")))
 subjects = "approval|branch|flaky|issue|job|member|pr|principal|push|queue|repo|token|trial"
 events = set(re.findall(rf'"((?:{subjects})\.[a-z_]+)"', re.sub(r"insert_audit_tx\([^;]*;", "", daemon)))
-events -= {"principal.disable", "principal.enable"}  # actions of the audit log
+events -= {"principal.disable", "principal.enable", "principal.pause", "principal.resume"}  # actions of the audit log
 compare("event", events, set(re.findall(r"`([a-z]+\.[a-z_]+)`", re.search(r"^Key event types:.*", api, re.M)[0])))
 
 pages = ["README.md", "SKILL.md", *(f"docs/{n}.md" for n in ("api-and-cli", "issues", "operation", "queue", "runner"))]

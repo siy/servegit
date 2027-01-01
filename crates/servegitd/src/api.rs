@@ -29,6 +29,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/principals/{name}/tokens", post(create_token))
         .route("/api/v1/principals/{name}/disable", post(disable_principal))
         .route("/api/v1/principals/{name}/enable", post(enable_principal))
+        .route("/api/v1/principals/{name}/pause", post(pause_principal))
+        .route("/api/v1/principals/{name}/resume", post(resume_principal))
         .route("/api/v1/tokens", get(list_tokens))
         .route("/api/v1/tokens/revoke", post(revoke_token))
         // Repos & Members
@@ -443,6 +445,26 @@ async fn disable_principal(
     let auth = extract_auth(&state, &headers)?;
     auth.require_admin()?;
     Ok(Json(state.set_principal_disabled(auth.principal.id, &name, true)?))
+}
+
+async fn pause_principal(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> AppResult<Json<serde_json::Value>> {
+    let auth = extract_auth(&state, &headers)?;
+    auth.require_admin()?;
+    Ok(Json(state.set_principal_paused(auth.principal.id, &name, true)?))
+}
+
+async fn resume_principal(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> AppResult<Json<serde_json::Value>> {
+    let auth = extract_auth(&state, &headers)?;
+    auth.require_admin()?;
+    Ok(Json(state.set_principal_paused(auth.principal.id, &name, false)?))
 }
 
 async fn remove_ssh_key(
