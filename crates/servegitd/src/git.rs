@@ -202,6 +202,7 @@ pub async fn init_bare_repo(
     Ok(())
 }
 
+/// At the creation of a repository and at every start: an older one, or one from a backup, gets what it lacks.
 pub async fn configure_bare_repo(
     repo_path: &Path,
     max_push_bytes: u64,
@@ -211,6 +212,8 @@ pub async fn configure_bare_repo(
     let settings = [
         // Forced to the disk before git answers: loose objects, packs and refs. Git's default leaves out the first and the last.
         ("core.fsync", "committed,reference"),
+        // On a Mac git's default only hands the data to the drive, which may still hold it in its cache when the power goes.
+        ("core.fsyncMethod", "fsync"),
         ("gc.auto", "0"),
         ("receive.autogc", "false"),
         ("maintenance.auto", "false"),
@@ -218,7 +221,13 @@ pub async fn configure_bare_repo(
         ("transfer.fsckObjects", "true"),
         ("receive.maxInputSize", max_bytes_str.as_str()),
     ];
+    let list = run_git_output(Some(repo_path), &["config", "--local", "--list", "-z"], None, timeout_secs).await?;
+    let list = String::from_utf8_lossy(&list.stdout);
     for (key, val) in settings {
+        let there = format!("{}\n{val}", key.to_lowercase());
+        if list.split('\0').any(|setting| setting == there) {
+            continue;
+        }
         let out = run_git_output(Some(repo_path), &["config", key, val], None, timeout_secs).await?;
         if !out.status.success() {
             return Err(AppError::git(format!(

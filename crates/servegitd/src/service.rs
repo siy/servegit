@@ -2274,6 +2274,10 @@ impl AppState {
                 Ok(removed) => tracing::warn!(repo = repo.name, removed, "removed what killed git processes left"),
                 Err(e) => tracing::warn!(repo = repo.name, "leftovers of killed git processes stay: {e}"),
             }
+            let path = self.repo_path(&repo.org, &repo.name);
+            if let Err(e) = git::configure_bare_repo(&path, self.config.max_push_bytes, self.config.git_timeout_secs).await {
+                tracing::warn!(repo = repo.name, "the settings of this repository are not as they should be: {e}");
+            }
         }
 
         // CRITICAL: Reconcile pending `ref_ops` BEFORE closing leftover `in_progress` idempotency keys

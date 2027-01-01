@@ -45,7 +45,7 @@ jobs:
         run: cargo build --bins --locked
 
       - name: Run workspace tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Run the tests that need root
         if: runner.os == 'Linux'

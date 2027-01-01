@@ -2155,6 +2155,21 @@ async fn a_start_removes_what_killed_git_processes_left() {
     ok(site.push("HEAD:refs/heads/large"));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_gives_an_older_repository_the_settings_of_a_new_one() {
+    let mut site = Site::start("").await;
+    let git = |args: &[&str]| ok(Command::new("git").arg("--git-dir").arg(site.repo()).arg("config").args(args).output().unwrap());
+    let sorted = |list: String| { let mut lines: Vec<_> = list.lines().map(String::from).collect(); lines.sort(); lines };
+    let new = sorted(git(&["--local", "--list"]));
+    git(&["--unset", "core.fsync"]);
+    git(&["--unset", "core.fsyncMethod"]);
+    git(&["receive.maxInputSize", "1"]);
+    assert_ne!(sorted(git(&["--local", "--list"])), new);
+    site.restart_with("").await;
+    let now = ok(Command::new("git").arg("--git-dir").arg(site.repo()).args(["config", "--local", "--list"]).output().unwrap());
+    assert_eq!(sorted(now), new);
+}
+
 /// Whoever restarts a killed server does not wait until the kernel is done with it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_waits_for_the_server_before_it_but_not_for_ever() {
@@ -2589,8 +2604,9 @@ async fn issue_view_shows_the_text_and_the_comments_oldest_first() {
 
     // By the clock of the system's `date`, not by our own sum.
     let head = |c: &Value| {
-        let seconds = format!("@{}", c["created_at"].as_i64().unwrap() / 1000);
-        let date = Command::new("date").args(["-u", "-d", &seconds, "+%Y-%m-%d %H:%M UTC"]).output().unwrap();
+        let seconds = (c["created_at"].as_i64().unwrap() / 1000).to_string();
+        let when = if cfg!(target_os = "macos") { ["-r".into(), seconds] } else { ["-d".into(), format!("@{seconds}")] };
+        let date = Command::new("date").arg("-u").args(when).arg("+%Y-%m-%d %H:%M UTC").output().unwrap();
         format!("{}, {}:", c["author"].as_str().unwrap(), String::from_utf8(date.stdout).unwrap().trim())
     };
     let expected = [

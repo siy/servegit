@@ -2356,8 +2356,10 @@ async fn one_pr_that_git_cannot_take_does_not_stop_the_others() {
 async fn database_objects_and_refs_are_forced_to_the_disk() {
     let h = TestHarness::start().await;
     h.demo(one_approval(), ["a"]).await;
-    let full: i64 = h.server.state.db.with_conn(|c| Ok(c.query_row("PRAGMA synchronous", [], |r| r.get(0))?)).unwrap();
-    assert_eq!(full, 2);
+    for (pragma, wanted) in [("synchronous", 2), ("fullfsync", 1)] {
+        let is: i64 = h.server.state.db.with_conn(|c| Ok(c.query_row(&format!("PRAGMA {pragma}"), [], |r| r.get(0))?)).unwrap();
+        assert_eq!(is, wanted, "{pragma}");
+    }
 
     let bare = h.server.state.repo_path("default", "demo");
     let trace = bare.join("trace");

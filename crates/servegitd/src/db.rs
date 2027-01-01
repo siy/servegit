@@ -341,6 +341,8 @@ impl Db {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         // A landing or a cancelled approval that was answered is there after a power cut.
         conn.pragma_update(None, "synchronous", "FULL")?;
+        // On a Mac a plain fsync leaves the data in the cache of the drive. Elsewhere this changes nothing.
+        conn.pragma_update(None, "fullfsync", "ON")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000i64)?;
         conn.execute_batch(SCHEMA_SQL)?;
