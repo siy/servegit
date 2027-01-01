@@ -6,7 +6,8 @@ The runner claims a job, checks its commit out, runs one command on it and repor
 
 A builder is a machine with Linux, systemd, git and ssh; no compiler and no container engine is needed for the runner.
 It has to reach the server: [the addresses](#the-addresses-of-the-server). `add` tests that from there before it installs
-anything; if there is no way, make one first, a private network or a tunnel with ssh. You need a login there with ssh,
+anything; if it sees only the SSH port, add
+`--ssh HOST:2222`; if nothing, see [a server that nobody reaches](#a-server-that-nobody-reaches). You need a login there with ssh,
 as root or with sudo, and here one as an admin of the server (`sg auth login`). With the number of builds it can bear at
 the same moment:
 
@@ -34,7 +35,7 @@ release for the builder: `--program FILE`.
 
 | It says | Do this, then type the line again |
 |---|---|
-| `does not reach the server` and an address | nothing has been installed; say the address that is right from there, `sg --url URL server add ...`, for git with `--git URL` |
+| `does not reach the server` and an address | nothing has been installed; say the address that is right from there, `sg --url URL server add ...`, for git with `--git URL`; or `--ssh HOST:2222` if only that port can be reached |
 | `the server does not answer`, `git cannot read` | the addresses in `/etc/servegit-runner/runner.toml` on the builder have to be right from there: no `127.0.0.1` if the server is another machine |
 | `the server refuses their token` | somebody has disabled its login: `sg server retire` first |
 | `does not stay up:` and a reason | the reason is a way for a build to reach the token. Mostly: use `https`, or a port below 1024 |
@@ -63,11 +64,29 @@ sg runner remove                                                    # there, to 
 sg principal disable builder1                                       # here, after that: token and key are void
 ```
 
+### On the machine of the server
+
+The server and a builder can share one machine; for a small team that is all it takes. There, as root, with `sg` logged in
+as an admin:
+
+```sh
+sg runner add here ./here --for queue -R default/demo --ssh 127.0.0.1:2222
+sg runner install ./here --places 2 --memory 50 -- sh ci/build.sh
+```
+
+- **Leave something for the server.** `--memory 50` gives all builds together half of the memory; without it they may take
+  90 percent. They share the processors and the disk with the server too, so begin with few places.
+- The builds run as users of their own. They can read neither the data folder of the server nor the token of the runner.
+- **One machine for the queue, another one for trials** is safer: a trial runs code that nobody has approved, here beside
+  your server and beside the builds that decide about `main`. Keep the machine of the server for `--for queue`, and take
+  trials to [another one](#add-a-builder), or do without them.
+- `sg runner remove` and then `sg principal disable here` end it. When you need more, add a builder; this one may stay.
+
 ## What the installation is
 
 - The folder of `sg runner add`, moved to `/etc/servegit-runner`, for root only. `runner.toml` in it has the name, the
   repository, the address of the server and the one of git: `ssh://git@HOST:2222` with the host of the server, or what
-  `--git` says. `known_hosts` has the server's SSH key, as the server itself has told it.
+  `--git` says; with `--ssh` both are the SSH port. `known_hosts` has the server's SSH key, as the server itself has told it.
 - The program at `/usr/local/bin/sg`, unless it was started from below `/usr`. `sg runner remove` leaves it there.
 - For each place a user, `build1` and so on, and a service, `servegit-runner@1` and so on, with its files in
   `/var/lib/servegit-runner/1`. The runner is started by root, the builds are not.
@@ -106,6 +125,35 @@ docker run --init --sysctl net.ipv4.ip_unprivileged_port_start=1024 ...
 ```
 
 ## The addresses of the server
+
+**One port is enough.** With `ssh_addr = "0.0.0.0:2222"` and nothing else open, `--ssh git.example.org:2222` at `sg server
+add` and at `sg runner add` makes a builder that asks for work through the SSH port too. All of it is encrypted, and the
+token goes only to a server with the right SSH key. People use `ssh://git@git.example.org:2222` at `sg auth login`. Then
+nothing of the following is needed but the first half of step 1.
+
+### A server that nobody reaches
+
+It stands in an office behind a router, and the builder is rented. The server can reach the builder, so it makes the way,
+with a login of its own there; as a service on the machine of the server:
+
+```
+[Unit]
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=ssh -NT -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -R 127.0.0.1:2222:127.0.0.1:2222 way@build1.example.org
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Then `sg server add ops@build1.example.org --places 4 --ssh 127.0.0.1:2222`. If a build takes this port there while the way
+is down, it gets no token: it has not the key of the server.
+
+### With HTTP
 
 The server listens on `127.0.0.1` only, until its `servegit.toml` says otherwise. With `git.example.org` for the server:
 

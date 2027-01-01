@@ -63,7 +63,8 @@ The admin reads changes with git before approving them, and for that needs an SS
 `sg principal add-key admin --title desk --file KEY.pub`.
 
 **4. A runner for the merge queue.** It builds as a user of its own. The build here is `true`, which is always green; put
-your command in its place, for example `sh ci/build.sh`. If a machine of its own is to build, leave this step out and add
+your command in its place, for example `sh ci/build.sh`. The server and this runner share the machine; [more places, and how much memory they
+may take](runner.md#on-the-machine-of-the-server). If a machine of its own is to build, leave this step out and add
 that one now: `sg server add [<user>@]<host> --places 1 --for queue -R default/demo -- true`
 ([a builder](runner.md#add-a-builder)). The address of the server must be one that it reaches.
 
@@ -129,8 +130,8 @@ One process, `servegitd`, and one folder with everything in it: `data_dir`. The 
 and at each start the server closes it to all others.
 
 `SIGTERM` stops it: it takes no new work and gives the running work 15 seconds. `GET /healthz` answers without a token
-while HTTP is served. HTTP is not encrypted: leave it on the loopback address, or put a proxy with TLS or a private
-network in front.
+while HTTP is served. HTTP is not encrypted: leave it on the loopback address. Others then reach it through the SSH port,
+with `ssh://git@HOST:2222` as the address of the server; or put a proxy with TLS or a private network in front.
 
 **A newer version.** Stop the server, take a [backup](#backup), put the new programs in place, start it. The first start
 brings the database up to date; there is no way back but the backup. Coming from 0.1.0: branches that were there belong to
@@ -218,7 +219,7 @@ them and what it leaves out goes back to the default ([example](queue.md#approva
 | `trial_ref_retention_secs` | 86400 (a day) | how long the commits of an ended trial are kept |
 | **repository, under `queue`** | | |
 | `enabled` | `true` | `false`: PRs can be put in the row, nothing else happens |
-| `paused` | `false` | `true`: no new group is started, a running one still lands |
+| `paused` | `false` | `true`: no new group is started, a running one still lands. `sg queue pause` and `sg queue resume` |
 | `max_batch_size` | 8 | PRs in one group, 1 to 64 |
 | `max_speculative_batches` | 2 | groups built at once, 1 to 8 |
 | `stages` | one, name and profile `merge` | [the builds of a group](queue.md#stages), 1 to 8 |
@@ -245,6 +246,39 @@ try it again. A request whose body has not arrived holds nothing up; after 60 se
 configuration file and the logs of builds.
 
 `verify` needs the space of the whole archive, unpacked. An archive that was cut off is refused.
+
+### On another machine
+
+A backup on the disk of the server dies with it. On a second machine, which needs `sg` and a way to the server, a timer
+fetches one each hour. Here, as an admin, a login that can do nothing else:
+
+```sh
+sg principal create keeper --kind service
+sg principal mint-token keeper --token-name backup --scopes backup        # prints the token
+```
+
+There, once, as the user who shall keep them, and then the line for `crontab -e`:
+
+```sh
+sg auth login --url https://git.example.org --token sg_...
+```
+
+```
+7 * * * *  /usr/local/bin/sg backup --keep-in /backup/servegit --verify
+```
+
+The folder has a file for each archive, named by its moment in UTC, `servegit-20300131T180700Z.tar`, for this user only. The
+newest 24 stay, and of each of the last 14 days the last one: `--last` and `--days` say other numbers. Files with other names
+stay. An archive counts only when it is there as a whole; with `--verify` it has been restored beside the others before, which
+needs the program `servegitd` and the space. If anything fails, no old one goes. If this machine reaches the SSH port only,
+the address is `ssh://git@git.example.org:2222`, and the login needs a key: `--key KEY.pub` at `principal create`.
+
+**Somebody has to notice when none comes any more.** This ends with 1 if the newest one is older than three hours or there
+is none, and asks no server; give it to what watches your machines:
+
+```sh
+sg backup --check /backup/servegit --max-age-hours 3
+```
 
 ### Restore
 

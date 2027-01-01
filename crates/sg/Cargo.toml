@@ -17,6 +17,7 @@ reqwest = { workspace = true, features = ["blocking"] }
 toml.workspace = true
 futures-core.workspace = true
 tokio-stream.workspace = true
+russh.workspace = true
 
 # The runner: fork, users, signals and waiting as safe calls; rustix has neither fork nor users.
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -4,7 +4,8 @@
 
 - **Header**: `Authorization: Bearer <token>`
 - **Idempotency**: Mutating endpoints accept `Idempotency-Key: <key>`. Replaying the same key with the same `(method, path+query, body)` replays the stored response; reusing the same key with a different request returns `409 Conflict` (`idempotency_key_conflict`). Concurrent in-flight duplicates return `409` (`idempotency_in_progress`). A token is never kept: repeating the request that made one returns `409` (`conflict`); revoke that token and make another one. If the server was killed before it answered, the same key returns `409` (`conflict`): the call may have been done, so [look before you repeat it](operation.md#after-a-crash) with a new key.
-- **Token scopes**: `repo:read`, `repo:write`, `ci:worker`, `admin`. `branch:land` is still accepted and opens no more than `repo:read`.
+- **Token scopes**: `repo:read`, `repo:write`, `ci:worker`, `backup` (only the call for a backup, of the whole server), `admin`. `branch:land` is still accepted and opens no more than `repo:read`.
+- **Through the SSH port**: whoever has a valid SSH key gets a connection to this API by the command `servegit-api` in the place of one of git. The token is needed as always. `sg` does that for an address like `ssh://git@HOST:2222`; the key of the server has to be in `~/.ssh/known_hosts`, and its own key is the one in `$SERVEGIT_SSH_KEY`, or one of the agent, or `~/.ssh/id_ed25519`, `id_ecdsa` or `id_rsa` without a passphrase.
 - **Repo roles**: `read`, `ci_worker`, `write`, `land` (`write`, and may name flaky tests), `admin`. Effective permission is the intersection of token scopes and repo role.
 
 ## Error Format & Deterministic `sg` Exit Codes
@@ -31,8 +32,10 @@ All HTTP errors return:
 | `quota_exceeded` | 429 | `6` |
 | `git_error` / `internal` | 500 | `1` |
 
-Two codes say nothing about the build: `7`, a command that waits has not reached the server for 30 minutes; `8`, `sg job
-wait` or `sg pr wait` has waited for 30 minutes in which no builder for it was there.
+Two codes say nothing about the build: `7`, a command that waits has not reached the server for 30 minutes, or has met
+a fault of it that has no other code; `8`, `sg job wait` or `sg pr wait` has waited for 30 minutes in which no builder for
+it was there, or the queue was paused. With these two commands `1` is the end that is not the good one: red, closed, or
+somebody has to act.
 
 ---
 
@@ -56,7 +59,7 @@ wait` or `sg pr wait` has waited for 30 minutes in which no builder for it was t
 - `PUT  /api/v1/repos/{org}/{repo}/members/{principal}` *(admin)*
 - `DELETE /api/v1/repos/{org}/{repo}/members/{principal}` *(admin)* — it has no role there from the next request and git command on, and its approvals do not count. Tokens and keys stay for other repositories.
 - `PUT  /api/v1/repos/{org}/{repo}/branch-owner` *(admin)* — `{ "branch": "...", "principal": "..." }`. A branch belongs to whoever pushed it first; only the owner and admins may push to it or delete it. This call gives it to somebody else. Tags, and branches that nobody pushed, are for admins only.
-- `POST /api/v1/backup` *(admin)* — the running server, all repositories and its host key as one tar archive, in the body of the answer (`sg backup`).
+- `POST /api/v1/backup` *(admin, or scope `backup`)* — the running server, all repositories and its host key as one tar archive, in the body of the answer (`sg backup`).
 
 ### Pull Requests, Stacks & Approvals
 - `POST /api/v1/repos/{org}/{repo}/pulls` *(write)* — accepts `title`, `body`, `head_branch`, `base_branch`, `merge_strategy` (`squash|merge|rebase`), optional `depends_on_pr`, `meta`.
@@ -72,8 +75,10 @@ No call and no push moves a protected branch: only the merge queue does. The fir
 ### Merge Queue & Flaky Tests
 - `POST /api/v1/repos/{org}/{repo}/pulls/{number}/enqueue` *(write)* — `{ "priority": 10 }`
 - `POST /api/v1/repos/{org}/{repo}/pulls/{number}/dequeue` *(author or admin)*
-- `GET  /api/v1/repos/{org}/{repo}/pulls/{number}/queue-entry` *(read)* — the last entry of this PR in the queue, also when it was evicted or dequeued; 404 if it never was in it. `"no_builder": true` while it waits for a build and no builder for the queue is there, as for a job
-- `GET  /api/v1/repos/{org}/{repo}/queue?branch=main` *(read)*
+- `GET  /api/v1/repos/{org}/{repo}/pulls/{number}/queue-entry` *(read)* — the last entry of this PR in the queue, also when it was evicted or dequeued; 404 if it never was in it. `"no_builder": true` while it waits for a build and no builder for the queue is there, as for a job; `"held": "paused"` or `"disabled"` while the queue is
+- `GET  /api/v1/repos/{org}/{repo}/queue?branch=main` *(read)* — `paused`, `enabled`, the entries and the groups
+- `POST /api/v1/repos/{org}/{repo}/queue/pause` *(admin)* — changes `queue.paused` and no other setting
+- `POST /api/v1/repos/{org}/{repo}/queue/resume` *(admin)*
 - `POST /api/v1/repos/{org}/{repo}/flaky-tests` *(role `land`, scope `repo:write`)* — `{ "test_name": "...", "associated_paths": ["net/**"], "expires_in_secs": 86400 }`
 - `GET  /api/v1/repos/{org}/{repo}/flaky-tests` *(read)*
 
@@ -105,7 +110,7 @@ stream that is silent for longer is broken, or something on the way holds it bac
 
 Every answer has the header `servegit-newest-event`: the number of the server's newest event. If it is lower than the one you ask from, the server was restored from a backup. It was too if `servegit-event-time` is not the `created_at` of the event you ask from: another event has its number now. (That header is not there if there is no such event; if you ask from beyond the newest, it is about the newest.)
 
-Key event types: `token.revoked`, `principal.disabled`, `principal.enabled`, `principal.key_removed` (admins only), `repo.member_removed`, `push.received`, `pr.created`, `pr.updated`, `pr.approved`, `approval.carried_over`, `approval.cancelled`, `pr.restacked`, `pr.restack_conflict`, `pr.merged`, `branch.landed`, `job.created`, `job.claimed`, `job.requeued`, `job.cancel_requested`, `job.finished`, `queue.enqueued`, `queue.dequeued`, `queue.batch_created`, `queue.stage_advanced`, `queue.flaky_retry`, `queue.bisecting`, `queue.batch_invalidated`, `queue.evicted`, `issue.created`, `issue.updated`, `issue.claimed`, `issue.released`, `issue.commented`, `issue.closed`, `issue.unblocked`.
+Key event types: `token.revoked`, `principal.disabled`, `principal.enabled`, `principal.key_removed` (admins only), `repo.member_removed`, `push.received`, `pr.created`, `pr.updated`, `pr.approved`, `approval.carried_over`, `approval.cancelled`, `pr.restacked`, `pr.restack_conflict`, `pr.merged`, `branch.landed`, `job.created`, `job.claimed`, `job.requeued`, `job.cancel_requested`, `job.finished`, `queue.enqueued`, `queue.dequeued`, `queue.batch_created`, `queue.stage_advanced`, `queue.flaky_retry`, `queue.bisecting`, `queue.batch_invalidated`, `queue.evicted`, `queue.paused`, `queue.resumed`, `issue.created`, `issue.updated`, `issue.claimed`, `issue.released`, `issue.commented`, `issue.closed`, `issue.unblocked`.
 
 ---
 
@@ -146,6 +151,8 @@ sg pr dequeue <n>
 sg pr wait <n>
 
 sg queue status [--branch main]
+sg queue pause
+sg queue resume
 sg flaky add <test_name> --path <glob> [--expires-in-secs 604800]
 sg flaky list
 
@@ -153,10 +160,10 @@ sg trial create --commit <oid> [--base main] [--expect-fail <test>]... [--profil
 sg trial create --variants-file variants.json [--profile quick]
 sg job list [--kind k] [--state s] [--limit 50] | view <id> | cancel <id> | wait <id> [--poll-secs 2]
 
-sg server add [<user>@]<host> --places <number> [--memory 90] [--for trials|queue] [--git ssh://git@host:2222] [--program <file>] [-- <command>...]
+sg server add [<user>@]<host> --places <number> [--memory 90] [--for trials|queue] [--git ssh://git@host:2222 | --ssh <host>[:2222]] [--program <file>] [-- <command>...]
 sg server list | retire [<user>@]<host> [--now]
 
-sg runner add <name> <new folder> --for <queue|trials> [--git ssh://git@host:2222]
+sg runner add <name> <new folder> --for <queue|trials> [--git ssh://git@host:2222 | --ssh <host>[:2222]]
 sg runner install [<folder>] --places <number> [--memory 90] [-- <command>...]
 sg runner remove [--now]
 sg runner start <folder> (--build-user <user> | --command-isolates) [--work <folder>] [--name <name>] [--time-limit 3600] [--cache <folder>] [--until 2030-01-31T18:00] [--server <url>] [--git <url>] [--token-file <file>] [--ssh-key <file>] -- <command>...
@@ -173,4 +180,6 @@ sg watch --mine [--since <seq>]
 sg events [--since 0] [--limit 100] [--follow] [--all]
 
 sg backup --output <file>
+sg backup --keep-in <folder> [--last 24] [--days 14] [--verify]
+sg backup --check <folder> [--max-age-hours 26]
 ```

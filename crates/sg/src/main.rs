@@ -3,9 +3,11 @@ macro_rules! println {
     ($($text:tt)*) => {{ $crate::say(format_args!($($text)*)); }};
 }
 
+mod copies;
 mod runner;
 mod server;
 mod watch;
+mod way;
 
 use clap::{Parser, Subcommand};
 use reqwest::Method;
@@ -108,9 +110,30 @@ enum Commands {
         cmd: ServerCmd,
     },
     /// Save the running server, all repositories and its host key, as one tar archive (admin)
+    ///
+    /// With --keep-in it is for a timer on another machine: a new archive in that folder, and the old ones that are too many go.
+    /// The token needs the scope `backup` only. --check says how old the newest one is, and asks no server.
+    #[command(group(clap::ArgGroup::new("what").required(true).args(["output", "keep_in", "check"])))]
     Backup {
         #[arg(long)]
-        output: PathBuf,
+        output: Option<PathBuf>,
+        #[arg(long, value_name = "FOLDER")]
+        keep_in: Option<PathBuf>,
+        /// With --keep-in: so many of the newest stay
+        #[arg(long, default_value_t = 24, requires = "keep_in", value_parser = clap::value_parser!(u32).range(1..))]
+        last: u32,
+        /// With --keep-in: and the last one of each of so many days
+        #[arg(long, default_value_t = 14, requires = "keep_in")]
+        days: u32,
+        /// With --keep-in: a new archive is restored beside it and looked at before it counts; needs the program servegitd
+        #[arg(long, requires = "keep_in")]
+        verify: bool,
+        /// Ends with 1 if the newest archive in this folder is too old, or there is none
+        #[arg(long, value_name = "FOLDER")]
+        check: Option<PathBuf>,
+        /// With --check: what is too old
+        #[arg(long, default_value_t = 26, requires = "check")]
+        max_age_hours: u32,
     },
     /// Run on, and print one short line for each event about your own pull requests and jobs
     ///
@@ -308,6 +331,10 @@ enum QueueCmd {
         #[arg(long)]
         branch: Option<String>,
     },
+    /// Start no more builds of groups; what is under test goes on and may still land (admin)
+    Pause,
+    /// Go on after `sg queue pause` (admin)
+    Resume,
 }
 
 #[derive(Subcommand)]
@@ -502,6 +529,9 @@ enum RunnerCmd {
         /// Where the runner fetches from; without it ssh://git@HOST:2222, with the host of the server's URL
         #[arg(long)]
         git: Option<String>,
+        /// The runner reaches the server, and git too, at the server's SSH port and nowhere else. Port 2222 if none is said
+        #[arg(long, value_name = "HOST:PORT", conflicts_with = "git")]
+        ssh: Option<String>,
     },
     /// Claim build jobs, run COMMAND on each commit, report the verdicts (Linux)
     ///
@@ -629,6 +659,10 @@ enum ServerCmd {
         /// Where the builder fetches from; without it ssh://git@HOST:2222, with the host of the server's URL
         #[arg(long)]
         git: Option<String>,
+        /// It reaches the server, and git too, at the server's SSH port and nowhere else. For a server that other machines
+        /// see only there: all of it is encrypted, and the server is known by its key. Port 2222 if none is said
+        #[arg(long, value_name = "HOST:PORT", conflicts_with = "git")]
+        ssh: Option<String>,
         /// The sg for that machine, if this one does not run there
         #[arg(long, value_name = "FILE")]
         program: Option<PathBuf>,
@@ -706,6 +740,9 @@ fn ago(ms: i64) -> String {
 
 struct Client {
     http: reqwest::Client,
+    /// The server as the user has named it: what others are told.
+    address: String,
+    /// Where the requests go: the same, or the near end of the way through its SSH port.
     base_url: String,
     token: String,
     idem_key: Option<String>,
@@ -748,6 +785,7 @@ impl Client {
     fn step(&self, what: &str) -> Client {
         Client {
             http: self.http.clone(),
+            address: self.address.clone(),
             base_url: self.base_url.clone(),
             token: self.token.clone(),
             idem_key: self.idem_key.as_ref().map(|k| format!("{k}:{what}")),
@@ -1059,7 +1097,13 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
         return Ok(());
     }
 
-    let base_url = cli
+    if let Commands::Backup { check: Some(folder), max_age_hours, .. } = &cli.command {
+        let kept = copies::check(folder, *max_age_hours)?;
+        print_output(cli.json, &kept, || kept.text());
+        return Ok(());
+    }
+
+    let address = cli
         .url
         .or(cfg.url)
         .ok_or_else(|| CliErr::usage("missing server URL (pass --url, SERVEGIT_URL, or `sg auth login`)"))?;
@@ -1068,12 +1112,12 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
         .or(cfg.token)
         .ok_or_else(|| CliErr::usage("missing token (pass --token, SERVEGIT_TOKEN, or `sg auth login`)"))?;
 
-    let http = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| CliErr::generic(e.to_string()))?;
+    let base_url = if way::is_ssh(&address) { way::open(&address, way::Keys::Own, true)? } else { address.clone() };
+    let http = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10));
+    let http = if way::is_ssh(&address) { http.no_proxy() } else { http };
     let client = Client {
-        http,
+        http: http.build().map_err(|e| CliErr::generic(e.to_string()))?,
+        address,
         base_url,
         token,
         idem_key: cli.idempotency_key,
@@ -1091,7 +1135,12 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
         }
         Commands::Auth { cmd: AuthCmd::Login { .. } } => unreachable!(),
 
-        Commands::Backup { output } => {
+        Commands::Backup { keep_in: Some(folder), last, days, verify, .. } => {
+            let kept = copies::keep(&client, copies::Keep { folder, last: last as usize, days: days.into(), verify }).await?;
+            print_output(cli.json, &kept, || kept.text());
+        }
+        Commands::Backup { output, .. } => {
+            let output = output.ok_or_else(|| CliErr::usage("--output or --keep-in"))?;
             let bytes = client.save("/api/v1/backup", &output).await?;
             print_output(cli.json, &serde_json::json!({ "output": output, "bytes": bytes }), || {
                 format!("{bytes} bytes written to {}", output.display())
@@ -1210,9 +1259,10 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
             print_output(cli.json, &t, || format!("Token {} '{}' of {} is withdrawn", t.id, t.name, t.principal));
         }
 
-        Commands::Runner { cmd: RunnerCmd::Add { name, folder, purpose, git } } => {
+        Commands::Runner { cmd: RunnerCmd::Add { name, folder, purpose, git, ssh } } => {
+            let at = runner::At::new(&client, git, ssh)?;
             let repo = resolve_repo(cli.repo.as_deref());
-            let made = runner::add(&client, repo, &name, &folder, purpose.as_deref(), git).await?;
+            let made = runner::add(&client, repo, &name, &folder, purpose.as_deref(), at).await?;
             print_output(cli.json, &made, || made.text());
         }
         Commands::Runner { .. } => unreachable!("main runs these"),
@@ -1220,8 +1270,9 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
         Commands::Server { cmd } => {
             let repo = resolve_repo(cli.repo.as_deref());
             match cmd {
-                ServerCmd::Add { host, places, memory, purpose, git, program, command } => {
-                    let setup = server::Setup { places, memory, purpose, git, program, command };
+                ServerCmd::Add { host, places, memory, purpose, git, ssh, program, command } => {
+                    let at = runner::At::new(&client, git, ssh)?;
+                    let setup = server::Setup { places, memory, purpose, at, program, command };
                     server::add(&client, repo, &host, setup).await?
                 }
                 ServerCmd::Retire { host, now } => server::retire(&client, &host, now).await?,
@@ -1544,6 +1595,16 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
             }
         }
 
+        Commands::Queue { cmd: cmd @ (QueueCmd::Pause | QueueCmd::Resume) } => {
+            let (org, name) = resolve_repo(cli.repo.as_deref())?;
+            let (word, now) = if matches!(cmd, QueueCmd::Pause) { ("pause", "is paused") } else { ("resume", "goes on") };
+            let st: QueueStatusResponse = client.send(Method::POST, &format!("/api/v1/repos/{org}/{name}/queue/{word}"), None::<&()>).await?;
+            print_output(cli.json, &st, || {
+                let building = if st.active_batches.is_empty() { String::new() } else { format!("; under test: {}", st.active_batches.len()) };
+                format!("The queue of {org}/{name} {now}{building}; PRs in it: {}", st.entries.len())
+            });
+        }
+
         Commands::Queue {
             cmd: QueueCmd::Status { branch },
         } => {
@@ -1560,6 +1621,9 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                 st.active_batches.len(),
                 st.entries.len()
             );
+            if !st.enabled {
+                text += " switched off (queue.enabled)";
+            }
             for group in st.active_batches.iter().filter(|_| !cli.json) {
                 let prs: Vec<String> = group.pr_specs.iter().map(|pr| format!("#{}", pr.number)).collect();
                 text += &format!("\n  {}: ", prs.join(" "));

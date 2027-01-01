@@ -2342,6 +2342,7 @@ dependencies = [
  "futures-core",
  "nix",
  "reqwest",
+ "russh",
  "serde",
  "serde_json",
  "servegit-core",

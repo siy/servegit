@@ -68,6 +68,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/repos/{org}/{repo}/pulls/{number}/queue-entry", get(get_queue_entry))
         .route("/api/v1/repos/{org}/{repo}/queue", get(get_queue_status))
+        .route("/api/v1/repos/{org}/{repo}/queue/pause", post(pause_queue))
+        .route("/api/v1/repos/{org}/{repo}/queue/resume", post(resume_queue))
         .route(
             "/api/v1/repos/{org}/{repo}/flaky-tests",
             post(upsert_flaky_test).get(list_flaky_tests),
@@ -150,7 +152,11 @@ async fn hold_gate(State(state): State<AppState>, req: Request, next: Next) -> R
 
 /// The archive as it is written. It breaks off when `tar` fails.
 async fn backup(State(state): State<AppState>, headers: HeaderMap) -> AppResult<Response> {
-    extract_auth(&state, &headers)?.require_admin()?;
+    let auth = extract_auth(&state, &headers)?;
+    // For a machine that keeps the archives and may do nothing else here. Only an admin gives such a token.
+    if !auth.scopes.contains(&TokenScope::Backup) {
+        auth.require_admin()?;
+    }
     let snapshot = crate::backup::snapshot(&state).await?;
     let mut tar = snapshot.tar().stdout(std::process::Stdio::piped()).spawn()?;
     let mut archive = tar.stdout.take().expect("piped");
@@ -913,6 +919,27 @@ async fn get_queue_status(
     let branch = q.branch.unwrap_or_else(|| repo.default_branch.clone());
     let status = state.get_queue_status(&repo, &branch)?;
     Ok(Json(status))
+}
+
+async fn pause_queue(state: State<AppState>, headers: HeaderMap, path: Path<(String, String)>) -> AppResult<Json<QueueStatusResponse>> {
+    set_paused(state, headers, path, true)
+}
+
+async fn resume_queue(state: State<AppState>, headers: HeaderMap, path: Path<(String, String)>) -> AppResult<Json<QueueStatusResponse>> {
+    set_paused(state, headers, path, false)
+}
+
+fn set_paused(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name)): Path<(String, String)>,
+    paused: bool,
+) -> AppResult<Json<QueueStatusResponse>> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::Admin, RepoRole::is_admin)?;
+    let repo = state.pause_queue(auth.principal.id, &repo, paused)?;
+    Ok(Json(state.get_queue_status(&repo, &repo.default_branch)?))
 }
 
 async fn upsert_flaky_test(

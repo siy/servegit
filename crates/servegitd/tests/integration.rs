@@ -1897,6 +1897,11 @@ async fn a_cut_off_list_of_files_is_approved_only_under_a_rule_for_all() {
     assert_eq!(h.approve(&b, two).await, StatusCode::OK);
     assert!(!h.approved(&b, two).await);
 
+    // A longer list reaches what was looked at before, too: now the file is seen, and named.
+    h.configure(|c| c.changed_files_limit = 2).await;
+    let status = h.ok("GET", &format!("repos/default/demo/pulls/{two}/approvals"), &b.token, json!({})).await;
+    assert_eq!(status["missing_rules"][0]["path_glob"], "no rule covers src/hidden.txt", "{status}");
+
     let mut all = h.server.state.get_repo("default", "demo").unwrap().config;
     all.approval_rules = vec![docs, PathApprovalRule { path_glob: "**".into(), required_count: 1, required_approvers: vec![] }];
     h.ok("PATCH", "repos/default/demo/config", &h.admin_token, serde_json::to_value(&all).unwrap()).await;
@@ -2561,6 +2566,71 @@ async fn the_second_group_goes_through_its_stages_meanwhile() {
     assert_eq!((h.pr(one).state, h.pr(two).state), (PrState::Open, PrState::Open));
     h.report("demo", &runner, of_one, &[], &[]).await;
     assert_eq!((h.pr(one).state, h.pr(two).state), (PrState::Merged, PrState::Merged));
+}
+
+/// The place beside the first group is not lost while that one is built.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_red_second_group_makes_room_at_once_but_puts_nobody_out() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(queue_settings(json!({ "max_batch_size": 2 })), ["a", "b"]).await;
+    let runner = h.runner().await;
+    h.configure(|c| c.queue.paused = true).await;
+    let mut pr = Vec::new();
+    for name in ["one", "two", "three", "four"] {
+        pr.push(h.ready_pr(&a, &b, name).await);
+    }
+    h.configure(|c| c.queue.paused = false).await;
+    h.queue_pass("demo").await;
+    let prs = |claimed: &ClaimedJob| serde_json::from_value::<Vec<i64>>(claimed.job.meta["prs"].clone()).unwrap();
+    let first = h.claim("demo", &runner).await;
+    let second = h.claim("demo", &runner).await;
+    assert_eq!((prs(&first), prs(&second)), (pr[..2].to_vec(), pr[2..].to_vec()));
+
+    h.report("demo", &runner, second, &[], &["broken"]).await;
+    let half = h.claim("demo", &runner).await;
+    assert_eq!((prs(&half), h.queue_pass("demo").await.active_batches.len()), (vec![pr[2]], 2));
+
+    // Alone and red on top of the first group: that one may be at fault, so nobody is put out and nothing is built again.
+    let red = h.report("demo", &runner, half, &[], &["broken"]).await;
+    let status = h.queue_pass("demo").await;
+    assert_eq!((status.active_batches.len(), status.entries.len()), (2, 4));
+
+    // The first one lands, and only now the red build counts.
+    h.report("demo", &runner, first, &[], &[]).await;
+    assert_eq!(h.queue_pass("demo").await.entries.iter().map(|e| e.pr_number).collect::<Vec<_>>(), [pr[3]]);
+    let out = h.ok("GET", &format!("repos/default/demo/pulls/{}/queue-entry", pr[2]), &a.token, json!({})).await;
+    assert_eq!((&out["eviction_reason"], &out["eviction_details"]["job_id"]), (&json!("check_failed"), &json!(red.id)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admin_pauses_the_queue_and_every_other_setting_stays() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(queue_settings(json!({ "max_batch_size": 1 })), ["a", "b"]).await;
+    let runner = h.runner().await;
+    let before = h.server.state.get_repo("default", "demo").unwrap().config;
+    let one = h.ready_pr(&a, &b, "one").await;
+    let under_test = h.claim("demo", &runner).await;
+    let (status, _) = h.call("POST", "repos/default/demo/queue/pause", &a.token, json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for _ in 0..2 {
+        assert_eq!(h.ok("POST", "repos/default/demo/queue/pause", &h.admin_token, json!({})).await["paused"], true);
+    }
+    assert_eq!(h.events("queue.paused").await.len(), 1);
+
+    let two = h.ready_pr(&a, &b, "two").await;
+    let held = async |n: i64| h.ok("GET", &format!("repos/default/demo/pulls/{n}/queue-entry"), &a.token, json!({})).await["held"].clone();
+    assert_eq!((held(one).await, held(two).await), (json!(null), json!("paused")));
+    h.report("demo", &runner, under_test, &[], &[]).await;
+    assert_eq!((h.pr(one).state, h.queue_pass("demo").await.active_batches.len()), (PrState::Merged, 0));
+
+    assert_eq!(h.ok("POST", "repos/default/demo/queue/resume", &h.admin_token, json!({})).await["paused"], false);
+    let after = h.server.state.get_repo("default", "demo").unwrap().config;
+    assert_eq!(serde_json::to_value(after).unwrap(), serde_json::to_value(before).unwrap());
+    h.build("demo", &runner, &[], &[]).await;
+    assert_eq!((h.pr(two).state, held(two).await), (PrState::Merged, json!(null)));
+    h.configure(|c| c.queue.enabled = false).await;
+    let three = h.ready_pr(&a, &b, "three").await;
+    assert_eq!(held(three).await, json!("disabled"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -6,7 +6,7 @@
 //! `max_flaky_retries` times. With several `stages` each green build is followed by that of the next stage; the last counts.
 //! What a group is and what its PRs are changes in ONE transaction, always (`close_group_tx`, `finalize_land_op_committed`).
 
-use crate::db::{insert_event_tx, now_ms};
+use crate::db::{insert_audit_tx, insert_event_tx, now_ms};
 use crate::error::{AppError, AppResult};
 use crate::flaky::compile_suspect;
 use crate::git::{self, RefUpdate};
@@ -241,10 +241,29 @@ impl AppState {
         Ok(())
     }
 
+    /// Only this one setting, so nobody has to send the others back as they were.
+    pub fn pause_queue(&self, actor_id: i64, repo: &Repo, paused: bool) -> AppResult<Repo> {
+        self.db.with_immediate_tx(|tx| {
+            let now: String = tx.query_row("SELECT config_json FROM repos WHERE id = ?1", params![repo.id], |r| r.get(0))?;
+            let mut config: RepoConfig = serde_json::from_str(&now)?;
+            if std::mem::replace(&mut config.queue.paused, paused) == paused {
+                return Ok(());
+            }
+            tx.execute("UPDATE repos SET config_json = ?1 WHERE id = ?2", params![serde_json::to_string(&config)?, repo.id])?;
+            let what = if paused { "queue.paused" } else { "queue.resumed" };
+            insert_event_tx(tx, Some(repo.id), Some(actor_id), what, "repo", &format!("{}/{}", repo.org, repo.name), &json!({}))?;
+            insert_audit_tx(tx, Some(actor_id), what, "repo", &format!("{}/{}", repo.org, repo.name), &json!({}))
+        })?;
+        self.notify_events();
+        self.wake_queue();
+        self.get_repo_by_id(repo.id)
+    }
+
     pub fn get_queue_status(&self, repo: &Repo, branch: &str) -> AppResult<QueueStatusResponse> {
         Ok(QueueStatusResponse {
             branch: branch.to_string(),
             paused: repo.config.queue.paused,
+            enabled: repo.config.queue.enabled,
             active_batches: self.list_active_batches(repo.id, branch)?,
             entries: self.entries(repo.id, branch, "'waiting', 'queued', 'in_batch'")?,
         })
@@ -303,30 +322,20 @@ impl AppState {
             let job = root.job_id.map(|id| self.get_job(id)).transpose()?;
             match job.as_ref().map(|j| j.state) {
                 Some(JobState::Passed) => return self.land_group_locked(repo, root).await,
-                Some(JobState::Failed) => {
-                    let again = job.as_ref().and_then(|j| Place::of(j)?.once_more(&repo.config.queue));
-                    let result = job.and_then(|j| j.result);
-                    if let (Some(again), Some(r)) = (again, &result) {
-                        if let Some(excused) = self.only_flaky_tests_failed(root, r)? {
-                            self.next_job(repo, root, &again, "queue.flaky_retry", &excused)?;
-                            return Ok(true);
-                        }
-                    }
-                    let suspect = result.as_ref().and_then(|r| compile_suspect(root, r));
-                    let details = result.and_then(|r| serde_json::to_value(r).ok()).unwrap_or_default();
-                    let verdict = match (&root.pr_specs[..], suspect) {
-                        ([only], _) => Verdict::Leaves(only.number, &details),
-                        (_, Some(named)) => Verdict::Alone(named),
-                        _ => Verdict::Halve,
-                    };
-                    self.close_group(repo, root.id, "failed", "check_failed", verdict)?;
-                    return Ok(true);
-                }
+                Some(JobState::Failed) => return self.red_group(repo, root, job),
                 None | Some(JobState::InfraError | JobState::Cancelled) => {
                     self.close_group(repo, root.id, "invalidated", "the build gave no verdict", Verdict::NoneYet)?;
                     return Ok(true);
                 }
                 _ => {}
+            }
+        }
+        // A red group on top of another one makes room at once, for smaller ones. Not if it is a single PR: the fault may be that
+        // of the group below, and only on the branch itself a red build puts somebody out.
+        for group in groups.iter().filter(|b| b.parent_batch_id.is_some()) {
+            let job = group.job_id.map(|id| self.get_job(id)).transpose()?.filter(|j| j.state == JobState::Failed);
+            if job.is_some() && self.red_group(repo, group, job)? {
+                return Ok(true);
             }
         }
         self.restack_children_of_merged_locked(repo, branch, &live).await?;
@@ -336,6 +345,29 @@ impl AppState {
         self.refresh_waiting_locked(repo, branch).await?;
         let base = groups.last().map_or(live, |b| b.head_oid.clone());
         self.start_group_locked(repo, branch, groups.last().map(|b| b.id), &base).await
+    }
+
+    /// What a red build does to its group: another build, smaller groups, or the end for its only PR. `false`: nothing yet.
+    fn red_group(&self, repo: &Repo, group: &QueueBatch, job: Option<Job>) -> AppResult<bool> {
+        let again = job.as_ref().and_then(|j| Place::of(j)?.once_more(&repo.config.queue));
+        let result = job.and_then(|j| j.result);
+        if let (Some(again), Some(r)) = (again, &result) {
+            if let Some(excused) = self.only_flaky_tests_failed(group, r)? {
+                self.next_job(repo, group, &again, "queue.flaky_retry", &excused)?;
+                return Ok(true);
+            }
+        }
+        let suspect = result.as_ref().and_then(|r| compile_suspect(group, r));
+        let mut details = result.and_then(|r| serde_json::to_value(r).ok()).unwrap_or_else(|| json!({}));
+        details["job_id"] = group.job_id.into();
+        let verdict = match (&group.pr_specs[..], suspect) {
+            ([_], _) if group.parent_batch_id.is_some() => return Ok(false),
+            ([only], _) => Verdict::Leaves(only.number, &details),
+            (_, Some(named)) => Verdict::Alone(named),
+            _ => Verdict::Halve,
+        };
+        self.close_group(repo, group.id, "failed", "check_failed", verdict)?;
+        Ok(true)
     }
 
     /// The commit of the group gets another build, at `place`; from now on that one is the group's.
@@ -723,6 +755,7 @@ impl AppState {
     }
 
     pub(crate) fn get_latest_queue_entry_for_pr(&self, repo_id: i64, pr_number: i64) -> AppResult<QueueEntry> {
+        let queue = self.get_repo_by_id(repo_id)?.config.queue;
         self.db.with_conn(|conn| {
             let row = conn
                 .query_row(
@@ -739,7 +772,15 @@ impl AppState {
             let mut entry = row.ok_or_else(|| {
                 AppError::not_found(format!("no queue entry found for PR #{pr_number}"))
             })?;
-            entry.no_builder = waits_for_a_build(&entry)
+            // What is under test goes on to its end while the queue is paused.
+            entry.held = match entry.state {
+                QueueEntryState::Merged | QueueEntryState::Evicted | QueueEntryState::Dequeued => None,
+                _ if !queue.enabled => Some("disabled".into()),
+                QueueEntryState::Waiting | QueueEntryState::Queued if queue.paused => Some("paused".into()),
+                _ => None,
+            };
+            entry.no_builder = entry.held.is_none()
+                && waits_for_a_build(&entry)
                 && !crate::tokens::a_builder_is_there(conn, repo_id, JobKind::QueueStage)?;
             Ok(entry)
         })
@@ -778,6 +819,7 @@ fn row_to_queue_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueueEntry> {
         updated_at: r.get(13)?,
         group_max: r.get(14)?,
         no_builder: false,
+        held: None,
     })
 }
 

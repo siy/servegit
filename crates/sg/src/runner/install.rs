@@ -548,7 +548,9 @@ fn ask_server(settings: &Settings) -> Result<(), CliErr> {
         return no("an address is missing", "server or git".into());
     };
     let token = std::fs::read_to_string(folder.join("token")).map_err(|e| at("token", e))?;
-    match who_am_i(server)?.bearer_auth(token.trim()).send() {
+    let keys = way::Keys::Of { key: folder.join("key"), known: folder.join(KNOWN_HOSTS) };
+    let near = if way::is_ssh(server) { way::open(server, keys, false)? } else { server.clone() };
+    match who_am_i(&near)?.bearer_auth(token.trim()).send() {
         Ok(answer) if answer.status().is_success() => {}
         Ok(answer) => return no("the server refuses their token", format!("{server} says {}. sg server retire first, then add", answer.status())),
         Err(e) => return no("the server does not answer", reason(&e)),
@@ -569,7 +571,9 @@ fn ask_server(settings: &Settings) -> Result<(), CliErr> {
 /// Before there is a login: the server refuses whoever has none, and by that it is known. Of git only the port is asked.
 pub fn reach(server: &str, git: &str) -> Result<(), CliErr> {
     let no = |address: &str, why: String| Err(CliErr::generic(format!("{address}: {why}")));
-    match who_am_i(server)?.send() {
+    // Through its SSH port nobody gets to the server without a key: then that port is all there is to ask for.
+    match who_am_i(if way::is_ssh(server) { "http://127.0.0.1" } else { server })?.send() {
+        _ if way::is_ssh(server) => {}
         Ok(answer) if answer.status() == reqwest::StatusCode::UNAUTHORIZED => {}
         Ok(answer) => return no(server, format!("something else answers there, with {}", answer.status())),
         Err(e) => return no(server, reason(&e)),

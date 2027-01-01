@@ -106,6 +106,7 @@ pub async fn start_server(config: ServerConfig) -> AppResult<RunningServer> {
     let hook_listener = hook::bind_hook_socket(&config.run_dir(), &config.hook_socket_path())?;
     let http_listener = TcpListener::bind(&config.http_addr).await?;
     let http_addr = http_listener.local_addr()?;
+    let _ = state.http_at.set(http_addr);
     let ssh_listener = TcpListener::bind(&config.ssh_addr).await?;
     let ssh_addr = ssh_listener.local_addr()?;
 

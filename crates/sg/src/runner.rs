@@ -87,9 +87,35 @@ impl Made {
     }
 }
 
-/// Where a new runner fetches from, if the user does not say another address.
-pub fn git_address(client: &Client, git: Option<String>) -> Option<String> {
-    git.or_else(|| Some(format!("ssh://git@{}:2222", reqwest::Url::parse(&client.base_url).ok()?.host_str()?)))
+/// Where a new runner finds the server and git: both are addresses that are right from its machine.
+#[derive(Clone)]
+pub struct At {
+    pub server: String,
+    pub git: String,
+}
+
+impl At {
+    /// `ssh`: HOST[:PORT] of the server's SSH port, which then is the way to both.
+    pub fn new(client: &Client, git: Option<String>, ssh: Option<String>) -> Result<Self, CliErr> {
+        let one = match ssh {
+            Some(at) => {
+                let wrong = || CliErr::usage(format!("--ssh {at}: not HOST or HOST:PORT"));
+                let url = reqwest::Url::parse(&format!("ssh://git@{at}")).map_err(|_| wrong())?;
+                let host = url.host_str().filter(|host| !host.is_empty() && !host.starts_with('-')).ok_or_else(wrong)?;
+                if url.username() != "git" || !matches!(url.path(), "" | "/") {
+                    return Err(wrong());
+                }
+                Some(format!("ssh://git@{host}:{}", url.port().unwrap_or(2222)))
+            }
+            None => way::is_ssh(&client.address).then(|| client.address.trim_end_matches('/').to_string()),
+        };
+        if let Some(one) = one {
+            return Ok(Self { git: git.unwrap_or_else(|| one.clone()), server: one });
+        }
+        let host = || reqwest::Url::parse(&client.address).ok()?.host_str().map(|host| format!("ssh://git@{host}:2222"));
+        let git = git.or_else(host).ok_or_else(|| CliErr::usage(format!("{} is not the address of a server", client.address)))?;
+        Ok(Self { server: client.address.clone(), git })
+    }
 }
 
 pub async fn add(
@@ -98,7 +124,7 @@ pub async fn add(
     name: &str,
     folder: &Path,
     purpose: Option<&str>,
-    git: Option<String>,
+    at: At,
 ) -> Result<Made, CliErr> {
     let kinds = match purpose {
         Some("queue") => vec![JobKind::QueueStage],
@@ -109,8 +135,8 @@ pub async fn add(
     let _: Repo = client.send(Method::GET, &format!("/api/v1/repos/{}/{}", repo.0, repo.1), None::<&()>).await?;
     let host_key: SshHostKey = client.send(Method::GET, "/api/v1/ssh-host-key", None::<&()>).await?;
     let settings = Settings {
-        server: Some(client.base_url.clone()),
-        git: git_address(client, git),
+        server: Some(at.server),
+        git: Some(at.git),
         repo: Some(format!("{}/{}", repo.0, repo.1)),
         name: Some(name.into()),
     };

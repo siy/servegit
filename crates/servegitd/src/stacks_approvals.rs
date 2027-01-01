@@ -14,7 +14,8 @@ pub struct PrFacts {
     pub changed: ChangedFilesSummary,
     pub commits: HashSet<String>,
 }
-pub type FactsKey = (i64, String, Option<String>, String);
+/// The last one is the setting `changed_files_limit`.
+pub type FactsKey = (i64, String, Option<String>, String, u32);
 
 impl PrFacts {
     /// What they hold in memory, reckoned: 16 for what the allocator adds to a string, 600 for the key and the fixed part.
@@ -61,7 +62,7 @@ impl AppState {
         let head = pr.restacked_oid.as_deref().unwrap_or(&pr.head_oid);
         // Commits up to `parent_base_oid` are the parent's, also after it landed, for as long as the PR is what the restack made of it.
         let below = if pr.depends_on_pr.is_some() || pr.restacked_oid.is_some() { pr.parent_base_oid.clone() } else { None };
-        let key: FactsKey = (pr.id, pr.base_branch.clone(), below, head.to_string());
+        let key: FactsKey = (pr.id, pr.base_branch.clone(), below, head.to_string(), repo.config.changed_files_limit);
         if let Some(f) = self.pr_facts.lock().expect("pr facts").by_head.get(&key) {
             return Ok(f.clone());
         }

@@ -58,6 +58,8 @@ pub struct AppState {
     pub maintenance: Arc<tokio::sync::Mutex<()>>,
     /// Wakes the queue's own task (lib.rs).
     pub queue_wake: Arc<Notify>,
+    /// Where the API listens, for those who come to it by SSH.
+    pub http_at: Arc<std::sync::OnceLock<std::net::SocketAddr>>,
     pub pr_facts: Arc<std::sync::Mutex<crate::stacks_approvals::FactsStore>>,
 }
 
@@ -83,6 +85,7 @@ impl AppState {
             gate: Arc::new(RwLock::new(())),
             maintenance: Arc::default(),
             queue_wake: Arc::new(Notify::new()),
+            http_at: Arc::default(),
             pr_facts: Arc::default(),
         }
     }

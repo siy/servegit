@@ -57,10 +57,12 @@ impl Tail {
     fn new(client: &Client, repo: String) -> Result<Tail, CliErr> {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .read_timeout(SILENCE)
+            .read_timeout(SILENCE);
+        let http = if crate::way::is_ssh(&client.address) { http.no_proxy() } else { http };
+        let http = http
             .build()
             .map_err(|e| CliErr::generic(e.to_string()))?;
-        let client = Client { http, base_url: client.base_url.clone(), token: client.token.clone(), idem_key: None };
+        let client = Client { http, address: client.address.clone(), base_url: client.base_url.clone(), token: client.token.clone(), idem_key: None };
         Ok(Tail { client, repo, seq: 0, time: None, stream: None, buf: Vec::new(), heard: Instant::now(), told: false })
     }
 
@@ -215,20 +217,57 @@ async fn look(tail: &mut Tail, number: i64, made: &mut Option<i64>, restored: bo
         PrState::Open => {}
     }
     // The restore has taken it out of the queue, perhaps, and nobody would put it in again.
-    let Some(entry) = entry else { return Ok(restored.then(|| ("needs_action", "author".into()))) };
-    alone(since, entry.no_builder.then(|| crate::no_builder(&format!("PR #{number}"), JobKind::QueueStage, &tail.repo)))?;
+    let Some(entry) = entry else { return Ok(restored.then(|| ("needs_action", "author not_in_queue".into()))) };
+    let who = format!("PR #{number}");
+    let nobody = match entry.held.as_deref() {
+        Some("paused") => Some(format!("{who} waits: the queue is paused. An admin lets it go on with sg queue resume -R {}", tail.repo)),
+        Some(_) => Some(format!("{who} waits: the queue is switched off, by the setting queue.enabled")),
+        None => entry.no_builder.then(|| crate::no_builder(&who, JobKind::QueueStage, &tail.repo)),
+    };
     let reason = entry.eviction_reason.unwrap_or_default();
-    Ok(match (entry.state, entry.action_required_by.as_str()) {
+    // What a person has to do comes before the word that nobody builds.
+    let why = match entry.waiting_reason.as_deref().unwrap_or_default() {
+        "dependency_not_merged" => "parent_not_in_queue".to_string(),
+        why => match why.strip_prefix("waits for approval of #").and_then(|n| n.parse::<i64>().ok()) {
+            Some(parent) => format!("approval_required PR {parent}"),
+            None if why.starts_with("error: ") => "error".into(),
+            None => word(why).into(),
+        },
+    };
+    let end = match (entry.state, entry.action_required_by.as_str()) {
         (QueueEntryState::Evicted, _) if reason == "merge_conflict" => Some(("conflict", String::new())),
-        (QueueEntryState::Evicted, _) => Some(("evicted", word(&reason).into())),
+        (QueueEntryState::Evicted, _) => Some(("evicted", format!("{}{}", word(&reason), of_job(entry.eviction_details.as_ref())))),
         // Out of the queue; somebody has to put it in again.
-        (QueueEntryState::Dequeued, _) => Some(("needs_action", "author".into())),
-        (QueueEntryState::Waiting, by @ ("reviewer" | "author" | "admin")) => Some(("needs_action", by.into())),
+        (QueueEntryState::Dequeued, _) => Some(("needs_action", "author dequeued".into())),
+        (QueueEntryState::Waiting, by @ ("reviewer" | "author" | "admin")) => Some(("needs_action", format!("{by} {why}"))),
         _ => None,
-    })
+    };
+    if end.is_none() {
+        alone(since, nobody)?;
+    }
+    Ok(end)
 }
 
-pub async fn pr_wait(client: &Client, (org, name): (String, String), number: i64, json: bool) -> Result<(), CliErr> {
+/// Which build put it out: ` job 7`, from the details of an eviction.
+fn of_job(details: Option<&Value>) -> String {
+    details.and_then(|d| d["job_id"].as_i64()).map(|id| format!(" job {id}")).unwrap_or_default()
+}
+
+/// 1 is the word of a PR or a job that has not come through. So a fault that would be a 1 too gets the code of a server
+/// that gives no answer.
+fn no_verdict(fault: CliErr) -> CliErr {
+    CliErr { exit_code: if fault.exit_code == 1 { LOST } else { fault.exit_code }, ..fault }
+}
+
+pub async fn pr_wait(client: &Client, repo: (String, String), number: i64, json: bool) -> Result<(), CliErr> {
+    if !pr_end(client, repo, number, json).await.map_err(no_verdict)? {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Says how it ended; `true` if it was merged.
+async fn pr_end(client: &Client, (org, name): (String, String), number: i64, json: bool) -> Result<bool, CliErr> {
     let mut tail = Tail::start(client, format!("{org}/{name}"), None).await?;
     let (mut made, mut restored, mut since) = (None, false, None);
     let (end, more) = 'end: loop {
@@ -260,14 +299,15 @@ pub async fn pr_wait(client: &Client, (org, name): (String, String), number: i64
     } else {
         println!("{}", format!("PR {number} {end} {more}").trim_end());
     }
-    if end != "merged" {
-        std::process::exit(1);
-    }
-    Ok(())
+    Ok(end == "merged")
 }
 
 /// The job when it has ended.
-pub async fn job_wait(client: &Client, (org, name): (String, String), id: i64, poll: Duration) -> Result<Job, CliErr> {
+pub async fn job_wait(client: &Client, repo: (String, String), id: i64, poll: Duration) -> Result<Job, CliErr> {
+    job_end(client, repo, id, poll).await.map_err(no_verdict)
+}
+
+async fn job_end(client: &Client, (org, name): (String, String), id: i64, poll: Duration) -> Result<Job, CliErr> {
     let mut tail = Tail::new(client, format!("{org}/{name}"))?;
     let path = format!("jobs/{id}");
     // A fault of the first request ends the command: the address may be wrong.
@@ -393,7 +433,8 @@ fn more(e: &Event) -> String {
     let text = |key: &str| e.payload[key].as_str();
     let reason = text("reason").filter(|_| e.event_type.starts_with("queue."));
     let oid = text("merged_commit_oid").or_else(|| text("head_oid"));
-    [text("state").map(word), reason.map(word), oid.map(commit)].into_iter().flatten().collect::<Vec<_>>().join(" ")
+    let words = [text("state").map(word), reason.map(word), oid.map(commit)].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    words + &of_job(e.payload.get("details"))
 }
 
 #[cfg(test)]
@@ -423,7 +464,7 @@ mod tests {
                 open.push(stream);
             }
         });
-        Client { http: reqwest::Client::new(), base_url, token: "t".into(), idem_key: None }
+        Client { http: reqwest::Client::new(), address: base_url.clone(), base_url, token: "t".into(), idem_key: None }
     }
 
     async fn wait_ends_with(answers: &[(&str, &str)]) -> String {
@@ -439,6 +480,19 @@ mod tests {
         assert_eq!(wait_ends_with(&[("401 Unauthorized", "")]).await, "HTTP 401: ");
         assert_eq!(wait_ends_with(&[("403 Forbidden", "")]).await, "HTTP 403: ");
         assert!(wait_ends_with(&[("200 OK", "<p>log in</p>")]).await.starts_with("failed parsing JSON"));
+    }
+
+    /// 1 is a PR that has not come through, or a red job: no fault may look like it.
+    #[tokio::test]
+    async fn a_fault_has_another_exit_code_than_the_end_of_a_pull_request() {
+        let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let nobody = Client { http: reqwest::Client::new(), address: String::new(), base_url: format!("http://{gone}"), token: "t".into(), idem_key: None };
+        let strange = server(&[("200 OK", "<p>log in</p>")]).await;
+        let repo = || ("o".to_string(), "r".to_string());
+        for client in [&nobody, &strange] {
+            assert_eq!(pr_wait(client, repo(), 7, false).await.expect_err("no fault").exit_code, LOST);
+            assert_eq!(job_wait(client, repo(), 7, PAUSE).await.expect_err("no fault").exit_code, LOST);
+        }
     }
 
     #[tokio::test]

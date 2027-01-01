@@ -148,16 +148,23 @@ pub fn start(cmd: RunnerCmd, repo: Option<String>) -> Result<(), CliErr> {
         Some(name) => check_build_user(&name, &[&token_file, &ssh_key], &work).map(|(user, held)| (Some(user), Some(held)))?,
         None => (None, None),
     };
-    if user.is_some() {
+    if user.is_some() && !way::is_ssh(&server) {
         check_server(&server)?;
     }
     let cache = cache.map(|path| kept_folder(path, user.as_ref())).transpose()?;
     listen_to_signals()?;
 
     let ssh = ssh_with_key(&folder, &ssh_key)?;
-    let http = reqwest::blocking::Client::builder().build().map_err(|e| CliErr::generic(e.to_string()))?;
+    let (http, near) = match way::is_ssh(&server) {
+        true => {
+            let keys = way::Keys::Of { key: ssh_key, known: folder.join(KNOWN_HOSTS) };
+            (reqwest::blocking::Client::builder().no_proxy(), way::open(&server, keys, false)?)
+        }
+        false => (reqwest::blocking::Client::builder(), server.trim_end_matches('/').to_string()),
+    };
+    let http = http.build().map_err(|e| CliErr::generic(e.to_string()))?;
     let runner = Runner {
-        server: Server { http, url: server.trim_end_matches('/').into(), token },
+        server: Server { http, url: near, token },
         keepers: Keepers { log: work.join("log"), user, folder: lock, build_user: held },
         git: git.trim_end_matches('/').into(),
         ssh,
@@ -169,7 +176,7 @@ pub fn start(cmd: RunnerCmd, repo: Option<String>) -> Result<(), CliErr> {
         until,
         command,
     };
-    println!("runner {} for {} at {}", runner.name, runner.repo.as_deref().unwrap_or("every repository"), runner.server.url);
+    println!("runner {} for {} at {}", runner.name, runner.repo.as_deref().unwrap_or("every repository"), server);
     runner.serve();
     Ok(())
 }
@@ -432,6 +439,17 @@ impl Runner {
         match fetch() {
             Err(Stop::NoVerdict(_)) => fetch()?, // git answers again
             end => end?,
+        }
+        // A change is compared with the base, which may be newer than what the commit stands on. Not there: the build sees that.
+        let base = format!("{}^{{commit}}", job.base_oid);
+        let has = |base: &str| Command::new("git").arg("-C").arg(&bare).args(["cat-file", "-e", base]).envs(alone.clone()).stderr(std::process::Stdio::null()).status();
+        if !has(&base)?.success() {
+            let argv = words(&[&"git", &"-C", &bare, &"fetch", &"-q", &"--no-tags", &"--", &url, &"+HEAD:refs/base"]);
+            let program = Program { argv, cwd: &self.work, env: self.with_key(alone.clone()), limit: GIT_LIMIT, as_build_user: false };
+            self.keepers.run(program, &mut alive)?;
+            if !has(&base)?.success() {
+                self.write(format!("the base {} is not on the default branch, the build goes on without it", job.base_oid))?;
+            }
         }
         let tree = format!("{commit}^{{tree}}");
         let tree = output(Command::new("git").arg("-C").arg(&bare).args(["rev-parse", "--verify", &tree]).envs(alone.clone()));

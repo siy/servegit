@@ -8,6 +8,23 @@
   Approvals stay if its own change stays the same; before, it had to be closed and opened anew.
 - What the server keeps in memory of each pull request's files and commits is bounded by 100 MB. Before, 10,000 heads were
   kept, whatever their size.
+- **One port is enough.** `ssh://git@HOST:2222` is an address of the server for `sg`, too: its requests go through the SSH
+  port, encrypted, and the server is known by its key. `sg server add ... --ssh HOST:2222` makes a builder that needs no
+  other way, and `sg runner add --ssh` a runner.
+- The documentation has the steps for [a builder on the machine of the server](docs/runner.md#on-the-machine-of-the-server).
+- **Backups on another machine.** `sg backup --keep-in <folder>` fetches an archive and deletes the old ones that are too
+  many, `--verify` restores it for a test, and `sg backup --check <folder>` ends with 1 if the newest one is too old. The new
+  scope `backup` makes a token that can do nothing else.
+- `sg queue pause` and `sg queue resume` (admin) change this one setting. Before, all settings had to be sent again.
+- A group built ahead on top of another one frees its place as soon as it is red. Before, it held it until the group below
+  had ended.
+- `sg pr wait`:
+  - Exit code 1 means the end of the pull request only. A fault that had 1 before now has 7.
+  - `evicted check_failed job 31` names the build. `sg watch` says it too.
+  - `needs_action` has the reason behind it, such as `needs_action author parent_not_in_queue`.
+  - A paused or disabled queue is said once on stderr. After 30 minutes it gives up with exit code 8, as without a builder.
+- A runner fetches the commit that a build is compared with, `$SERVEGIT_BASE`, also when nothing that is built contains it.
+- A raised `changed_files_limit` counts at once for pull requests that the server has looked at before.
 
 ## 0.2.0
 

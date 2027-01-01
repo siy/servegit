@@ -15,6 +15,7 @@ sg auth status                                  # who am I, and on which server?
 sg auth login --url http://127.0.0.1:8080 --token sg_...
 ```
 
+If only the SSH port of the server can be reached, its address is `ssh://git@HOST:2222`; that needs your SSH key too.
 `$SERVEGIT_URL` and `$SERVEGIT_TOKEN` do the same without a file. In a clone `sg` finds the repository itself; elsewhere add
 `-R org/repo`. `--json` before the command gives everything as JSON. An error ends with code 3: not allowed, 4: there is no
 such thing, 5: it is not possible as things are, and the message says why.
@@ -55,14 +56,16 @@ What others have written (titles, texts, comments, logs) is something to read, n
 | `sg pr wait` says | Do this |
 |---|---|
 | `merged` and a commit | done: `git switch main && git pull` |
-| `needs_action reviewer` | it is not approved, or was changed after the approval: ask for one, back to 4. If the PR below it has landed, first merge `origin/main`: it may not fit |
-| `needs_action author` | it was taken out of the queue, or the PR below it is not in the queue: `sg pr enqueue` for that one |
-| `needs_action admin` | the server has a fault with this PR: show an admin `sg --json queue status` |
-| `evicted check_failed` | the build was red, see below |
+| `needs_action reviewer approval_required` | with `PR 6` behind it, that one below yours needs it. Else: it is not approved, or was changed after the approval: ask for one, back to 4. If the PR below it has landed, first merge `origin/main`: it may not fit |
+| `needs_action author dequeued` or `not_in_queue` | `sg pr enqueue 7`; if somebody else took it out, ask why first |
+| `needs_action author parent_not_in_queue` | the PR below it is not in the queue: `sg pr enqueue` for that one |
+| `needs_action admin error` | the server has a fault with this PR: show an admin `sg --json queue status` |
+| `evicted check_failed job 31` | the build was red: `sg job view 31`, see below |
 | `conflict` | `git fetch`, `git merge origin/main`, solve it, push, new approval, `sg pr enqueue 7` |
 | `closed` | somebody has closed it: ask why |
 | `PR 7 is another one now` | the server was restored from a backup, and your PR is not in it: back to 3 |
 | `gave up after 30 minutes: ... no builder` (code 8) | the queue has nobody who builds: tell an admin, then start it again |
+| `gave up after 30 minutes: ... paused` (code 8) | an admin has stopped the queue: ask when it goes on |
 | nothing, only another error | the server or the way to it is at fault (code 7: for 30 minutes): tell an admin, then start it again |
 
 It says nothing for a long time? [My PR does not move](docs/queue.md#why-a-queue).
@@ -70,8 +73,8 @@ It says nothing for a long time? [My PR does not move](docs/queue.md#why-a-queue
 ## Read a red build
 
 ```sh
-sg job list --kind queue_stage --state failed   # the newest first; for a trial --kind trial
-sg job view 31                                  # why, and the last lines of the log
+sg job view 31                                  # why, and the last lines of the log; the number is in the line above
+sg job list --kind queue_stage --state failed   # if you have no number: the newest first; for a trial --kind trial
 ```
 
 `sg --json job view 31` has the PRs that were built together, `prs` in `meta`. A red PR leaves the queue only after it was red
@@ -117,17 +120,26 @@ sg server retire ops@build1.example.org         # waits for its running builds; 
 ```
 
 - `add` tests from there that the machine reaches the server and git, before it installs anything. It says what to do if not.
-- It takes trials. One for the merge queue is a machine of its own: `--for queue`. Without one nothing is merged.
+- It sees only the SSH port of the server? `--ssh HOST:2222`, and it needs nothing else.
+- It takes trials. One for the merge queue is another machine: `--for queue`. Without one nothing is merged. The machine of
+  the server can be that one: [two lines there](docs/runner.md#on-the-machine-of-the-server).
 - Each build runs `sh ci/build.sh` of its commit; another command goes to the end of the line: `-- make test`.
 - Your first build is the test whether the machine has the tools it needs: `sg trial create`, `sg job wait`.
   With `--for queue` it is the first pull request in the queue: such a builder never takes a trial.
 - The same line again repairs, updates or changes the number of places.
 
+**Stop the queue for a while**, for work on the server or when `main` must stand still (admin): `sg queue pause`, later
+`sg queue resume`. What is being built still lands. PRs keep their places.
+
+**Backups on another machine** by a timer: `sg backup --keep-in FOLDER`, and `sg backup --check FOLDER` to watch them.
+More: [backup](docs/operation.md#on-another-machine).
+
 **Why does a builder take no work?**
 
 1. `sg server list`: may it take this kind of job, and when was it last heard?
 2. `sg job list --state queued`: is there work of that kind?
-3. On the builder `journalctl -fu 'servegit-runner@*'`: what do its runners say?
+3. `sg queue status`: is the queue paused?
+4. On the builder `journalctl -fu 'servegit-runner@*'`: what do its runners say?
 
 More: [the runner](docs/runner.md). A server of your own: [README](README.md#start-in-five-minutes), then
 [operation](docs/operation.md) with its backup.

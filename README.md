@@ -14,17 +14,19 @@ process (`servegitd`), one SQLite database, plain bare Git repositories, and a c
   the author nor anybody who pushed one of the commits can approve.
 - **Trial builds** of any commit without a pull request, also with several variants and with tests that must fail.
 - **A runner** that needs `sg` and git, nothing else, and [one line to make a machine a builder](docs/runner.md#add-a-builder).
+  The [machine of the server](docs/runner.md#on-the-machine-of-the-server) can be one too.
 - **Issues** with labels, claims that expire, and `blocked_by`; a merged `Closes #12` closes them.
 - **Events** in one numbered stream, to read again from any number on: `sg events --since 0 --follow`.
 - **Merge drivers** for `pom.xml` and for files of unique lines, installed on the server, not taken from the repository.
-- **Backup while it runs**, mirror to a second server, repack at night: [docs/operation.md](docs/operation.md).
+- **Backup while it runs**, also kept by a second machine, mirror to a second server, repack at night: [docs/operation.md](docs/operation.md).
 
 **What it is not**
 
 - Not a website: no code browser, no review comments on lines. Reviewers read the change with git.
 - Not a cluster: one process on one machine. When it is down, nobody pushes; the mirror and the backup are your way back.
 - Not a CI system: it hands out jobs and takes verdicts. The build is your command. The server believes the runner.
-- No TLS for HTTP. Leave it on the loopback address or put a proxy in front.
+- No TLS for HTTP. Leave it on the loopback address: `sg` and the runners can use the SSH port for everything. Or put a
+  proxy in front.
 - No protection against an admin.
 
 ## Requirements

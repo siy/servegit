@@ -21,7 +21,7 @@ pub struct Setup {
     pub places: u16,
     pub memory: u16,
     pub purpose: String,
-    pub git: Option<String>,
+    pub at: runner::At,
     pub program: Option<PathBuf>,
     pub command: Vec<String>,
 }
@@ -38,8 +38,8 @@ pub async fn add(client: &Client, repo: Result<(String, String), CliErr>, host: 
             println!("{host} is a builder already and keeps its repository, its kind of jobs and its addresses: to change those, retire it first");
             Ok(None)
         }
-        false => match reaches(client, host, &folder, setup.git.clone()) {
-            Ok(()) => send_access(client, repo, host, &folder, &setup.purpose, setup.git, &mut stop).await.map(Some),
+        false => match reaches(host, &folder, &setup.at) {
+            Ok(()) => send_access(client, repo, host, &folder, &setup.purpose, setup.at, &mut stop).await.map(Some),
             Err(e) => Err(e),
         },
     };
@@ -99,10 +99,8 @@ fn send_program(host: &str, program: &std::path::Path) -> Result<(String, bool),
 }
 
 /// Asked from there, before anything is installed or a login made: an address that is right here may be wrong there.
-fn reaches(client: &Client, host: &str, folder: &str, git: Option<String>) -> Result<(), CliErr> {
-    let server = &client.base_url;
-    let git = runner::git_address(client, git).ok_or_else(|| CliErr::usage(format!("{server} is not the address of a server")))?;
-    let ask = format!("{}/sg runner reach {} {}", word(folder), word(server), word(&git));
+fn reaches(host: &str, folder: &str, at: &runner::At) -> Result<(), CliErr> {
+    let ask = format!("{}/sg runner reach {} {}", word(folder), word(&at.server), word(&at.git));
     let out = ssh(host).arg(ask).output().map_err(no_ssh)?;
     if out.status.success() {
         return Ok(());
@@ -111,7 +109,7 @@ fn reaches(client: &Client, host: &str, folder: &str, git: Option<String>) -> Re
     let said = said.trim();
     Err(CliErr::generic(format!(
         "{host} does not reach the server. {}\nNothing is installed there, and no login made. Say addresses that are right \
-        from there: sg --url URL server add ... --git URL. 127.0.0.1 is right only on the machine of the server itself",
+        from there: sg --url URL server add ... --git URL, or --ssh HOST:PORT if only the SSH port can be reached. 127.0.0.1 is right only on the machine of the server itself",
         said.strip_prefix("error: ").unwrap_or(said)
     )))
 }
@@ -123,11 +121,11 @@ async fn send_access(
     host: &str,
     folder: &str,
     purpose: &str,
-    git: Option<String>,
+    at: runner::At,
     stop: &mut Signal,
 ) -> Result<String, CliErr> {
     let here = std::env::temp_dir().join(format!("servegit-access-{}", std::process::id()));
-    let name = make_access(client, repo, &name_of(host)?, &here, purpose, git).await?;
+    let name = make_access(client, repo, &name_of(host)?, &here, purpose, at).await?;
     let copied = Command::new("scp").args(PATIENCE).arg("-qrp").arg(&here).arg(format!("{host}:{folder}/access")).status();
     let _ = std::fs::remove_dir_all(&here);
     let stopped = tokio::time::timeout(std::time::Duration::ZERO, stop.recv()).await.is_ok();
@@ -145,11 +143,11 @@ async fn make_access(
     first: &str,
     here: &std::path::Path,
     purpose: &str,
-    git: Option<String>,
+    at: runner::At,
 ) -> Result<String, CliErr> {
     for number in 1.. {
         let name = if number == 1 { first.to_string() } else { format!("{first}_{number}") };
-        match runner::add(&client.step(&name), Ok(repo.clone()), &name, here, Some(purpose), git.clone()).await {
+        match runner::add(&client.step(&name), Ok(repo.clone()), &name, here, Some(purpose), at.clone()).await {
             Err(e) if number < 100 && e.envelope.as_ref().is_some_and(|e| e.error.code == ErrorCode::Conflict) => {}
             made => return made.map(|_| name),
         }

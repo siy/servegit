@@ -99,6 +99,9 @@ pub enum TokenScope {
     BranchLand,
     #[serde(rename = "ci:worker")]
     CiWorker,
+    /// To take the backup of the whole server, and nothing else.
+    #[serde(rename = "backup")]
+    Backup,
     #[serde(rename = "admin")]
     Admin,
 }
@@ -110,6 +113,7 @@ impl TokenScope {
             Self::RepoWrite => "repo:write",
             Self::BranchLand => "branch:land",
             Self::CiWorker => "ci:worker",
+            Self::Backup => "backup",
             Self::Admin => "admin",
         }
     }
@@ -120,6 +124,7 @@ impl TokenScope {
             "repo:write" => Some(Self::RepoWrite),
             "branch:land" => Some(Self::BranchLand),
             "ci:worker" => Some(Self::CiWorker),
+            "backup" => Some(Self::Backup),
             "admin" => Some(Self::Admin),
             _ => None,
         }
@@ -799,6 +804,9 @@ pub struct QueueEntry {
     /// It waits for a build of the queue, and no builder for the queue is there. Only in the answer about one entry.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_builder: bool,
+    /// `paused` or `disabled`: the queue does nothing for it until an admin says so. Only in the answer about one entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -831,6 +839,9 @@ pub struct QueueBatch {
 pub struct QueueStatusResponse {
     pub branch: String,
     pub paused: bool,
+    /// Absent in the answer of an older server.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub active_batches: Vec<QueueBatch>,
     pub entries: Vec<QueueEntry>,
 }

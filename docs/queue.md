@@ -30,7 +30,7 @@ had to do anything for 1 and 3.
    waiting, stop it and look further.
 2. `sg --json queue status`: is the PR in `entries`? If not, it was never put in: `sg pr enqueue <n>`. If it is, its
    `waiting_reason` is explained under [Every state and reason](#every-state-and-reason).
-3. `sg queue status`: `paused=true` means that no new build starts. A group whose job stays `queued` has no free runner that takes such
+3. `sg queue status`: `paused=true` means that no new build starts, until an admin calls `sg queue resume`. A group whose job stays `queued` has no free runner that takes such
    jobs. `attempts=2/3` means that a build ended without a verdict and is tried again.
 4. It was red: `sg job list --kind queue_stage --state failed`, then `sg job view <id>` shows the end of the log.
 
@@ -51,7 +51,8 @@ sg --json queue status          # every entry with its state and reason, and the
    queue; the others keep their places. The author pushes a repair, gets a new approval and calls `sg pr enqueue` again.
 
 While one group is built, the next is built on top of it already (`max_speculative_batches`). If the first one fails, the
-second is put together again.
+second is put together again. If the second one fails first, its place is free at once and nobody leaves the queue: the
+fault may be the first one's. Its PRs are built again when that has ended.
 
 Right before the branch moves, everything is looked at once more: each PR is open, at the head that was built and
 approved; the build was of this very commit; the branch has not moved.
@@ -141,12 +142,13 @@ What has left the row is no longer in that list; its event says why (`sg events`
 | event | `reason` | what it means | who acts |
 |---|---|---|---|
 | `pr.merged` | | on the branch | |
-| `queue.evicted` | `check_failed` | red when built alone; `details` has the report of the build | author |
+| `queue.evicted` | `check_failed` | red when built alone; `details` has the report of the build, and its number as `job_id` | author |
 | `queue.evicted` | `merge_conflict` | conflicts with the branch itself; `details` names the files | author |
 | `queue.dequeued` | `pr_dequeued`, `pr_closed` | taken out by `sg pr dequeue`, or the PR was closed | |
 
 A new push to a PR in the queue ends its group and keeps its place. A paused queue starts no group and does not renew the
-reasons; a build that is under way still lands.
+reasons; a build that is under way still lands. `sg queue pause` and `sg queue resume` do that, for an admin; the
+events `queue.paused` and `queue.resumed` say who and when.
 
 A group ends as `failed` (red) or `invalidated` (no verdict about it). The second happens when a PR of it changed, was
 closed or taken out, when the branch or the stages changed, or when the build gave no verdict. Its PRs are free at once.
@@ -164,8 +166,8 @@ To follow all of it: `sg events --since 0 --follow`. The queue writes `queue.enq
 ## Waiting without asking again and again
 
 An agent starts one of two commands in the background and is woken by what it prints. `sg pr wait <n>` ends with one
-line: exit code 0 for `merged`, 1 for `evicted`, `conflict`, `closed` and `needs_action` (of the `reviewer`, the
-`author` or an `admin`; within half a minute, because no event tells it). What was so before the call ends it at once.
+line: exit code 0 for `merged`, 1 for `evicted`, `conflict`, `closed` and `needs_action` (within half a minute, because no
+event tells it). Code 1 is only for such a line; a fault of the server or of the way to it has another one. What was so before the call ends it at once.
 So while a review is awaited it is no help, but `sg watch --mine` is: it runs on, with a line for each event about your
 own PRs and jobs in this repository, `pr.approved` too. A build of the queue is yours if one of your PRs is in it.
 A long queue ends neither. Both connect again when the server was away, and go on after the last event seen; only the
@@ -174,10 +176,20 @@ made anew. When the event stream has brought nothing for 30 minutes in spite of 
 the answer is one that waiting does not change, such as a 401 or 404 of a proxy, they end at once, with the exit code of
 that fault. Both faults stand on stderr, and no line is printed.
 
+| `needs_action` | what is to be done |
+|---|---|
+| `reviewer approval_required` | approve this PR |
+| `reviewer approval_required PR <n>` | approve the PR `<n>` below it in the stack |
+| `author dequeued` | it was taken out: `sg pr enqueue` |
+| `author not_in_queue` | it is not in the queue: `sg pr enqueue` |
+| `author parent_not_in_queue` | the PR below it is neither merged nor in the queue: put that one in |
+| `admin error` | the server fails on this PR: `sg --json queue status` has the message |
+
 `sg pr wait` also says on stderr, once, when the PR waits for a build of the queue, its own or that of a group it
 conflicts with, and no builder for the queue has asked for work for 10 minutes. If it stays so for 30 minutes more, it
 gives up with exit code 8; when a builder asks, the 30 minutes begin anew. `sg job wait` does the same for a job that is
-queued. `sg watch --mine` does not look for builders.
+queued. `sg watch --mine` does not look for builders. A queue that is paused or switched off is the same case for `sg pr wait`: it
+says so once, and gives up after 30 minutes with exit code 8.
 
 If the server was restored from a backup and the last
 event seen is not there any more, both say so once and go on from now, also when the server has come past that number
@@ -191,12 +203,12 @@ that people wrote.
 
 ```
 $ sg pr enqueue 7 && sg pr wait 7
-PR 7 evicted check_failed
+PR 7 evicted check_failed job 31
 $ sg watch --mine
 412 PR 7 queue.enqueued
 415 job 31 job.created
 419 job 31 job.finished failed
-421 PR 7 queue.evicted check_failed
+421 PR 7 queue.evicted check_failed job 31
 ```
 
 All settings with their defaults: [operation.md](operation.md#settings). Setting up a runner: [runner.md](runner.md).

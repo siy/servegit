@@ -843,6 +843,20 @@ async fn a_runner_ends_a_cancelled_build_and_sends_no_verdict_about_a_job_it_has
     assert_eq!(site.call(Method::GET, &lost, json!({})).await["state"], "running");
 }
 
+/// `main` has gone on since the branch was made, so the branch does not bring it along.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
+async fn a_build_finds_the_base_it_is_compared_with() {
+    let site = Site::start("").await;
+    let git = |args: &[&str]| ok(Command::new("git").arg("--git-dir").arg(site.repo()).args(["-c", "user.name=m", "-c", "user.email=m@example.invalid"]).args(args).output().unwrap());
+    let newer = git(&["commit-tree", "main^{tree}", "-p", "main", "-m", "newer"]);
+    git(&["update-ref", "refs/heads/main", newer.trim()]);
+    let _runner = site.runner("r1");
+    let job = site.trial("old", r#"[ "$(git merge-base HEAD $SERVEGIT_BASE)" != $SERVEGIT_BASE ] && git log -1 --format=%s $SERVEGIT_BASE"#, &[]).await;
+    let end = site.verdict(&job).await;
+    assert_eq!((&end["state"], end["base_oid"].as_str()), (&json!("passed"), Some(newer.trim())), "{end}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn verdict_about_another_tree_is_refused_and_a_second_one_changes_nothing() {
     let site = Site::start("").await;
@@ -2509,8 +2523,10 @@ async fn pr_wait_says_each_end_of_a_pull_request_whether_it_comes_before_the_cal
     let red = site.strange_pull(&me, "evicted", &first, &[("red", "")], None).await;
     let mut waiting = wait(red).await;
     site.approve_and_enqueue(&reviewer, red).await;
-    assert_eq!(waiting.end().await, (1, format!("PR {red} evicted check_failed\n")));
-    assert_eq!(site.wait_after(red), (1, format!("PR {red} evicted check_failed\n")));
+    let end = waiting.end().await;
+    let job = site.call(Method::GET, &format!("/repos/default/app/pulls/{red}/queue-entry"), json!({})).await["eviction_details"]["job_id"].as_i64().unwrap();
+    assert_eq!(end, (1, format!("PR {red} evicted check_failed job {job}\n")));
+    assert_eq!(site.wait_after(red), (1, format!("PR {red} evicted check_failed job {job}\n")));
 
     let closed = site.strange_pull(&me, "closed", &first, &[], None).await;
     let mut waiting = wait(closed).await;
@@ -2525,10 +2541,12 @@ async fn pr_wait_says_each_end_of_a_pull_request_whether_it_comes_before_the_cal
     site.call(Method::POST, &format!("/repos/default/app/pulls/{action}/enqueue"), json!({"priority": 0})).await;
     let mut waiting = wait(action).await;
     site.call(Method::PATCH, "/repos/default/app/config", config(false)).await;
-    assert_eq!(waiting.end().await, (1, format!("PR {action} needs_action reviewer\n")));
-    assert_eq!(site.wait_after(action), (1, format!("PR {action} needs_action reviewer\n")));
+    let (code, said) = waiting.end().await;
+    let paused = format!("PR #{action} waits: the queue is paused. An admin lets it go on with sg queue resume -R default/app\n");
+    assert_eq!((code, said.replace(&paused, "")), (1, format!("PR {action} needs_action reviewer approval_required\n")));
+    assert_eq!(site.wait_after(action), (1, format!("PR {action} needs_action reviewer approval_required\n")));
     site.call(Method::POST, &format!("/repos/default/app/pulls/{action}/dequeue"), json!({})).await;
-    assert_eq!(site.wait_after(action), (1, format!("PR {action} needs_action author\n")));
+    assert_eq!(site.wait_after(action), (1, format!("PR {action} needs_action author dequeued\n")));
 
     // It does not fit on what its parent has become.
     let parent = site.strange_pull(&me, "parent", &first, &[], None).await;
@@ -2955,7 +2973,7 @@ async fn a_restored_server_that_is_past_the_last_event_seen_is_noticed_by_all_wh
     let other = "is another one now: the server was restored from a backup, and yours is not there any more\n";
     assert_eq!(theirs, mine);
     let (code, said) = waits[0].end().await;
-    assert!(code == 1 && said.contains(&gone) && said.ends_with(&format!("\nPR {kept} needs_action author\n")), "{code} {said}");
+    assert!(code == 1 && said.contains(&gone) && said.ends_with(&format!("\nPR {kept} needs_action author not_in_queue\n")), "{code} {said}");
     for (wait, what) in waits[1..].iter_mut().zip([format!("PR {mine} {other}"), format!("job {job} {other}")]) {
         let (code, said) = wait.end().await;
         assert!(code == 4 && said.ends_with(&what), "{code} {said}");
@@ -3123,4 +3141,140 @@ async fn pr_edit_changes_title_and_text_and_a_claimed_issue_says_whose_it_is_and
     let said = ok(sg(&["issue", "claim", "1"]));
     let until = said.trim().strip_prefix("Claimed issue #1 as admin until 20").and_then(|s| s.strip_suffix(" UTC"));
     assert_eq!(until.map(str::len), Some("26-12-31 23:59".len()), "{said}");
+}
+
+impl Site {
+    /// `sg` as somebody who reaches the SSH port only; `home` is the home folder, with the keys of servers they know.
+    fn sg_by_ssh(&self, home: &Path, key: &str, token: &str, args: &[&str]) -> Command {
+        let mut sg = Command::new(common::sg_program());
+        sg.args(["--url", &format!("ssh://git@127.0.0.1:{}", self.ssh_port), "--token", token]).args(args);
+        sg.env("HOME", home).env("SERVEGIT_SSH_KEY", self.path(key)).env_remove("SSH_AUTH_SOCK");
+        sg
+    }
+
+    async fn host_key(&self) -> String {
+        self.call(Method::GET, "/ssh-host-key", json!({})).await["public_key"].as_str().unwrap().to_string()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_api_is_reached_through_the_ssh_port_by_whoever_has_a_key_and_a_token() {
+    let site = Site::start(QUICK).await;
+    let home = site.path("home");
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    let known = home.join(".ssh/known_hosts");
+    ok(Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(site.path("stranger")).output().unwrap());
+    let ask = |key: &str, token: &str| site.sg_by_ssh(&home, key, token, &["auth", "status"]).output().unwrap();
+    let refused = |out: Output, why: &str| {
+        let said = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(!out.status.success() && said.contains(why), "{said}");
+    };
+
+    // No key of this server yet, then another one: in both cases the server gets no request and no token.
+    refused(ask("key", &site.token), "is not in ~/.ssh/known_hosts");
+    let of = |key: &str| format!("[127.0.0.1]:{} {key}\n", site.ssh_port);
+    std::fs::write(&known, of(&std::fs::read_to_string(site.path("stranger.pub")).unwrap())).unwrap();
+    refused(ask("key", &site.token), "another key");
+
+    std::fs::write(&known, of(&site.host_key().await)).unwrap();
+    refused(ask("stranger", &site.token), "takes none of the SSH keys");
+    refused(ask("key", "sg_wrong"), "token");
+    assert!(ok(ask("key", &site.token)).contains("admin"));
+
+    // Something large and something that lasts go this way too.
+    let archive = site.path("by-ssh.tar");
+    ok(site.sg_by_ssh(&home, "key", &site.token, &["backup", "--output", archive.to_str().unwrap()]).output().unwrap());
+    ok(site.servegitd(&["backup", "verify", "--archive", archive.to_str().unwrap()]));
+    ok(site.push("HEAD:refs/heads/topic"));
+    let number = site.call(Method::POST, "/repos/default/app/pulls", new_pull("topic")).await["number"].to_string();
+    let wait = ["-R", "default/app", "pr", "wait", &number];
+    let waiting = site.sg_by_ssh(&home, "key", &site.token, &wait).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    site.call(Method::PATCH, &format!("/repos/default/app/pulls/{number}"), json!({"state": "closed"})).await;
+    let end = tokio::task::spawn_blocking(move || waiting.wait_with_output().unwrap()).await.unwrap();
+    assert_eq!((end.status.code(), String::from_utf8_lossy(&end.stdout).trim()), (Some(1), "PR 1 closed"), "{end:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runner_needs_the_ssh_port_only() {
+    let site = Site::start(QUICK).await;
+    let reviewer = site.open_the_row().await;
+    let folder = site.path("far");
+    let at = format!("127.0.0.1:{}", site.ssh_port);
+    let add = ["-R", "default/app", "runner", "add", "far", folder.to_str().unwrap(), "--for", "queue", "--ssh", &at];
+    ok(site.sg(&site.token, &add));
+    let settings = std::fs::read_to_string(folder.join("runner.toml")).unwrap();
+    assert!(settings.starts_with(&format!("server = \"ssh://git@{at}\"\ngit = \"ssh://git@{at}\"\n")), "{settings}");
+
+    let known = folder.join("known_hosts");
+    let right = std::fs::read_to_string(&known).unwrap();
+    std::fs::write(&known, format!("servegit {}", std::fs::read_to_string(folder.join("key.pub")).unwrap())).unwrap();
+    let said = site.path("far.said");
+    let _runner = Runner(
+        Command::new(common::sg_program())
+            .args(["runner", "start"])
+            .arg(&folder)
+            .args(["--command-isolates", "--", "true"])
+            .env_remove("GIT_SSH_COMMAND")
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&said).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let number = site.send_into_row(&reviewer, "one").await;
+    let start = Instant::now();
+    while !std::fs::read_to_string(&said).unwrap().contains("Host key verification failed") {
+        assert!(start.elapsed() < Duration::from_secs(30), "{}", std::fs::read_to_string(&said).unwrap());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    std::fs::write(&known, right).unwrap();
+    site.wait_until_merged(number).await;
+    // The first build and what was killed after it have left the way open.
+    let number = site.send_into_row(&reviewer, "two").await;
+    site.wait_until_merged(number).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_machine_keeps_archives_with_a_token_that_can_do_nothing_else() {
+    let site = Site::start("").await;
+    site.call(Method::POST, "/principals", json!({"name": "keeper", "kind": "service"})).await;
+    let made = ok(site.sg(&site.token, &["--json", "principal", "mint-token", "keeper", "--token-name", "t", "--scopes", "backup"]));
+    let token = serde_json::from_str::<Value>(&made).unwrap()["token"].as_str().unwrap().to_string();
+    assert!(!site.sg(&token, &["token", "list"]).status.success());
+    assert!(!site.sg(&token, &["-R", "default/app", "pr", "list"]).status.success());
+
+    let folder = site.path("kept");
+    let names = || {
+        let mut all: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+        all.sort();
+        all
+    };
+    let check = |hours: &str| site.sg("none", &["backup", "--check", folder.to_str().unwrap(), "--max-age-hours", hours]);
+    assert_eq!(check("1").status.code(), Some(1));
+
+    std::fs::create_dir(&folder).unwrap();
+    for name in ["servegit-20200101T000000Z.tar", "servegit-20200101T230000Z.tar", "mine.txt"] {
+        std::fs::write(folder.join(name), "old").unwrap();
+    }
+    assert!(String::from_utf8_lossy(&check("1").stderr).contains("older than 1 h"));
+    let keep = |last: &str| {
+        let mut sg = Command::new(common::sg_program());
+        sg.args(["--url", site.http.trim_end_matches("/api/v1"), "--token", &token, "backup", "--keep-in"]).arg(&folder);
+        let daemon = Path::new(DAEMON).parent().unwrap();
+        sg.args(["--last", last, "--verify"]).env("PATH", format!("{}:{}", daemon.display(), std::env::var("PATH").unwrap()));
+        sg.output().unwrap()
+    };
+    ok(keep("2"));
+    let now = names();
+    assert_eq!((now.len(), &now[0], &now[1]), (3, &"mine.txt".to_string(), &"servegit-20200101T230000Z.tar".to_string()), "{now:?}");
+    let newest = folder.join(&now[2]);
+    assert_eq!(std::fs::metadata(&newest).unwrap().permissions().mode() & 0o777, 0o600);
+    ok(site.servegitd(&["backup", "verify", "--archive", newest.to_str().unwrap()]));
+    ok(check("1"));
+
+    // What cannot be restored is no archive, and takes none away.
+    std::fs::write(site.path("data/repos/default/app.git/HEAD"), "nonsense").unwrap();
+    let failed = keep("1");
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("not kept"), "{failed:?}");
+    assert_eq!(names(), now);
 }

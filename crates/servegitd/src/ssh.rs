@@ -24,6 +24,8 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 
 const SSH_GIT_TIMEOUT_SECS: u64 = 600;
+/// In the place of a command of git: this channel is a connection to the API. Who asks there, its token says as always.
+const API_COMMAND: &[u8] = b"servegit-api";
 
 pub fn load_or_create_host_key(path: &Path) -> AppResult<PrivateKey> {
     if path.exists() {
@@ -298,6 +300,9 @@ impl Handler for SshSessionHandler {
             return Ok(());
         };
 
+        if data == API_COMMAND {
+            return self.connect_api(channel, session).await;
+        }
         let raw_cmd = String::from_utf8_lossy(data);
         let git_cmd = match parse_git_exec_command(&raw_cmd) {
             Ok(c) => c,
@@ -533,6 +538,55 @@ impl Handler for SshSessionHandler {
             let _ = handle.close(channel).await;
         });
 
+        Ok(())
+    }
+}
+
+impl SshSessionHandler {
+    async fn connect_api(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), russh::Error> {
+        let Some(mut at) = self.state.http_at.get().copied() else {
+            reject_exec(session, channel, "the API does not listen yet");
+            return Ok(());
+        };
+        if at.ip().is_unspecified() {
+            at.set_ip(if at.is_ipv4() { std::net::Ipv4Addr::LOCALHOST.into() } else { std::net::Ipv6Addr::LOCALHOST.into() });
+        }
+        let (mut from, mut to) = match tokio::net::TcpStream::connect(at).await {
+            Ok(stream) => stream.into_split(),
+            Err(e) => {
+                reject_exec(session, channel, &format!("the API: {e}"));
+                return Ok(());
+            }
+        };
+        let _ = session.channel_success(channel);
+        let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        self.channels.insert(channel, ActiveChannel { stdin_tx, cancel_tx: Some(cancel_tx) });
+        let handle = session.handle();
+        tokio::spawn(async move {
+            let asks = tokio::spawn(async move {
+                while let Some(chunk) = stdin_rx.recv().await {
+                    if to.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = to.shutdown().await;
+            });
+            let mut buf = vec![0u8; 16 * 1024];
+            loop {
+                let read = tokio::select! {
+                    read = from.read(&mut buf) => read,
+                    _ = &mut cancel_rx => break,
+                };
+                match read {
+                    Ok(n) if n > 0 && handle.data(channel, buf[..n].to_vec()).await.is_ok() => {}
+                    _ => break,
+                }
+            }
+            asks.abort();
+            let _ = handle.eof(channel).await;
+            let _ = handle.close(channel).await;
+        });
         Ok(())
     }
 }
