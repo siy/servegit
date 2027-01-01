@@ -132,14 +132,18 @@ impl Site {
             .unwrap()
     }
 
+    /// Both ports answer, and the one for HTTP knows the token: a server of another test that got the same port does not.
     async fn wait_until_up(&self) {
         for _ in 0..100 {
-            if tokio::net::TcpStream::connect(("127.0.0.1", self.ssh_port)).await.is_ok() {
+            let me = reqwest::Client::new().get(format!("{}/principals/me", self.http)).bearer_auth(&self.token).send().await;
+            if me.is_ok_and(|answer| answer.status().is_success())
+                && tokio::net::TcpStream::connect(("127.0.0.1", self.ssh_port)).await.is_ok()
+            {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        panic!("not up: {}", self.log());
+        panic!("the server is not up");
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -262,6 +266,10 @@ impl Site {
 
 impl Drop for Site {
     fn drop(&mut self) {
+        // It is gone with the folder of the test.
+        if std::thread::panicking() {
+            eprintln!("the log of the server:\n{}", std::fs::read_to_string(self.path("log")).unwrap_or_default());
+        }
         let _ = self.daemon.kill();
         let _ = self.daemon.wait();
     }
