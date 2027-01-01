@@ -1373,6 +1373,7 @@ fn help_does_not_print_the_token_of_the_environment() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
 async fn runner_add_makes_a_runner_that_works_and_whose_token_has_one_purpose() {
     let site = Site::start(QUICK).await;
     let reviewer = site.open_the_row().await;
@@ -1685,6 +1686,7 @@ impl Site {
 
 /// Between the intent of a landing and its record are a few milliseconds: kills at random moments do not show them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
 async fn a_landing_cut_off_by_a_kill_is_recorded_if_main_moved_and_done_again_if_not() {
     let mut site = Site::start(QUICK).await;
     let reviewer = site.open_the_row().await;
@@ -1713,6 +1715,7 @@ async fn a_landing_cut_off_by_a_kill_is_recorded_if_main_moved_and_done_again_if
 /// A group ends and its pull requests are free in one transaction: a kill in the middle leaves both as they were.
 /// Kills at random moments do not show it, because the next group that ends frees the forgotten ones too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
 async fn a_group_whose_end_is_cut_off_by_a_kill_is_still_whole() {
     let mut site = Site::start(QUICK).await;
     let reviewer = site.open_the_row().await;
@@ -2363,6 +2366,7 @@ impl Site {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
 async fn pr_wait_says_each_end_of_a_pull_request_whether_it_comes_before_the_call_or_during_it() {
     let site = Site::start("").await;
     let reviewer = site.open_the_row().await;
@@ -2444,6 +2448,7 @@ fn lines_about(events: &Value, since: i64, pulls: &[i64], trials: &[i64]) -> Vec
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
 async fn two_watchers_and_a_pr_wait_outlive_a_killed_server_and_each_sees_all_of_its_own_and_no_word_of_a_stranger() {
     let mut site = Site::start("").await;
     let reviewer = site.open_the_row().await;
@@ -2899,6 +2904,7 @@ async fn a_job_without_a_builder_says_so_until_one_is_there() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
 async fn a_pull_request_in_a_queue_without_a_builder_says_so_once_and_lands_when_one_comes() {
     let site = Site::start(QUICK).await;
     let reviewer = site.open_the_row().await;
@@ -2916,6 +2922,7 @@ async fn a_pull_request_in_a_queue_without_a_builder_says_so_once_and_lands_when
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
 async fn a_pull_request_that_waits_for_the_build_of_another_one_waits_for_the_same_builder() {
     let site = Site::start(QUICK).await;
     let reviewer = site.open_the_row().await;
