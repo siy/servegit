@@ -3307,3 +3307,16 @@ async fn a_list_of_globs_that_is_too_long_is_refused() {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }
+
+/// Where a rule names nobody, the kept approval is still not one of those it counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_approval_does_not_fill_the_number_of_another_rule() {
+    let mut config = two_rules(&["**/DESIGN.md"]);
+    config.approval_rules[0].required_approvers.clear();
+    let r = Reviewed::with(config).await;
+    r.a.edit("work", DESIGN, "# Agreement, said better\n");
+    let status = r.status().await;
+    assert!(!status.satisfied, "{status:?}");
+    assert_eq!(status.valid_approvers, vec!["cto"]);
+    assert_eq!((status.missing_rules[0].path_glob.as_str(), status.missing_rules[0].have), ("**", 0), "{status:?}");
+}
