@@ -158,7 +158,15 @@ async fn backup(State(state): State<AppState>, headers: HeaderMap) -> AppResult<
     if !auth.scopes.contains(&TokenScope::Backup) {
         auth.require_admin()?;
     }
+    // `If-None-Match` with the fingerprint of an archive: as long as the tips are those, none is made.
+    if let Some(known) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+        let tips = crate::backup::tips_now(&state).await?;
+        if known.trim_matches('"') == tips.fingerprint() {
+            return Ok((StatusCode::NOT_MODIFIED, of_tips(&tips)).into_response());
+        }
+    }
     let snapshot = crate::backup::snapshot(&state).await?;
+    let told = of_tips(&snapshot.tips);
     let mut tar = snapshot.tar().stdout(std::process::Stdio::piped()).spawn()?;
     let mut archive = tar.stdout.take().expect("piped");
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
@@ -182,7 +190,12 @@ async fn backup(State(state): State<AppState>, headers: HeaderMap) -> AppResult<
             }
         }
     });
-    Ok(Body::from_stream(ReceiverStream { rx }).into_response())
+    Ok((told, Body::from_stream(ReceiverStream { rx })).into_response())
+}
+
+fn of_tips(tips: &crate::backup::Tips) -> [(header::HeaderName, String); 2] {
+    let etag = format!("\"{}\"", tips.fingerprint());
+    [(header::ETAG, etag), (header::HeaderName::from_static("servegit-tips"), tips.text())]
 }
 
 async fn healthz() -> impl IntoResponse {

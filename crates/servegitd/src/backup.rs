@@ -10,7 +10,8 @@ use crate::error::{AppError, AppResult};
 use crate::git;
 use crate::service::AppState;
 use rusqlite::{Connection, OptionalExtension};
-use servegit_core::{BackupManifest, BackupVerifyResult};
+use servegit_core::{BackupManifest, BackupVerifyResult, Repo};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -35,6 +36,8 @@ const FSCK_TIMEOUT_SECS: u64 = 3600;
 pub struct Snapshot {
     dir: PathBuf,
     pub manifest: BackupManifest,
+    /// Of the repositories as they are in this archive.
+    pub tips: Tips,
     /// A repack would make the disk hold the old packs and the new ones.
     _maintenance: OwnedMutexGuard<()>,
 }
@@ -45,13 +48,54 @@ impl Drop for Snapshot {
     }
 }
 
+/// The commit of the default branch of each repository, by `org/name`; none for one without a commit.
+#[derive(Default, Clone, PartialEq, Eq)]
+pub struct Tips(BTreeMap<String, Option<String>>);
+
+impl Tips {
+    fn line(repo: &str, commit: &Option<String>) -> String {
+        format!("{repo}={}", commit.as_deref().unwrap_or("-"))
+    }
+
+    /// As the header `servegit-tips` has them.
+    pub fn text(&self) -> String {
+        self.0.iter().map(|(repo, commit)| Self::line(repo, commit)).collect::<Vec<_>>().join(" ")
+    }
+
+    pub fn fingerprint(&self) -> String {
+        let mut sum = Sha256::new();
+        for (repo, commit) in &self.0 {
+            sum.update(Self::line(repo, commit));
+            sum.update("\n");
+        }
+        hex::encode(sum.finalize())
+    }
+
+    /// `at` says where each repository is: in the data folder, or in the folder of a snapshot.
+    async fn read(state: &AppState, repos: &[Repo], at: impl Fn(&Repo) -> PathBuf) -> AppResult<Self> {
+        let mut tips = BTreeMap::new();
+        for repo in repos {
+            let branch = format!("refs/heads/{}", repo.default_branch);
+            let commit = git::resolve_ref(&at(repo), &branch, state.config.git_timeout_secs).await?;
+            tips.insert(format!("{}/{}", repo.org, repo.name), commit);
+        }
+        Ok(Self(tips))
+    }
+}
+
+/// The tips as they are now, without waiting for anything and without an archive.
+pub async fn tips_now(state: &AppState) -> AppResult<Tips> {
+    Tips::read(state, &state.list_all_repos_public()?, |repo| state.repo_path(&repo.org, &repo.name)).await
+}
+
 pub async fn snapshot(state: &AppState) -> AppResult<Snapshot> {
     let maintenance = state.maintenance.clone().lock_owned().await;
     let gate = tokio::time::timeout(GATE_WAIT, state.gate.clone().write_owned())
         .await
         .map_err(|_| AppError::conflict("work is running that does not end, try the backup again"))?;
     let state = state.clone();
-    tokio::task::spawn_blocking(move || {
+    let reader = state.clone();
+    let (mut snapshot, repos) = tokio::task::spawn_blocking(move || {
         let _gate = gate;
         let dir = state.config.backup_tmp_dir();
         remove_leftover(&dir)?;
@@ -62,6 +106,7 @@ pub async fn snapshot(state: &AppState) -> AppResult<Snapshot> {
                 repos: Vec::new(),
             },
             dir: dir.clone(),
+            tips: Tips::default(),
             _maintenance: maintenance,
         };
         std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
@@ -76,16 +121,21 @@ pub async fn snapshot(state: &AppState) -> AppResult<Snapshot> {
             std::fs::hard_link(host_key, dir.join(HOST_KEY))?;
         }
         std::fs::create_dir(dir.join("repos"))?;
-        for repo in state.list_all_repos_public()? {
+        let repos = state.list_all_repos_public()?;
+        for repo in &repos {
             let to = dir.join("repos").join(&repo.org).join(format!("{}.git", repo.name));
             link_tree(&state.repo_path(&repo.org, &repo.name), &to)?;
             snapshot.manifest.repos.push(format!("{}/{}", repo.org, repo.name));
         }
         std::fs::write(dir.join(MANIFEST), serde_json::to_vec_pretty(&snapshot.manifest)?)?;
-        Ok(snapshot)
+        Ok::<_, AppError>((snapshot, repos))
     })
     .await
-    .map_err(|e| AppError::internal(format!("snapshot failed: {e}")))?
+    .map_err(|e| AppError::internal(format!("snapshot failed: {e}")))??;
+    // The second names keep the moment, so this is read after new work goes on again.
+    let dir = snapshot.dir.join("repos");
+    snapshot.tips = Tips::read(&reader, &repos, |repo| dir.join(&repo.org).join(format!("{}.git", repo.name))).await?;
+    Ok(snapshot)
 }
 
 /// What a killed server left behind.

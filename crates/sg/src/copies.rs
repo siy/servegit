@@ -1,7 +1,7 @@
 //! `sg backup --keep-in`: archives of the server in a folder, on a machine that is another one than the server's.
 //! A timer calls it. The name of an archive is its moment in UTC; what has another name is not ours and stays.
 
-use crate::{CliErr, Client};
+use crate::{tips_line, CliErr, Client, Saved};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::os::unix::fs::DirBuilderExt;
@@ -10,9 +10,13 @@ use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DAY: i64 = 86_400;
+/// Beside the archives: the newest one's name, the server's fingerprint of it, and when a pass last found it current.
+const NOTE: &str = ".servegit-newest";
 
 pub struct Keep {
     pub folder: PathBuf,
+    /// No archive while the fingerprint stays, unless the newest is this old. Without: one at each call.
+    pub at_least_every: Option<Duration>,
     pub last: usize,
     pub days: i64,
     pub verify: bool,
@@ -24,11 +28,24 @@ pub struct Kept {
     pub age_secs: i64,
     pub bytes: u64,
     pub kept: usize,
+    /// How long ago the server last said that nothing has landed since the newest archive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmed_secs: Option<i64>,
+    /// This call made none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unchanged: Option<String>,
 }
 
 impl Kept {
     pub fn text(&self) -> String {
-        format!("{}, {} min old, {} bytes; kept: {}", self.newest.display(), self.age_secs / 60, self.bytes, self.kept)
+        let mut text = format!("{}, {} min old, {} bytes; kept: {}", self.newest.display(), self.age_secs / 60, self.bytes, self.kept);
+        if let Some(secs) = self.confirmed_secs {
+            text += &format!("; nothing had landed {} min ago", secs / 60);
+        }
+        match &self.unchanged {
+            Some(tips) => format!("nothing has landed, no archive made: {}\n{text}", tips_line(tips)),
+            None => text,
+        }
     }
 }
 
@@ -44,7 +61,22 @@ pub async fn keep(client: &Client, how: Keep) -> Result<Kept, CliErr> {
         }
     }
     let coming = how.folder.join(format!("coming-{}.tar", std::process::id()));
-    client.save("/api/v1/backup", &coming).await?;
+    // Only a note about the newest archive is sent: one removed by hand is made again.
+    let note = Note::read(&how.folder);
+    let newest = moments(&how.folder).map_err(failed)?.last().copied();
+    let known = how.at_least_every.and_then(|every| {
+        let young = |at: &i64| now - at < every.as_secs() as i64;
+        note.filter(|note| newest.filter(young).is_some_and(|at| note.archive == name_of(at)))
+    });
+    let fingerprint = match client.save("/api/v1/backup", &coming, known.as_ref().map(|n| n.fingerprint.as_str())).await? {
+        Saved::Unchanged { tips, .. } => {
+            if let Some(note) = known {
+                Note { passed: now, ..note }.write(&how.folder).map_err(failed)?;
+            }
+            return Ok(Kept { unchanged: Some(tips), ..state(&how.folder)? });
+        }
+        Saved::Archive { fingerprint, .. } => fingerprint,
+    };
     if how.verify {
         let looked = Command::new("servegitd").args(["backup", "verify", "--archive"]).arg(&coming).output();
         let fault = match looked {
@@ -58,16 +90,61 @@ pub async fn keep(client: &Client, how: Keep) -> Result<Kept, CliErr> {
         }
     }
     std::fs::rename(&coming, how.folder.join(name_of(now))).map_err(failed)?;
+    match fingerprint {
+        Some(fingerprint) => Note { archive: name_of(now), fingerprint, passed: 0 }.write(&how.folder).map_err(failed)?,
+        // An older server gives none.
+        None => match std::fs::remove_file(how.folder.join(NOTE)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(failed(e)),
+            _ => {}
+        },
+    }
     for moment in too_many(moments(&how.folder).map_err(failed)?, how.last, how.days, now) {
         std::fs::remove_file(how.folder.join(name_of(moment))).map_err(failed)?;
     }
     state(&how.folder)
 }
 
-/// For whoever watches: an error if the newest archive is older than that.
+struct Note {
+    archive: String,
+    fingerprint: String,
+    /// 0 until a pass has found the archive current.
+    passed: i64,
+}
+
+impl Note {
+    fn read(folder: &Path) -> Option<Note> {
+        let text = std::fs::read_to_string(folder.join(NOTE)).ok()?;
+        let mut lines = text.lines();
+        Some(Note { archive: lines.next()?.into(), fingerprint: lines.next()?.into(), passed: lines.next()?.parse().ok()? })
+    }
+
+    fn write(&self, folder: &Path) -> std::io::Result<()> {
+        let coming = folder.join(format!("coming-{}.note", std::process::id()));
+        std::fs::write(&coming, format!("{}\n{}\n{}\n", self.archive, self.fingerprint, self.passed))?;
+        std::fs::rename(coming, folder.join(NOTE))
+    }
+}
+
+/// `90s`, `30m`, `1h`, `2d`.
+pub fn span(text: &str) -> Result<Duration, String> {
+    let wrong = || format!("'{text}' is no time: a number with s, m, h or d");
+    let at = text.len().checked_sub(1).filter(|at| text.is_char_boundary(*at)).ok_or_else(wrong)?;
+    let (number, unit) = text.split_at(at);
+    let unit = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => DAY as u64,
+        _ => return Err(wrong()),
+    };
+    number.parse::<u64>().ok().and_then(|n| n.checked_mul(unit)).map(Duration::from_secs).ok_or_else(wrong)
+}
+
+/// For whoever watches: an error if the newest archive is older than that and no pass has since found it current.
 pub fn check(folder: &Path, max_age_hours: u32) -> Result<Kept, CliErr> {
     let kept = state(folder)?;
-    match kept.age_secs <= i64::from(max_age_hours) * 3600 {
+    let since = kept.confirmed_secs.map_or(kept.age_secs, |secs| secs.min(kept.age_secs));
+    match since <= i64::from(max_age_hours) * 3600 {
         true => Ok(kept),
         false => Err(CliErr::generic(format!("older than {max_age_hours} h: {}", kept.text()))),
     }
@@ -78,7 +155,15 @@ fn state(folder: &Path) -> Result<Kept, CliErr> {
     let all = moments(folder).map_err(failed)?;
     let newest = all.last().ok_or_else(|| CliErr::generic(format!("{} has no archive", folder.display())))?;
     let path = folder.join(name_of(*newest));
-    Ok(Kept { bytes: path.metadata().map_err(failed)?.len(), newest: path, age_secs: now() - newest, kept: all.len() })
+    let of_newest = Note::read(folder).filter(|note| note.archive == name_of(*newest) && note.passed > 0);
+    Ok(Kept {
+        bytes: path.metadata().map_err(failed)?.len(),
+        newest: path,
+        age_secs: now() - newest,
+        kept: all.len(),
+        confirmed_secs: of_newest.map(|note| now() - note.passed),
+        unchanged: None,
+    })
 }
 
 /// Kept are the newest `last`, and of each of the last `days` days the newest one.

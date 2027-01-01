@@ -126,6 +126,12 @@ enum Commands {
         output: Option<PathBuf>,
         #[arg(long, value_name = "FOLDER")]
         keep_in: Option<PathBuf>,
+        /// With --output: no file and exit code 9 if the server's fingerprint is still this one
+        #[arg(long, value_name = "FINGERPRINT", requires = "output", conflicts_with_all = ["keep_in", "check"])]
+        unless: Option<String>,
+        /// With --keep-in: make no archive while no default branch has moved, unless the newest is this old (30m, 1h, 2d)
+        #[arg(long, value_name = "TIME", requires = "keep_in", conflicts_with_all = ["output", "check"], value_parser = copies::span)]
+        at_least_every: Option<std::time::Duration>,
         /// With --keep-in: so many of the newest stay
         #[arg(long, default_value_t = 24, requires = "keep_in", value_parser = clap::value_parser!(u32).range(1..))]
         last: u32,
@@ -761,6 +767,23 @@ struct Client {
     idem_key: Option<String>,
 }
 
+/// Of `sg backup --unless`: the fingerprint is still the same.
+const EXIT_UNCHANGED: i32 = 9;
+
+enum Saved {
+    Archive { bytes: u64, fingerprint: Option<String> },
+    Unchanged { fingerprint: String, tips: String },
+}
+
+/// `org/name=commit ...` with the commits cut short.
+fn tips_line(tips: &str) -> String {
+    let short = |tip: &str| tip.split_once('=').map_or(tip.to_string(), |(repo, commit)| format!("{repo}={}", short_oid(commit)));
+    match tips {
+        "" => "no repository".to_string(),
+        _ => tips.split(' ').map(short).collect::<Vec<_>>().join(" "),
+    }
+}
+
 struct CliErr {
     exit_code: i32,
     message: String,
@@ -872,16 +895,23 @@ impl Client {
     }
 
     /// The answer's body as a file only its owner can read. It gets its name when it is whole.
-    async fn save(&self, path: &str, output: &std::path::Path) -> Result<u64, CliErr> {
+    /// With `unless`, a server whose fingerprint is still that one sends none.
+    async fn save(&self, path: &str, output: &std::path::Path, unless: Option<&str>) -> Result<Saved, CliErr> {
         let failed = |e: &dyn std::fmt::Display| CliErr::generic(format!("{}: {e}", output.display()));
         let url = format!("{}{}", self.base_url.trim_end_matches('/'), path);
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&self.token)
+        let mut request = self.http.post(&url).bearer_auth(&self.token);
+        if let Some(fingerprint) = unless {
+            request = request.header(reqwest::header::IF_NONE_MATCH, format!("\"{fingerprint}\""));
+        }
+        let resp = request
             .send()
             .await
             .map_err(|e| CliErr::generic(format!("request failed: {e}")))?;
+        let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let fingerprint = header("etag").map(|it| it.trim_matches('"').to_string());
+        if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(Saved::Unchanged { fingerprint: fingerprint.unwrap_or_default(), tips: header("servegit-tips").unwrap_or_default() });
+        }
         if !resp.status().is_success() {
             let status = resp.status();
             return Err(parse_error_response(status, &resp.text().await.unwrap_or_default()));
@@ -904,7 +934,7 @@ impl Client {
         }
         file.sync_all().map_err(|e| failed(&e))?;
         std::fs::rename(&part, output).map_err(|e| failed(&e))?;
-        Ok(bytes)
+        Ok(Saved::Archive { bytes, fingerprint })
     }
 
     async fn send_empty(
@@ -1148,16 +1178,27 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
         }
         Commands::Auth { cmd: AuthCmd::Login { .. } } => unreachable!(),
 
-        Commands::Backup { keep_in: Some(folder), last, days, verify, .. } => {
-            let kept = copies::keep(&client, copies::Keep { folder, last: last as usize, days: days.into(), verify }).await?;
+        Commands::Backup { keep_in: Some(folder), at_least_every, last, days, verify, .. } => {
+            let how = copies::Keep { folder, at_least_every, last: last as usize, days: days.into(), verify };
+            let kept = copies::keep(&client, how).await?;
             print_output(cli.json, &kept, || kept.text());
         }
-        Commands::Backup { output, .. } => {
+        Commands::Backup { output, unless, .. } => {
             let output = output.ok_or_else(|| CliErr::usage("--output or --keep-in"))?;
-            let bytes = client.save("/api/v1/backup", &output).await?;
-            print_output(cli.json, &serde_json::json!({ "output": output, "bytes": bytes }), || {
-                format!("{bytes} bytes written to {}", output.display())
-            });
+            match client.save("/api/v1/backup", &output, unless.as_deref()).await? {
+                Saved::Unchanged { fingerprint, tips } => {
+                    let unchanged = serde_json::json!({ "unchanged": true, "fingerprint": fingerprint, "tips": tips });
+                    print_output(cli.json, &unchanged, || format!("nothing has landed, no archive made: {}", tips_line(&tips)));
+                    std::process::exit(EXIT_UNCHANGED);
+                }
+                Saved::Archive { bytes, fingerprint } => {
+                    let made = serde_json::json!({ "output": output, "bytes": bytes, "fingerprint": fingerprint });
+                    print_output(cli.json, &made, || {
+                        let line = format!("{bytes} bytes written to {}", output.display());
+                        fingerprint.map_or(line.clone(), |it| format!("{line}, fingerprint {it}"))
+                    });
+                }
+            }
         }
 
         Commands::Principal { cmd } => match cmd {

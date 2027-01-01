@@ -1,4 +1,6 @@
 mod common;
+#[path = "backup_cases/mod.rs"]
+mod backup_cases;
 #[path = "status_cases/mod.rs"]
 mod status_cases;
 

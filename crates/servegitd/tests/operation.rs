@@ -3246,7 +3246,8 @@ async fn another_machine_keeps_archives_with_a_token_that_can_do_nothing_else() 
 
     let folder = site.path("kept");
     let names = || {
-        let mut all: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+        let all = std::fs::read_dir(&folder).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap());
+        let mut all: Vec<_> = all.filter(|name| name != ".servegit-newest").collect();
         all.sort();
         all
     };
@@ -3344,4 +3345,146 @@ async fn whoever_loses_a_claim_is_told_and_a_pull_request_in_the_queue_keeps_one
     site.call_as(&other, Method::PATCH, &format!("/repos/default/app/pulls/{number}"), json!({"body": "Closes #1"})).await;
     assert_eq!(code(sg(&me, &["pr", "enqueue", &number.to_string()])).0, Some(5));
     ok(sg(&me, &["pr", "enqueue", &number.to_string(), "--despite-claim"]));
+}
+
+/// What another machine keeps: the names of the archives, without the note beside them.
+fn archives(folder: &Path) -> Vec<String> {
+    let all = std::fs::read_dir(folder).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap());
+    let mut all: Vec<String> = all.filter(|name| name.ends_with(".tar")).collect();
+    all.sort();
+    all
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_unless_nothing_landed_makes_no_file_and_has_an_exit_code_of_its_own() {
+    let site = Site::start("").await;
+    let (first, second) = (site.path("1.tar"), site.path("2.tar"));
+    let made = ok(site.sg(&site.token, &["--json", "backup", "--output", first.to_str().unwrap()]));
+    let fingerprint = serde_json::from_str::<Value>(&made).unwrap()["fingerprint"].as_str().unwrap().to_string();
+
+    let unless = ["backup", "--output", second.to_str().unwrap(), "--unless", &fingerprint];
+    let same = site.sg(&site.token, &unless);
+    let main = ok(Command::new("git").arg("--git-dir").arg(site.repo()).args(["rev-parse", "main"]).output().unwrap());
+    assert_eq!(same.status.code(), Some(9), "{same:?}");
+    assert!(String::from_utf8_lossy(&same.stdout).contains(&format!("default/app={}", &main[..8])), "{same:?}");
+    assert!(!second.exists() && !site.path("2.tar.part").exists());
+
+    ok(site.push("HEAD:refs/heads/topic"));
+    ok(Command::new("git").arg("--git-dir").arg(site.repo()).args(["update-ref", "refs/heads/main", "refs/heads/topic"]).output().unwrap());
+    let landed = ok(site.sg(&site.token, &unless));
+    assert!(second.exists() && landed.contains("fingerprint") && !landed.contains(&fingerprint), "{landed}");
+    let usage = site.sg(&site.token, &["backup", "--keep-in", site.path("kept").to_str().unwrap(), "--unless", "x"]);
+    assert_eq!(usage.status.code(), Some(2), "{usage:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_folder_gets_a_new_archive_after_a_landing_or_after_the_longest_time() {
+    let site = Site::start("").await;
+    let folder = site.path("kept");
+    let dir = folder.to_str().unwrap().to_string();
+    let keep = |more: &[&str]| {
+        let mut args = vec!["backup", "--keep-in", dir.as_str()];
+        args.extend_from_slice(more);
+        ok(site.sg(&site.token, &args))
+    };
+    let wait = || std::thread::sleep(Duration::from_millis(1100)); // a name is a second
+    let check = || site.sg("none", &["backup", "--check", &dir, "--max-age-hours", "1"]);
+    let long = ["--at-least-every", "100000d"];
+
+    keep(&long);
+    let one = archives(&folder);
+    assert_eq!(one.len(), 1);
+    wait();
+    let said = keep(&long);
+    assert!(said.contains("nothing has landed"), "{said}");
+    assert_eq!(archives(&folder), one);
+
+    // Without the option every call makes one, as before.
+    keep(&[]);
+    let two = archives(&folder);
+    assert_eq!(two.len(), 2);
+
+    // The newest taken away by hand: the note is about another file.
+    std::fs::remove_file(folder.join(&two[1])).unwrap();
+    wait();
+    keep(&long);
+    let again = archives(&folder);
+    assert_eq!((again.len(), &again[0]), (2, &one[0]));
+
+    wait();
+    keep(&["--at-least-every", "1s"]);
+    assert_eq!(archives(&folder).len(), 3);
+
+    // An old archive which the server has just confirmed is not too old; without passes it is.
+    let note = folder.join(".servegit-newest");
+    let all = archives(&folder);
+    for name in &all[..2] {
+        std::fs::remove_file(folder.join(name)).unwrap();
+    }
+    let old = "servegit-20200101T000000Z.tar";
+    std::fs::rename(folder.join(&all[2]), folder.join(old)).unwrap();
+    std::fs::write(&note, std::fs::read_to_string(&note).unwrap().replace(&all[2], old)).unwrap();
+    assert!(keep(&long).contains("nothing has landed"));
+    assert_eq!(archives(&folder), [old]);
+    ok(check());
+    let lines: Vec<String> = std::fs::read_to_string(&note).unwrap().lines().map(String::from).collect();
+    std::fs::write(&note, format!("{}\n{}\n1000\n", lines[0], lines[1])).unwrap();
+    assert!(String::from_utf8_lossy(&check().stderr).contains("older than 1 h"));
+    // A note about a file that is gone says nothing of the one that is left.
+    std::fs::write(&note, format!("servegit-20300101T000000Z.tar\n{}\n9999999999\n", lines[1])).unwrap();
+    assert!(!check().status.success());
+}
+
+/// A server that answers each request with the next of `answers` and then closes. Returns the requests.
+fn scripted(answers: Vec<&'static str>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let served = std::thread::spawn(move || {
+        let mut asked = Vec::new();
+        for answer in answers {
+            let (mut connection, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") && connection.read(&mut byte).unwrap() == 1 {
+                request.push(byte[0]);
+            }
+            connection.write_all(answer.as_bytes()).unwrap();
+            asked.push(String::from_utf8(request).unwrap().to_lowercase());
+        }
+        asked
+    });
+    (url, served)
+}
+
+#[test]
+fn a_cut_archive_keeps_no_fingerprint_and_an_older_server_is_asked_as_before() {
+    const HEAD: &str = "HTTP/1.1 200 OK\r\nconnection: close\r\ntransfer-encoding: chunked\r\n";
+    const WHOLE: &str = "HTTP/1.1 200 OK\r\nconnection: close\r\ntransfer-encoding: chunked\r\netag: \"one\"\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+    const CUT: &str = "HTTP/1.1 200 OK\r\nconnection: close\r\ntransfer-encoding: chunked\r\netag: \"two\"\r\n\r\n3\r\nabc\r\n";
+    let old: &'static str = Box::leak(format!("{HEAD}\r\n3\r\nold\r\n0\r\n\r\n").into_boxed_str());
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("kept");
+    let (url, served) = scripted(vec![WHOLE, CUT, old, old]);
+    let keep = || {
+        std::thread::sleep(Duration::from_millis(1100));
+        Command::new(common::sg_program())
+            .args(["--url", &url, "--token", "t", "backup", "--at-least-every", "1d", "--keep-in"])
+            .arg(&folder)
+            .output()
+            .unwrap()
+    };
+    ok(keep());
+    let (one, note) = (archives(&folder), std::fs::read_to_string(folder.join(".servegit-newest")).unwrap());
+    assert!(!keep().status.success());
+    assert_eq!(archives(&folder), one);
+    assert_eq!(std::fs::read_to_string(folder.join(".servegit-newest")).unwrap(), note);
+    ok(keep()); // an older server takes the question for a plain one
+    assert_eq!(archives(&folder).len(), 2);
+    ok(keep());
+    assert_eq!(archives(&folder).len(), 3);
+    let asked = served.join().unwrap();
+    let sent: Vec<bool> = asked.iter().map(|r| r.contains("if-none-match: \"one\"")).collect();
+    assert_eq!(sent, [false, true, true, false], "{asked:?}");
+    assert!(!asked[3].contains("if-none-match"));
 }
