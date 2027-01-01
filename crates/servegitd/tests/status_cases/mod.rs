@@ -163,10 +163,14 @@ async fn prs_of_the_queue_which_wait_for_somebody_are_named_longest_first() {
     let theirs = h.unapproved_pr(&a, "theirs").await;
     let broken = h.unapproved_pr(&a, "broken").await;
     h.queue_pass("demo").await;
+    // The enqueues woke the server's own queue task, whose pass would write over what is set here. It takes the gate
+    // for each pass, so it is held to the end, and the status is read without HTTP.
+    let _quiet = h.server.state.gate.write().await;
     h.sql(&format!("UPDATE queue_entries SET updated_at = updated_at - 3600000 WHERE pr_number = {old}"));
     h.sql(&format!("UPDATE queue_entries SET action_required_by = 'author', waiting_reason = 'dependency_not_merged' WHERE pr_number = {theirs}"));
     h.sql(&format!("UPDATE queue_entries SET action_required_by = 'admin', waiting_reason = 'error: x' WHERE pr_number = {broken}"));
-    let needs = h.needs().await;
+    let repo = h.server.state.get_repo("default", "demo").unwrap();
+    let needs = h.server.state.repo_status(&repo, true).await.unwrap().needs;
     assert_eq!(waits(&needs, "reviewer"), [old, new]);
     assert_eq!(waits(&needs, "author"), [theirs]);
     assert_eq!(waits(&needs, "admin"), [broken]);
