@@ -51,7 +51,13 @@ jobs:
         if: runner.os == 'Linux'
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
-        run: cargo test -p servegitd --test operation --locked -- --ignored
+          # Built above: under sudo there is no rustc on the path to build it with.
+          SERVEGIT_TEST_SG: ${{ github.workspace }}/target/debug/sg
+          SERVEGIT_SMALL_DISK: /small
+        run: |
+          sudo mkdir /small
+          sudo mount -t tmpfs -o size=300m,mode=1777 tmpfs /small
+          cargo test -p servegitd --test operation --locked -- --ignored
 
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --locked

@@ -2171,6 +2171,14 @@ async fn a_start_gives_an_older_repository_the_settings_of_a_new_one() {
     site.restart_with("").await;
     let now = ok(Command::new("git").arg("--git-dir").arg(site.repo()).args(["config", "--local", "--list"]).output().unwrap());
     assert_eq!(sorted(now), new);
+
+    // Where they cannot be written the server does not start, and says which repository it is.
+    site.signal(libc::SIGTERM);
+    assert!(site.wait_for_end().await.success());
+    std::fs::write(site.repo().join("config"), "[core\n").unwrap();
+    let refused = site.servegitd(&["serve"]);
+    let said = String::from_utf8_lossy(&[refused.stdout, refused.stderr].concat()).to_string();
+    assert!(!refused.status.success() && said.contains("the git settings of the repository 'default/app' cannot be written"), "{said}");
 }
 
 /// Whoever restarts a killed server does not wait until the kernel is done with it.

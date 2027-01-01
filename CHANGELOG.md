@@ -22,6 +22,8 @@ Security:
 - **New tokens alone are not enough: update.** The SSH library and the SQLite in 0.1.0 have known security holes. In 0.1.0
   the role `land` could move `main` without an approval or a build, who had pushed a commit could approve it in a pull
   request of somebody else, and everybody who may write could overwrite the branches of others.
+- **A power cut could take back what was confirmed.** 0.1.0 answered a push or a landing before the disk had all of it. Now
+  the answer waits for the disk, and the first start gives the repositories that are there the same settings.
 
 New:
 

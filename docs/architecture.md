@@ -7,7 +7,7 @@
 ## 1. Storage & Crash-Consistency
 
 - **SQLite (`rusqlite`, bundled, WAL mode, `synchronous = FULL`, `fullfsync = ON`, `foreign_keys = ON`)**: All timestamps are integer Unix epoch milliseconds. All write transactions use `BEGIN IMMEDIATE`.
-- **Bare Git repositories**: Configured at their creation and again at every start with:
+- **Bare Git repositories**: Configured at their creation and again at every start, which writes only what differs and stops, naming the repository, where it cannot:
   - `core.fsync = committed,reference` (loose objects, packs and refs are forced to the disk before git answers)
   - `core.fsyncMethod = fsync` (on a Mac git's default leaves them in the cache of the drive)
   - `gc.auto = 0`
