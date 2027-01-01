@@ -76,7 +76,10 @@ impl Tips {
         let mut tips = BTreeMap::new();
         for repo in repos {
             let branch = format!("refs/heads/{}", repo.default_branch);
-            let commit = git::resolve_ref(&at(repo), &branch, state.config.git_timeout_secs).await?;
+            let commit = git::read_ref(&at(repo), &branch, state.config.git_timeout_secs).await.map_err(|e| {
+                tracing::error!(org = %repo.org, repo = %repo.name, "no backup and no tips: {e}");
+                e
+            })?;
             tips.insert(format!("{}/{}", repo.org, repo.name), commit);
         }
         Ok(Self(tips))

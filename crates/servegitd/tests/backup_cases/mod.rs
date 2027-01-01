@@ -94,3 +94,19 @@ async fn only_who_may_take_an_archive_is_told_whether_there_is_anything_new() {
     assert_eq!((refused.status, refused.etag.as_str(), refused.tips.as_str()), (StatusCode::FORBIDDEN, "", ""));
     assert_eq!(asked(&h.base_url, &keeper, Some(&etag)).await.status, StatusCode::NOT_MODIFIED);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_default_branch_which_cannot_be_read_is_not_one_which_is_not_there() {
+    let h = TestHarness::start().await;
+    let [_a] = h.demo(RepoConfig::default(), ["a"]).await;
+    let whole = h.backup(None).await;
+    let main = h.server.state.repo_path("default", "demo").join("refs/heads/main");
+    // No commit id at all, and one of a commit which is not there.
+    for broken in ["rubbish\n".to_string(), format!("{}\n", "1".repeat(40))] {
+        std::fs::write(&main, broken).unwrap();
+        for unless in [Some(whole.etag.as_str()), None] {
+            let answer = h.backup(unless).await;
+            assert_eq!((answer.status, answer.tips.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, ""), "{unless:?}");
+        }
+    }
+}

@@ -296,6 +296,20 @@ pub async fn resolve_ref(
     Ok(Some(oid))
 }
 
+/// As `resolve_ref`, but `None` only if there is no such ref: one which cannot be read is an error.
+pub async fn read_ref(repo_path: &Path, ref_name: &str, timeout_secs: u64) -> AppResult<Option<String>> {
+    if let Some(oid) = resolve_ref(repo_path, ref_name, timeout_secs).await? {
+        return Ok(Some(oid));
+    }
+    // 2 is git's answer for "no such ref".
+    let args = ["show-ref", "--exists", ref_name];
+    let out = run_git_output(Some(repo_path), &args, None, timeout_secs).await?;
+    match out.status.code() {
+        Some(2) => Ok(None),
+        _ => Err(AppError::git(format!("{ref_name} cannot be read: {}", String::from_utf8_lossy(&out.stderr).trim()))),
+    }
+}
+
 /// List all refs under `prefix` as `(ref_name, oid)`. Empty `prefix` lists all refs.
 pub async fn list_refs(
     repo_path: &Path,
