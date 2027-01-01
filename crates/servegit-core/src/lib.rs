@@ -1,4 +1,5 @@
 pub mod error;
+pub mod status;
 pub mod types;
 pub mod validation;
 
