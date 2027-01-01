@@ -3454,9 +3454,17 @@ async fn another_machine_keeps_archives_with_a_token_that_can_do_nothing_else() 
     ok(check("1"));
 
     // What cannot be restored is no archive, and takes none away.
-    std::fs::write(site.path("data/repos/default/app.git/HEAD"), "nonsense").unwrap();
+    let stray = site.path("data/repos/default/app.git/refs/heads/stray");
+    std::fs::write(&stray, format!("{}\n", "1".repeat(40))).unwrap();
     let failed = keep("1");
     assert!(String::from_utf8_lossy(&failed.stderr).contains("not kept"), "{failed:?}");
+    assert_eq!(names(), now);
+
+    // A repository which the server cannot read gets no archive at all.
+    std::fs::remove_file(stray).unwrap();
+    std::fs::write(site.path("data/repos/default/app.git/HEAD"), "nonsense").unwrap();
+    let failed = keep("1");
+    assert!(!failed.status.success() && !String::from_utf8_lossy(&failed.stderr).contains("not kept"), "{failed:?}");
     assert_eq!(names(), now);
 }
 
