@@ -3196,6 +3196,7 @@ async fn the_api_is_reached_through_the_ssh_port_by_whoever_has_a_key_and_a_toke
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
 async fn a_runner_needs_the_ssh_port_only() {
     let site = Site::start(QUICK).await;
     let reviewer = site.open_the_row().await;
