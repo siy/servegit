@@ -6,12 +6,12 @@ use servegit_core::status::{Need, RepoStatus, Waiting};
 const PATH: &str = "repos/default/demo/status";
 
 impl TestHarness {
-    async fn status(&self, token: &str) -> RepoStatus {
+    async fn repo_status(&self, token: &str) -> RepoStatus {
         serde_json::from_value(self.ok("GET", PATH, token, json!(null)).await).unwrap()
     }
 
     async fn needs(&self) -> Vec<Need> {
-        self.status(&self.admin_token).await.needs
+        self.repo_status(&self.admin_token).await.needs
     }
 
     async fn trial(&self, by: &Writer, commit: &str) -> i64 {
@@ -45,7 +45,7 @@ fn waits(needs: &[Need], who: &str) -> Vec<i64> {
 async fn the_status_of_an_empty_repository() {
     let h = TestHarness::start().await;
     h.create_repo("demo", None).await;
-    let st = h.status(&h.admin_token).await;
+    let st = h.repo_status(&h.admin_token).await;
     assert_eq!((st.branch.as_str(), st.head, st.landed_secs_ago, st.landed_in_a_day), ("main", None, None, 0));
     assert!(st.needs.is_empty() && st.groups.is_empty() && st.running.is_empty(), "{:?}", st.needs);
     assert_eq!((st.behind.count, st.waiting.count, st.builders.map(|b| b.len())), (0, 0, Some(0)));
@@ -81,7 +81,7 @@ async fn work_without_a_builder_for_it_needs_an_admin() {
         [Need::NoBuilder { builds: JobKind::QueueStage, waiting: Waiting { count: 1, longest_secs } }] => assert!((90..200).contains(longest_secs)),
         other => panic!("{other:?}"),
     }
-    let st = h.status(&h.admin_token).await;
+    let st = h.repo_status(&h.admin_token).await;
     assert_eq!((st.groups.len(), st.groups[0].builder.clone(), st.waiting.count), (1, None, 0), "the queue's build is a group's");
 
     let commit = b.branch("try", "try.txt", "x\n");
@@ -101,12 +101,12 @@ async fn a_builder_which_is_silent_for_longer_than_a_lease_is_named_to_an_admin_
     let runner = h.runner().await;
     h.ready_pr(&a, &b, "one").await;
     h.claim("demo", &runner).await;
-    let st = h.status(&h.admin_token).await;
+    let st = h.repo_status(&h.admin_token).await;
     assert!(st.needs.is_empty(), "{:?}", st.needs);
     let builders = st.builders.unwrap();
     assert_eq!((builders.len(), builders[0].name.as_str(), builders[0].busy), (1, "runner", false), "w1 is not a place of `runner`");
     h.sql("UPDATE jobs SET worker_id = 'runner-2' WHERE state = 'running'");
-    assert!(h.status(&h.admin_token).await.builders.unwrap()[0].busy);
+    assert!(h.repo_status(&h.admin_token).await.builders.unwrap()[0].busy);
 
     // A lease is 120 seconds, and the use of a key is written once a minute.
     h.silent(150);
@@ -116,7 +116,7 @@ async fn a_builder_which_is_silent_for_longer_than_a_lease_is_named_to_an_admin_
         [Need::SilentBuilder { name, heard_secs_ago: Some(ago) }] => assert!(name == "runner" && (300..400).contains(ago), "{name} {ago}"),
         other => panic!("{other:?}"),
     }
-    let others = h.status(&a.token).await;
+    let others = h.repo_status(&a.token).await;
     assert!(others.builders.is_none() && others.needs.is_empty(), "{:?}", others.needs);
 
     // Never heard: only once it has had the time.
@@ -192,7 +192,7 @@ async fn groups_builds_and_what_has_landed() {
     h.sql(&format!("UPDATE jobs SET state = 'running', worker_id = 'w2', started_at = {} - 120000 WHERE id = {running}", servegitd::db::now_ms()));
     h.sql(&format!("UPDATE jobs SET created_at = created_at - 180000 WHERE id = {waiting}"));
 
-    let st = h.status(&b.token).await;
+    let st = h.repo_status(&b.token).await;
     let group = &st.groups[..];
     assert_eq!(group.len(), 1);
     assert_eq!((&group[0].prs[..], group[0].job, group[0].stage.as_str(), group[0].builder.as_deref()), (&[first][..], claimed.job.id, "merge", Some("w1")));
@@ -202,12 +202,12 @@ async fn groups_builds_and_what_has_landed() {
     assert!((120..220).contains(&st.running[0].secs) && st.waiting.count == 1 && (180..280).contains(&st.waiting.longest_secs), "{st:?}");
 
     h.report("demo", &runner, claimed, &[], &[]).await;
-    let st = h.status(&b.token).await;
+    let st = h.repo_status(&b.token).await;
     assert_eq!(st.head.as_deref(), Some(rev(&h.server.state.repo_path("default", "demo"), "refs/heads/main").as_str()));
     assert_eq!(st.landed_in_a_day, 1);
     assert!(st.landed_secs_ago.is_some_and(|s| s < 100));
     h.sql("UPDATE pull_requests SET merged_at = merged_at - 90000000 WHERE merged_at IS NOT NULL");
-    let st = h.status(&b.token).await;
+    let st = h.repo_status(&b.token).await;
     assert!(st.landed_in_a_day == 0 && st.landed_secs_ago.is_some_and(|s| s >= 90000), "{st:?}");
 }
 
@@ -219,8 +219,8 @@ async fn the_status_is_for_whoever_may_read_the_repository() {
     let (status, _) = h.call("GET", PATH, &reader, json!(null)).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "not a member");
     h.add_member("demo", "reader", RepoRole::Read).await;
-    assert!(h.status(&reader).await.builders.is_none());
-    assert!(h.status(&h.admin_token).await.builders.is_some());
+    assert!(h.repo_status(&reader).await.builders.is_none());
+    assert!(h.repo_status(&h.admin_token).await.builders.is_some());
 }
 
 /// `sg status`, as the program is run: its exit code, what it prints and what it says about a fault.
