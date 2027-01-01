@@ -111,8 +111,10 @@ Here a hand-made change of a design page ends the approval of `reader`, and the 
   files than `changed_files_limit` ends the approval, whatever the globs say.
 - A rule that names people does not count the kept approval of somebody else, unless its number is higher than the
   names it has.
-- An approval which was kept despite edits ends when the PR is then put on another PR or taken off one (`--depends-on`). Merging
-  `main` into it, or the landing of its parent, does not end it.
+- An approval which was kept despite edits ends when the PR is then put on another PR or taken off one (`--depends-on`),
+  unless nothing is edited any more against the new base.
+- Merging `main` into the PR, or the landing of its parent, does not by itself end it. What is then changed by hand counts
+  like any edit, and a conflict which the server meets when it puts a child on its landed parent ends it.
 - The rules of the present are asked each time. An approval which ended stays ended.
 
 What this cannot stop: one person with two logins; an admin, who can give out logins and change the rules; a runner that

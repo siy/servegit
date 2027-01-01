@@ -3152,6 +3152,51 @@ async fn a_mode_a_link_or_a_submodule_ends_the_approval() {
     r.assert_both_ended().await;
 }
 
+/// A link in conflict, left as one of the two sides has it: no file differs then from what git put into its merge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_in_conflict_ends_the_approval_whichever_side_is_taken() {
+    let page = "runtime/agreement/new/DESIGN.md";
+    for side in ["--ours", "--theirs"] {
+        let r = Reviewed::new(&["**/DESIGN.md"]).await;
+        let runner = r.h.runner().await;
+        for (branch, target) in [("mine", "../core.rs"), ("landed", "../DESIGN.md")] {
+            assert!(r.a.git(&["checkout", "-q", "-b", branch, "origin/main"]));
+            std::fs::create_dir_all(r.a.dir.join(page).parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(target, r.a.dir.join(page)).unwrap();
+            r.a.edit(branch, &format!("runtime/agreement/{branch}.rs"), "fn own() {}\n");
+            let pr = r.h.open_pr(&r.a, branch).await;
+            assert_eq!(r.h.approve(&r.reader, pr).await, StatusCode::OK);
+            assert_eq!(r.h.approve(&r.cto, pr).await, StatusCode::OK);
+        }
+        let (mine, landed) = (r.pr + 1, r.pr + 2);
+        r.h.enqueue(&r.a, landed).await;
+        r.h.build("demo", &runner, &[], &[]).await;
+        assert_eq!(r.h.pr(landed).state, PrState::Merged);
+        assert!(r.a.git(&["checkout", "-q", "mine"]) && r.a.git(&["fetch", "-q", "origin"]));
+        assert!(!r.a.git(&["merge", "-q", "--no-edit", "origin/main"]));
+        assert!(r.a.git(&["checkout", "-q", side, "--", page]));
+        r.a.push_all("mine");
+        let status = r.h.status(&r.a, mine).await;
+        assert!(status.valid_approvers.is_empty(), "{side}: {status:?}");
+    }
+}
+
+/// A file whose own name holds a `*` needs the approval of the rule it falls under.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_star_in_a_file_name_does_not_lead_past_a_rule() {
+    let mut config = two_rules(&[]);
+    config.approval_rules[1].path_glob = "src/*".into();
+    let h = TestHarness::start().await;
+    let [a, reader, cto] = h.demo(config, ["a", "reader", "cto"]).await;
+    assert!(a.git(&["checkout", "-q", "-b", "work", "origin/main"]));
+    a.edit("work", "src/*evil.rs", "fn evil() {}\n");
+    let pr = h.open_pr(&a, "work").await;
+    assert_eq!(h.approve(&reader, pr).await, StatusCode::OK);
+    assert!(!h.approved(&a, pr).await);
+    assert_eq!(h.approve(&cto, pr).await, StatusCode::OK);
+    assert!(h.approved(&a, pr).await);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn odd_names_are_read_as_they_are_and_a_name_that_is_no_text_ends_the_approval() {
     let r = Reviewed::new(&["**/DESIGN.md"]).await;
