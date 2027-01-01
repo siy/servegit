@@ -222,3 +222,70 @@ async fn the_status_is_for_whoever_may_read_the_repository() {
     assert!(h.status(&reader).await.builders.is_none());
     assert!(h.status(&h.admin_token).await.builders.is_some());
 }
+
+/// `sg status`, as the program is run: its exit code, what it prints and what it says about a fault.
+async fn sg(url: &str, token: &str, repo: &str, args: &[&str]) -> (i32, String, String) {
+    let (url, token, repo) = (url.to_string(), token.to_string(), repo.to_string());
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    tokio::task::spawn_blocking(move || {
+        let home = TempDir::new().unwrap();
+        let out = Command::new(common::sg_program())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .args(["--url", &url, "--token", &token, "-R", &repo])
+            .args(args)
+            .output()
+            .unwrap();
+        (out.status.code().unwrap(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sg_status_for_people_for_programs_and_for_a_cron_line() {
+    let h = TestHarness::start().await;
+    let [a] = h.demo(one_approval(), ["a"]).await;
+    let (url, admin) = (h.base_url.clone(), h.admin_token.clone());
+    let run = |args: &'static [&str]| sg(&url, &admin, "default/demo", args);
+
+    let (code, out, err) = run(&["status"]).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with("Nothing needs anybody.\nmain ") && out.contains("\nbuilders: none\n"), "{out}");
+    assert_eq!(run(&["status", "--check"]).await, (0, "Nothing needs anybody.\n".into(), String::new()));
+
+    let pr = h.unapproved_pr(&a, "one").await;
+    h.queue_pass("demo").await;
+    let (code, out, _) = run(&["status"]).await;
+    assert!(code == 0 && out.starts_with(&format!("! waiting for a reviewer: #{pr} (under a minute)\nmain ")), "{code} {out}");
+    assert_eq!(run(&["status", "--check"]).await, (1, format!("! waiting for a reviewer: #{pr} (under a minute)\n"), String::new()));
+
+    let (code, out, _) = run(&["--json", "status"]).await;
+    let all: RepoStatus = serde_json::from_str(&out).unwrap();
+    assert!(code == 0 && all.needs.len() == 1 && all.behind.count == 1 && all.builders.is_some(), "{out}");
+    let (code, out, _) = run(&["--json", "status", "--check"]).await;
+    let part: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!((code, part["needs"][0]["kind"].as_str(), part["builders_left_out"].as_bool(), part.get("head")), (1, Some("waits"), Some(false), None));
+
+    let (code, out, err) = sg(&url, &a.token, "default/demo", &["status"]).await;
+    assert!(code == 0 && out.ends_with("builders: left out, only an admin sees them\n"), "{code} {out} {err}");
+    let (code, _, err) = sg(&url, &admin, "default/nothing", &["status"]).await;
+    assert!(code == 4 && err.contains("not found") && !err.contains("older"), "{code} {err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sg_status_says_plainly_that_an_older_server_has_none() {
+    let old = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", old.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in old.incoming().flatten() {
+            use std::io::{Read, Write};
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        }
+    });
+    let (code, out, err) = sg(&url, "token", "default/demo", &["status", "--check"]).await;
+    assert_eq!((code, out.as_str()), (1, ""), "{err}");
+    assert_eq!(err, "error: the server has no status to give: it is older than this sg, or the address is wrong\n");
+}
