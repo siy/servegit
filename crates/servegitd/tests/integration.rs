@@ -2068,7 +2068,7 @@ async fn the_default_branch_is_protected_whatever_its_name() {
     assert_eq!(trunk(), head);
 }
 
-/// Killed after a red group was closed and before its PRs were free. The code writes both at once; a database may still hold it.
+/// Killed after a group was closed and before its PRs were free. The code writes both at once; a database may still hold it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_prs_of_a_dead_group_go_on() {
     let h = TestHarness::start().await;
@@ -2084,7 +2084,7 @@ async fn the_prs_of_a_dead_group_go_on() {
     let build = h.claim("demo", &runner).await;
     assert_eq!(h.sql("UPDATE queue_entries SET state = 'in_batch' WHERE state = 'in_batch'"), 2, "both in one group");
 
-    h.sql("UPDATE queue_batches SET state = 'failed'"); // first: a pass of the server in between would split a red group
+    h.sql("UPDATE queue_batches SET state = 'invalidated'"); // first: a pass of the server in between would judge the build
     h.sql(&format!("UPDATE jobs SET state = 'failed' WHERE id = {}", build.job.id));
     let status = h.queue_pass("demo").await;
     assert_eq!(status.active_batches.len(), 1, "the next pass builds them again");
@@ -2343,6 +2343,39 @@ async fn a_pr_that_a_compiler_error_names_is_built_alone_before_it_is_judged() {
     let built = h.build_all(&runner, error).await;
     assert_eq!(built[0], [culprit, innocent, other]);
     assert_eq!((h.pr(innocent).state, h.pr(other).state, h.pr(culprit).state), (PrState::Merged, PrState::Merged, PrState::Open), "{built:?}");
+}
+
+/// After the first half of a red group has landed, the other half is the content that was red: it is not built a second time.
+/// A PR put in the queue anew starts from the beginning, and a single one is always built before it leaves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_red_already_is_halved_without_a_build() {
+    let h = TestHarness::start().await;
+    let [a, b] = h.demo(one_approval(), ["a", "b"]).await;
+    let runner = h.runner().await;
+    h.configure(|c| (c.queue.paused, c.queue.max_speculative_batches) = (true, 1)).await;
+    let mut prs = Vec::new();
+    for name in ["one", "two", "three", "four"] {
+        prs.push(h.ready_pr(&a, &b, name).await);
+    }
+    h.configure(|c| c.queue.paused = false).await;
+    let [one, two, three, four] = prs[..] else { unreachable!() };
+    let red = |prs: &[i64]| (vec![], if prs.contains(&four) { vec!["T#four"] } else { vec![] });
+    let built = h.build_all(&runner, red).await;
+    assert_eq!(built, [vec![one, two, three, four], vec![one, two], vec![three], vec![four]], "three and four are not built together again");
+    assert_eq!((h.pr(three).state, h.pr(four).state), (PrState::Merged, PrState::Open));
+
+    h.configure(|c| c.queue.paused = true).await;
+    let five = h.ready_pr(&a, &b, "five").await;
+    h.enqueue(&a, four).await;
+    h.configure(|c| c.queue.paused = false).await;
+    let built = h.build_all(&runner, red).await;
+    assert_eq!(built[0], [five, four], "a fresh entry starts in a whole group");
+    // The same two again, both red together before: that was in another stay in the queue, so they are built.
+    h.configure(|c| c.queue.paused = true).await;
+    h.enqueue(&a, four).await;
+    h.configure(|c| c.queue.paused = false).await;
+    assert_eq!(h.build_all(&runner, |_| (vec![], vec![])).await, [[four]]);
+    assert_eq!(h.pr(four).state, PrState::Merged);
 }
 
 /// Its child asks for it: that does not bring it back into the group it was taken out of.

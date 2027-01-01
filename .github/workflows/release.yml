@@ -59,6 +59,8 @@ jobs:
           cp "target/${{ matrix.target }}/release/servegitd" "dist/${PKG}/"
           cp "target/${{ matrix.target }}/release/sg" "dist/${PKG}/"
           cp README.md LICENSE-MIT LICENSE-APACHE "dist/${PKG}/"
+          python3 scripts/third-party.py "${{ matrix.target }}" "dist/${PKG}/THIRD-PARTY-NOTICES.txt"
+          cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "dist/${PKG}/RUST-LIBRARY-NOTICES.html"
           tar -czf "dist/${PKG}.tar.gz" -C dist "${PKG}"
 
       - name: Upload build artifact

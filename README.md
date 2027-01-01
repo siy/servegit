@@ -29,6 +29,23 @@ process (`servegitd`), one SQLite database, plain bare Git repositories, and a c
   proxy in front.
 - No protection against an admin.
 
+**What it takes to run it**
+
+- **The server:** two programs, installed with [one line](#install). No database to set up, no container, no web server. It
+  starts without a configuration file; the one it can have sets where the data lies and the addresses.
+- **The merge queue** is there from the start, for private repositories too. What a repository can set has a default; only
+  the rule who has to approve is yours to say.
+- **A worker:** one line, typed where you sit, for any Linux machine with systemd, git and ssh. The same line again updates
+  or repairs it, and a second one takes it away:
+
+  ```bash
+  sg server add ops@build1.example.org --places 4 -R default/demo
+  sg server retire ops@build1.example.org
+  ```
+
+  No plugin, no pipeline language: a build is `sh ci/build.sh` of the commit, or the command you name.
+- **No paid edition.** MIT or Apache-2.0, all of it.
+
 ## Requirements
 
 - **git 2.45 or newer** on the server, checked at its start; `ps` and `tar`. Debian 13 and Ubuntu 26.04 bring such a git.
@@ -53,7 +70,7 @@ Optional environment variables:
 ```bash
 # Pin a specific release tag and custom install directory
 curl -fsSL https://raw.githubusercontent.com/siy/servegit/main/install.sh |
-  SERVEGIT_VERSION=v0.3.0 SERVEGIT_INSTALL_DIR=/usr/local/bin sh
+  SERVEGIT_VERSION=v0.3.1 SERVEGIT_INSTALL_DIR=/usr/local/bin sh
 ```
 
 By default, binaries are installed to `~/.local/bin` (or `/usr/local/bin` when run as root). Only root may write to

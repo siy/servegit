@@ -597,6 +597,21 @@ impl AppState {
             return Ok(!left_out.is_empty());
         }
 
+        let tree = merge::rev_tree(&path, &head, secs).await?;
+        if let Some(red) = self.red_before(repo, branch, &tree, &entry_ids)? {
+            let prs: Vec<i64> = specs.iter().map(|s| s.number).collect();
+            self.db.with_immediate_tx(|tx| {
+                for id in &entry_ids {
+                    tx.execute("UPDATE queue_entries SET group_max = ?1 WHERE id = ?2", params![prs.len().div_ceil(2) as i64, id])?;
+                }
+                insert_event_tx(tx, Some(repo.id), None, "queue.bisecting", "queue_batch", &red.to_string(),
+                    &json!({ "batch_id": red, "state": "failed", "reason": "the same content was red in this group", "prs": prs }))?;
+                Ok(())
+            })?;
+            self.notify_events();
+            return Ok(true);
+        }
+
         // The ref keeps the commit alive; without a live group it is dropped by the next pass.
         // The same PRs put together again within one second are the same commit, and its ref is there already.
         let target_ref = format!("refs/merge-queue/{head}");
@@ -628,9 +643,9 @@ impl AppState {
             )?;
             let job_id = tx.last_insert_rowid();
             tx.execute(
-                "INSERT INTO queue_batches (repo_id, branch, parent_batch_id, base_oid, head_oid, target_ref, pr_specs_json, job_id, state, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'testing', ?9, ?9)",
-                params![repo.id, branch, parent, base, head, target_ref, serde_json::to_string(&specs)?, job_id, now],
+                "INSERT INTO queue_batches (repo_id, branch, parent_batch_id, base_oid, head_oid, target_ref, pr_specs_json, job_id, state, created_at, updated_at, tree_oid)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'testing', ?9, ?9, ?10)",
+                params![repo.id, branch, parent, base, head, target_ref, serde_json::to_string(&specs)?, job_id, now, tree],
             )?;
             let batch_id = tx.last_insert_rowid();
             for id in &entry_ids {
@@ -647,6 +662,30 @@ impl AppState {
         })?;
         self.notify_events();
         Ok(true)
+    }
+
+    /// The group that had the same content and was red. When the first half of a red group has landed, the other half on top of it
+    /// is that content again: it is halved without a build. Never so for a single PR: it is built before it leaves the queue, for a
+    /// test may have been unsteady. Only since all of them are in the row, so that `enqueue` starts from the beginning, and only
+    /// with the stages of today.
+    fn red_before(&self, repo: &Repo, branch: &str, tree: &str, entry_ids: &[i64]) -> AppResult<Option<i64>> {
+        if entry_ids.len() < 2 {
+            return Ok(None);
+        }
+        let red: Option<(i64, Option<i64>)> = self.db.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT id, job_id FROM queue_batches
+                     WHERE repo_id = ?1 AND branch = ?2 AND state = 'failed' AND tree_oid = ?3
+                       AND created_at >= (SELECT MAX(created_at) FROM queue_entries WHERE id IN (SELECT value FROM json_each(?4)))
+                     ORDER BY id DESC LIMIT 1",
+                    params![repo.id, branch, tree, serde_json::to_string(entry_ids)?],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?)
+        })?;
+        let Some((id, Some(job))) = red else { return Ok(None) };
+        Ok(Place::of(&self.get_job(job)?).is_some_and(|p| p.stages == repo.config.queue.stages).then_some(id))
     }
 
     async fn drop_dead_group_refs_locked(&self, repo: &Repo) -> AppResult<()> {

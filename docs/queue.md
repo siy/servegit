@@ -57,6 +57,10 @@ fault may be the first one's. Its PRs are built again when that has ended.
 Right before the branch moves, everything is looked at once more: each PR is open, at the head that was built and
 approved; the build was of this very commit; the branch has not moved.
 
+What was red once is not built again: when the first half of a red group has landed, the other half on top of it is the
+same content, and it is halved at once. Only a PR that is alone is always built before it leaves the queue, for a test may
+have been unsteady.
+
 If a compiler error names a file that only one PR of the group changes, that PR is built alone next instead of halving.
 A runner has to report `compiler_errors` for it; the one that comes with servegit does not.
 

@@ -1,5 +1,13 @@
 # Changes
 
+## 0.3.1
+
+Nothing to do for an update from 0.3.0 but to put the new programs in place; the first start adds one column to the database.
+
+- **The queue does not build again what was red.** When the first half of a red group has landed, the other half on top of it is
+  the same content; it is halved without a build. A pull request alone is still built before it leaves the queue.
+- The downloads have the notices of all libraries in them: `THIRD-PARTY-NOTICES.txt` and `RUST-LIBRARY-NOTICES.html`.
+
 ## 0.3.0
 
 **To update from 0.2.0** stop the server, take a backup, put the new programs in place, start it: the first start adds one
