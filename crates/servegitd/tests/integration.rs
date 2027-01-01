@@ -1262,6 +1262,7 @@ async fn m2_stacks_survive_squash_after_main_merge_approvals_drivers_and_backup(
             state: Some(PrState::Closed),
             merge_strategy: None,
             meta: None,
+            depends_on_pr: None,
         })
         .send()
         .await
@@ -1280,6 +1281,7 @@ async fn m2_stacks_survive_squash_after_main_merge_approvals_drivers_and_backup(
             state: Some(PrState::Open),
             merge_strategy: None,
             meta: None,
+            depends_on_pr: None,
         })
         .send()
         .await
@@ -2696,4 +2698,63 @@ async fn a_parent_commit_that_never_was_a_head_counts_as_the_parents() {
     s.push(&["b"]).await;
     s.push(&["a"]).await;
     assert_eq!(s.child_base().await, middle);
+}
+
+impl Stack {
+    async fn approval_of_child(&self) -> (String, Option<String>) {
+        let got = self.h.ok("GET", "repos/default/stack/pulls/2/approvals", &self.reviewer, json!({})).await;
+        let last = got["approvals"].as_array().unwrap().last().unwrap().clone();
+        (last["state"].as_str().unwrap().to_string(), last["cancel_reason"].as_str().map(str::to_string))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_moves_to_another_parent_and_off_it() {
+    let s = Stack::start().await;
+    s.push(&["a", "b"]).await;
+    s.approve_child().await;
+    let author = s.h.create_principal_with_token("maintainer", PrincipalKind::User, vec![TokenScope::RepoWrite]).await;
+    s.h.add_member("stack", "maintainer", RepoRole::Admin).await;
+    let on = |pr: i64, to: serde_json::Value| {
+        let (h, token) = (&s.h, author.clone());
+        async move { h.call("PATCH", &format!("repos/default/stack/pulls/{pr}"), &token, json!({ "depends_on_pr": to })).await }
+    };
+
+    // The parent is closed and opened anew under another number: the child's own change is what it was.
+    s.h.ok("PATCH", "repos/default/stack/pulls/1", &author, json!({ "state": "closed" })).await;
+    let again = json!({ "title": "a", "head_branch": "a", "base_branch": "main" });
+    s.h.ok("POST", "repos/default/stack/pulls", &author, again).await;
+    let (status, body) = on(2, json!(1)).await;
+    assert_eq!(status, StatusCode::OK, "{body}"); // what it stands on already, closed or not: nothing to do
+    let (status, body) = on(2, json!(3)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((body["depends_on_pr"].as_i64(), body["parent_base_oid"].as_str()), (Some(3), Some(s.a2.as_str())));
+    assert_eq!(s.approval_of_child().await.0, "carried_over");
+
+    assert_eq!(on(2, json!(2)).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(on(3, json!(2)).await.0, StatusCode::BAD_REQUEST); // a circle
+    assert_eq!(on(2, json!(1)).await.0, StatusCode::CONFLICT); // closed
+
+    // Off its parent it has the parent's change as its own, which nobody approved as the child's.
+    let (status, body) = on(2, json!(null)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((body["depends_on_pr"].as_i64(), body["parent_base_oid"].as_str()), (None, None));
+    assert_eq!(s.approval_of_child().await.0, "cancelled");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_goes_when_the_own_change_becomes_smaller() {
+    let s = Stack::start().await;
+    s.push(&["a", "b"]).await;
+    let author = s.h.create_principal_with_token("maintainer", PrincipalKind::User, vec![TokenScope::RepoWrite]).await;
+    s.h.add_member("stack", "maintainer", RepoRole::Admin).await;
+    let on = |to: serde_json::Value| s.h.ok("PATCH", "repos/default/stack/pulls/2", &author, json!({ "depends_on_pr": to }));
+    on(json!(null)).await;
+    // Approved with the parent's change in it; the parent's head is approved, so its commit may be a base.
+    s.h.ok("POST", "repos/default/stack/pulls/1/approve", &s.reviewer, json!({})).await;
+    s.approve_child().await;
+    on(json!(1)).await;
+    let (state, why) = s.approval_of_child().await;
+    assert_eq!(state, "cancelled");
+    assert_eq!(why.as_deref(), Some("the pull request's own change is another one on its new base"));
 }

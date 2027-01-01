@@ -117,6 +117,10 @@ landed, the server moves the child onto `main` as `refs/pull/<n>/restacked` and 
 `sg pr sync <n>` brings the result into the local branch. If the move ends in a conflict, the child is an ordinary PR from
 then on, without approval, and the event `pr.restack_conflict` says which files: the author merges `main` and pushes.
 
+`sg pr edit <n> --depends-on <m>` puts an open PR on another one, `--depends-on none` takes it off. Its approvals stay if
+its own change stays the same and the new base is one an approval may move to (the same commit, one in `main`, or one
+approved on the new parent); else they go.
+
 ## Every state and reason
 
 What is in the row, as `sg --json queue status` shows it:

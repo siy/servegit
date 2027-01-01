@@ -223,6 +223,61 @@ impl AppState {
         self.take_out_locked(repo, pr.number, "parent_base_updated", false)
     }
 
+    /// What a PR needs to stand on PR `parent_num`: the parent's id, and the newest commit of the parent which its head
+    /// has. `child`: its number, if it is there already.
+    pub(crate) async fn stand_on(
+        &self,
+        repo: &Repo,
+        parent_num: i64,
+        base_branch: &str,
+        head_branch: &str,
+        head_oid: &str,
+        child: Option<i64>,
+    ) -> AppResult<(i64, String)> {
+        if child == Some(parent_num) {
+            return Err(AppError::invalid(format!("PR #{parent_num} cannot stand on itself")));
+        }
+        let parent = self.get_pr_row(repo.id, parent_num)?;
+        if parent.state != PrState::Open {
+            return Err(AppError::conflict(format!("parent PR #{parent_num} is '{:?}', expected 'open'", parent.state)));
+        }
+        if parent.base_branch != base_branch {
+            return Err(AppError::invalid(format!(
+                "parent PR #{parent_num} targets '{}', not '{base_branch}'",
+                parent.base_branch
+            )));
+        }
+        // The stack is limited to 20 below a PR; whoever stands on the child comes with it.
+        let mut depth = 0usize;
+        if let Some(child) = child {
+            let open = self.list_prs(repo.id, Some(PrState::Open), None, None)?;
+            let below: std::collections::HashMap<i64, Option<i64>> = open.iter().map(|p| (p.number, p.depends_on_pr)).collect();
+            depth = open
+                .iter()
+                .filter_map(|p| {
+                    std::iter::successors(p.depends_on_pr, |n| below.get(n).copied().flatten()).take(21).position(|n| n == child)
+                })
+                .map(|i| i + 1)
+                .max()
+                .unwrap_or(0);
+        }
+        let mut cursor = Some(parent_num);
+        while let Some(n) = cursor {
+            if child == Some(n) {
+                return Err(AppError::invalid(format!("PR #{parent_num} stands on PR #{n} already: a stack has no circle")));
+            }
+            depth += 1;
+            if depth > 20 {
+                return Err(AppError::invalid("PR stack depth exceeds limit of 20"));
+            }
+            cursor = self.get_pr_row(repo.id, n).ok().and_then(|p| p.depends_on_pr);
+        }
+        let pbase = self.find_parent_base_oid(repo, parent.id, head_oid).await?.ok_or_else(|| {
+            AppError::invalid(format!("branch '{head_branch}' shares no common commit with parent PR #{parent_num}"))
+        })?;
+        Ok((parent.id, pbase))
+    }
+
     /// The heads of `parents` have moved: the bases of their open children may be older than what these now show.
     pub(crate) async fn advance_children_locked(&self, repo: &Repo, parents: &[i64]) -> AppResult<()> {
         if parents.is_empty() {
@@ -547,6 +602,8 @@ impl AppState {
             if verified_head_oid == effective_head {
                 continue;
             }
+            // Empty since it was put on another PR or taken off one (`update_pr`).
+            let moved = verified_head_oid.is_empty();
 
             // Server-chosen trusted base ONLY!
             let trusted_new_base_tree: Result<String, String> = if let Some(pid) = parent_pr_id {
@@ -634,7 +691,26 @@ impl AppState {
                     .await?
                     {
                         MergeOutcome::Clean { tree_oid: expected } if expected == actual_head_tree => {
-                            (true, None, None)
+                            // On another base the own change must not have become smaller either: taken back from the
+                            // new base to the old one, it is what was approved.
+                            let smaller = moved && {
+                                let approved = merge::rev_tree(&repo_path, &orig_head_oid, self.config.git_timeout_secs).await?;
+                                let back = merge::merge_tree_3way(
+                                    &repo_path,
+                                    &new_base_tree,
+                                    &orig_base_tree_oid,
+                                    effective_head,
+                                    &repo.config.merge_drivers,
+                                    self.config.git_timeout_secs,
+                                )
+                                .await?;
+                                !matches!(back, MergeOutcome::Clean { tree_oid } if tree_oid == approved)
+                            };
+                            if smaller {
+                                (false, Some("the pull request's own change is another one on its new base".into()), None)
+                            } else {
+                                (true, None, None)
+                            }
                         }
                         MergeOutcome::Clean { tree_oid: expected } => {
                             let diff = merge::diff_trees_text(

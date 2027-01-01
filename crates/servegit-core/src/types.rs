@@ -970,6 +970,14 @@ pub struct UpdatePullRequest {
     pub merge_strategy: Option<MergeStrategy>,
     #[serde(default)]
     pub meta: Option<Value>,
+    /// The PR it stands on from now on; `null`: on none. Absent: as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "named")]
+    pub depends_on_pr: Option<Option<i64>>,
+}
+
+/// A field which is there, also as `null`, is another thing than one which is not.
+fn named<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<i64>>, D::Error> {
+    Option::deserialize(d).map(Some)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -62,7 +62,7 @@ wait` or `sg pr wait` has waited for 30 minutes in which no builder for it was t
 - `POST /api/v1/repos/{org}/{repo}/pulls` *(write)* — accepts `title`, `body`, `head_branch`, `base_branch`, `merge_strategy` (`squash|merge|rebase`), optional `depends_on_pr`, `meta`.
 - `GET  /api/v1/repos/{org}/{repo}/pulls?state=&head_branch=&base_branch=` *(read)*
 - `GET  /api/v1/repos/{org}/{repo}/pulls/{number}` *(read)* — includes on-demand `changed_files` (scoped to `V_tree..head` for stacked PRs).
-- `PATCH /api/v1/repos/{org}/{repo}/pulls/{number}` *(author or admin)*
+- `PATCH /api/v1/repos/{org}/{repo}/pulls/{number}` *(author or admin)* — `title`, `body`, `state`, `merge_strategy`, `meta`, `depends_on_pr` (a number, or `null` for none).
 - `POST /api/v1/repos/{org}/{repo}/pulls/{number}/approve` *(write)* — refused to the author and to whoever pushed a commit of the PR; optional `expected_head_oid`.
 - `GET  /api/v1/repos/{org}/{repo}/pulls/{number}/approvals` *(read)*
 - `GET  /api/v1/repos/{org}/{repo}/pulls/{number}/resolution-diff` *(read)*
@@ -135,7 +135,7 @@ sg repo remove-member <principal>
 sg pr create --title "..." [--body "..."] [--head <b>] [--base main] [--strategy squash] [--depends-on <n>]
 sg pr list [--state open]
 sg pr view <n>
-sg pr edit <n> [--title "..."] [--body "..."]
+sg pr edit <n> [--title "..."] [--body "..."] [--depends-on <n>|none]
 sg pr close <n> | reopen <n>
 sg pr approve <n> [--expected-head <oid>]
 sg pr approvals <n>

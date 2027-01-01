@@ -247,14 +247,17 @@ enum PrCmd {
     View {
         number: i64,
     },
-    /// Change title or text, by its author or an admin; what is not named stays as it is
-    #[command(group(clap::ArgGroup::new("change").required(true).multiple(true).args(["title", "body"])))]
+    /// Change title, text or the PR it stands on, by its author or an admin; what is not named stays as it is
+    #[command(group(clap::ArgGroup::new("change").required(true).multiple(true).args(["title", "body", "depends_on"])))]
     Edit {
         number: i64,
         #[arg(long)]
         title: Option<String>,
         #[arg(long)]
         body: Option<String>,
+        /// The PR it stands on from now on, or `none`; approvals stay if its own change stays the same
+        #[arg(long, value_name = "PR|none", value_parser = parse_on)]
+        depends_on: Option<On>,
     },
     Close {
         number: i64,
@@ -676,6 +679,16 @@ enum WorkerCmd {
 fn parse_kinds(kinds: Vec<String>) -> Result<Vec<JobKind>, CliErr> {
     let parse = |k: &String| JobKind::parse(k).ok_or_else(|| CliErr::usage(format!("invalid kind '{k}'")));
     kinds.iter().map(parse).collect()
+}
+
+#[derive(Clone, Copy)]
+struct On(Option<i64>);
+
+fn parse_on(value: &str) -> Result<On, String> {
+    match value {
+        "none" => Ok(On(None)),
+        n => n.parse().map(|n| On(Some(n))).map_err(|_| "a PR number or `none`".into()),
+    }
 }
 
 fn parse_role(role: &str) -> Result<RepoRole, CliErr> {
@@ -1337,8 +1350,9 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                         )
                     });
                 }
-                PrCmd::Edit { number, title, body } => {
-                    let change = UpdatePullRequest { title, body, state: None, merge_strategy: None, meta: None };
+                PrCmd::Edit { number, title, body, depends_on } => {
+                    let depends_on_pr = depends_on.map(|on| on.0);
+                    let change = UpdatePullRequest { title, body, state: None, merge_strategy: None, meta: None, depends_on_pr };
                     let path = format!("/api/v1/repos/{org}/{name}/pulls/{number}");
                     let pr: PullRequest = client.send(Method::PATCH, &path, Some(&change)).await?;
                     print_output(cli.json, &pr, || format!("Changed PR #{}: {}", pr.number, one_line(&pr.title)));
@@ -1354,6 +1368,7 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                                 state: Some(PrState::Closed),
                                 merge_strategy: None,
                                 meta: None,
+                                depends_on_pr: None,
                             }),
                         )
                         .await?;
@@ -1370,6 +1385,7 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                                 state: Some(PrState::Open),
                                 merge_strategy: None,
                                 meta: None,
+                                depends_on_pr: None,
                             }),
                         )
                         .await?;

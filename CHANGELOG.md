@@ -4,6 +4,8 @@
 
 - A stacked pull request's base follows its parent's head, also when the child was pushed first or both in one push.
   Before, approving it could fail with "cannot compute clean stack base".
+- `sg pr edit <n> --depends-on <m>|none` (API: `depends_on_pr`, a number or `null`) changes what a pull request stands on.
+  Approvals stay if its own change stays the same; before, it had to be closed and opened anew.
 
 ## 0.2.0
 

@@ -707,39 +707,8 @@ impl AppState {
 
         // Validate optional stack dependency (`depends_on_pr`).
         let (depends_on_id, parent_base_oid) = if let Some(parent_num) = req.depends_on_pr {
-            let parent = self.get_pr_row(repo.id, parent_num)?;
-            if parent.state != PrState::Open {
-                return Err(AppError::conflict(format!(
-                    "parent PR #{parent_num} is '{:?}', expected 'open'",
-                    parent.state
-                )));
-            }
-            if parent.base_branch != base_branch {
-                return Err(AppError::invalid(format!(
-                    "parent PR #{parent_num} targets '{}', not '{base_branch}'",
-                    parent.base_branch
-                )));
-            }
-            // Enforce max stack depth (prevents cycles/pathological chains).
-            let mut depth = 1usize;
-            let mut cursor = parent.depends_on_pr;
-            while let Some(next_num) = cursor {
-                depth += 1;
-                if depth > 20 {
-                    return Err(AppError::invalid("PR stack depth exceeds limit of 20"));
-                }
-                cursor = self.get_pr_row(repo.id, next_num).ok().and_then(|p| p.depends_on_pr);
-            }
-            let pbase = self
-                .find_parent_base_oid(repo, parent.id, &head_oid)
-                .await?
-                .ok_or_else(|| {
-                    AppError::invalid(format!(
-                        "branch '{}' shares no common commit with parent PR #{parent_num}",
-                        req.head_branch
-                    ))
-                })?;
-            (Some(parent.id), Some(pbase))
+            let (id, pbase) = self.stand_on(repo, parent_num, &base_branch, &req.head_branch, &head_oid, None).await?;
+            (Some(id), Some(pbase))
         } else {
             (None, None)
         };
@@ -966,6 +935,22 @@ impl AppState {
         if (reopening || closing) && existing.depends_on_pr.is_none() {
             new_parent_base = None;
         }
+        // On another PR, or off one: `Some` only if this changes anything.
+        let moved_to = req.depends_on_pr.filter(|to| *to != existing.depends_on_pr);
+        let mut new_parent_id = None;
+        if let Some(to) = moved_to {
+            if existing.state != PrState::Open || req.state.is_some() {
+                return Err(AppError::conflict("only an open PR can be put on another one or taken off it"));
+            }
+            new_parent_base = None;
+            if let Some(parent_num) = to {
+                let (id, pbase) = self
+                    .stand_on(repo, parent_num, &existing.base_branch, &existing.head_branch, &existing.head_oid, Some(number))
+                    .await?;
+                new_parent_id = Some(id);
+                new_parent_base = Some(pbase);
+            }
+        }
 
         if let Some(title) = &req.title {
             validate_title(title)?;
@@ -989,7 +974,8 @@ impl AppState {
                  SET title = ?1, body = ?2, state = ?3, merge_strategy = ?4,
                      head_oid = ?5, parent_base_oid = ?6,
                      restacked_oid = CASE WHEN ?11 = 1 THEN NULL ELSE restacked_oid END,
-                     meta_json = ?7, closed_at = ?8, updated_at = ?9
+                     meta_json = ?7, closed_at = ?8, updated_at = ?9,
+                     depends_on_pr_id = CASE WHEN ?13 = 1 THEN ?14 ELSE depends_on_pr_id END
                  WHERE repo_id = ?10 AND number = ?12",
                 params![
                     new_title,
@@ -1002,8 +988,10 @@ impl AppState {
                     closed_at,
                     now,
                     repo.id,
-                    i64::from(reopening || closing),
-                    number
+                    i64::from(reopening || closing || moved_to.is_some()),
+                    number,
+                    i64::from(moved_to.is_some()),
+                    new_parent_id
                 ],
             );
             if let Err(rusqlite::Error::SqliteFailure(err, _)) = &res {
@@ -1027,17 +1015,32 @@ impl AppState {
                 "pr.updated",
                 "pull_request",
                 &number.to_string(),
-                &json!({ "number": number, "state": new_state, "head_oid": new_head_oid }),
+                &json!({ "number": number, "state": new_state, "head_oid": new_head_oid,
+                         "depends_on_pr": moved_to.unwrap_or(existing.depends_on_pr), "parent_base_oid": new_parent_base }),
             )?;
+            if moved_to.is_some() {
+                // No approval holds before the own change is compared again; `""` also says how: see the comparison.
+                tx.execute(
+                    "UPDATE pr_approvals SET verified_head_oid = '' WHERE pr_id = ?1 AND state IN ('active', 'carried_over')",
+                    params![existing.id],
+                )?;
+            }
             Ok(())
         })?;
 
-        if reopening || closing {
+        if reopening || closing || moved_to.is_some() {
             self.delete_restacked_ref_locked(repo, number).await;
         }
         if closing {
             // Invalidate any active queue batch containing this closed PR and dequeue it (C3)!
             self.take_out_locked(repo, number, "pr_closed", true)?;
+        }
+        if moved_to.is_some() {
+            self.take_out_locked(repo, number, "depends_on_changed", false)?;
+            if let Err(e) = self.reevaluate_pr_approvals_locked(repo, number).await {
+                tracing::warn!(pr = number, "approval re-evaluation failed: {e}");
+                self.cancel_all_pr_approvals_fail_closed(repo, number, "depends_on_verification_error");
+            }
         }
         if reopening {
             // CRITICAL (C1): Re-evaluate approvals on reopen (closes Close -> Push -> Reopen bypass!).
@@ -1082,8 +1085,9 @@ impl AppState {
         actor_id: Option<i64>,
     ) -> AppResult<usize> {
         let mut open_prs = self.list_prs(repo.id, Some(PrState::Open), None, None)?;
-        // A parent is older than its children: with its new head stored first, a child of the same push sees it.
-        open_prs.sort_by_key(|pr| pr.number);
+        // A parent before its children, so that its new head is stored when their bases are computed.
+        let below: std::collections::HashMap<i64, Option<i64>> = open_prs.iter().map(|p| (p.number, p.depends_on_pr)).collect();
+        open_prs.sort_by_key(|pr| std::iter::successors(pr.depends_on_pr, |n| below.get(n).copied().flatten()).take(21).count());
         if open_prs.is_empty() {
             return Ok(0);
         }
