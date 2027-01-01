@@ -284,8 +284,12 @@ some repository differs from what the newest archive in the folder has, or when 
 The longest time matters: approvals, reviews, issues, tokens and other branches change without a default branch moving.
 Until the next archive, they are not in any. The server says which state an archive holds by a fingerprint of those tips,
 taken from the archive itself, so a landing while it is asked or made is not lost: the next call sees it. The folder keeps
-the fingerprint of the newest whole archive in `.servegit-newest`. Remove the newest archive, or give the folder to a
-server without this, and the next call makes an archive. Without the option, each call makes one.
+the fingerprint of the newest whole archive in `.servegit-newest`, with its size and SHA-256. Remove the newest archive, or
+give the folder to a server without this, and the next call makes an archive. Without the option, each call makes one.
+
+A newest archive which is not what was written counts as not there: every call compares its size, with `--verify` its
+content too, and so does a `.servegit-newest` which is not complete. A new archive is made, and a damaged one is renamed to
+`NAME.damaged`, which no rule removes: look at the disk, then delete it.
 
 For a file of your own, name the fingerprint: `sg backup --output FILE --unless FINGERPRINT` makes no file and ends with
 9 if nothing has landed since. The command says the fingerprint with each archive it writes.
@@ -298,8 +302,9 @@ sg backup --check /backup/servegit --max-age-hours 3
 ```
 
 A call that found nothing new counts as a good one: it is the time of the last such call that may not be too old. So it
-sees that the calls have stopped or fail. It does not see that approvals or issues have changed since the newest archive,
-nor does it open the file: that it still restores, only `servegitd backup verify` says.
+sees that the calls have stopped or fail. It also fails if the newest archive has not the size which was written, or the
+note about it is not complete, and says which. It does not see that approvals or issues have changed since the newest
+archive, nor does it read the content: that it still restores, only `servegitd backup verify` says.
 
 ### Restore
 

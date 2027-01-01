@@ -3,6 +3,7 @@
 
 use crate::{tips_line, CliErr, Client, Saved};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,8 @@ use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DAY: i64 = 86_400;
-/// Beside the archives: the newest one's name, the server's fingerprint of it, and when a pass last found it current.
+/// Beside the archives: the newest one's name, the server's fingerprint of it, when a pass last found it current, and the
+/// size and SHA-256 of what was written.
 const NOTE: &str = ".servegit-newest";
 
 pub struct Keep {
@@ -34,6 +36,9 @@ pub struct Kept {
     /// This call made none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unchanged: Option<String>,
+    /// Why the newest archive cannot be counted on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fault: Option<String>,
 }
 
 impl Kept {
@@ -62,46 +67,113 @@ pub async fn keep(client: &Client, how: Keep) -> Result<Kept, CliErr> {
     }
     let coming = how.folder.join(format!("coming-{}.tar", std::process::id()));
     // Only a note about the newest archive is sent: one removed by hand is made again.
-    let note = Note::read(&how.folder);
     let newest = moments(&how.folder).map_err(failed)?.last().copied();
+    let fault = newest.map(|at| fault(&how.folder, &name_of(at), how.verify)).transpose().map_err(failed)?.flatten();
+    let note = match Note::read(&how.folder) {
+        Noted::Whole(note) if fault.is_none() => Some(note),
+        _ => None,
+    };
     let known = how.at_least_every.and_then(|every| {
         let young = |at: &i64| now - at < every.as_secs() as i64;
-        note.filter(|note| newest.filter(young).is_some_and(|at| note.archive == name_of(at)))
+        note.filter(|note| note.fingerprint != NONE && newest.filter(young).is_some_and(|at| note.archive == name_of(at)))
     });
     let fingerprint = match client.save("/api/v1/backup", &coming, known.as_ref().map(|n| n.fingerprint.as_str())).await? {
         Saved::Unchanged { tips, .. } => {
             if let Some(note) = known {
                 Note { passed: now, ..note }.write(&how.folder).map_err(failed)?;
             }
-            return Ok(Kept { unchanged: Some(tips), ..state(&how.folder)? });
+            return Ok(Kept { unchanged: Some(tips), ..state(&how.folder, false)? });
         }
         Saved::Archive { fingerprint, .. } => fingerprint,
     };
     if how.verify {
         let looked = Command::new("servegitd").args(["backup", "verify", "--archive"]).arg(&coming).output();
-        let fault = match looked {
+        let refused = match looked {
             Ok(out) if out.status.success() => None,
             Ok(out) => Some(String::from_utf8_lossy(&out.stderr).trim().to_string()),
             Err(e) => Some(format!("servegitd: {e}; --verify needs that program here")),
         };
-        if let Some(fault) = fault {
+        if let Some(refused) = refused {
             let _ = std::fs::remove_file(&coming);
-            return Err(CliErr::generic(format!("the new archive is not kept, the older ones are: {fault}")));
+            return Err(CliErr::generic(format!("the new archive is not kept, the older ones are: {refused}")));
         }
     }
+    let (bytes, sha256) = size_and_sum(&coming).map_err(failed)?;
     std::fs::rename(&coming, how.folder.join(name_of(now))).map_err(failed)?;
-    match fingerprint {
-        Some(fingerprint) => Note { archive: name_of(now), fingerprint, passed: 0 }.write(&how.folder).map_err(failed)?,
-        // An older server gives none.
-        None => match std::fs::remove_file(how.folder.join(NOTE)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(failed(e)),
-            _ => {}
-        },
+    // An older server gives no fingerprint.
+    let fingerprint = fingerprint.unwrap_or_else(|| NONE.into());
+    Note { archive: name_of(now), fingerprint, passed: 0, bytes, sha256 }.write(&how.folder).map_err(failed)?;
+    // A damaged one gets a name which is not ours: it takes no place of a good one, and stays to be looked at.
+    if let (Some(Fault::Damaged(why)), Some(at)) = (fault, newest.filter(|at| *at != now)) {
+        let was = how.folder.join(name_of(at));
+        std::fs::rename(&was, how.folder.join(format!("{}.damaged", name_of(at)))).map_err(failed)?;
+        eprintln!("{why}. A new archive is made, that one is now {}.damaged", was.display());
     }
     for moment in too_many(moments(&how.folder).map_err(failed)?, how.last, how.days, now) {
         std::fs::remove_file(how.folder.join(name_of(moment))).map_err(failed)?;
     }
-    state(&how.folder)
+    state(&how.folder, false)
+}
+
+/// In the note: the server gave no fingerprint.
+const NONE: &str = "-";
+
+enum Fault {
+    /// The file is not what was written.
+    Damaged(String),
+    /// The note does not say what was written.
+    NoteIncomplete(String),
+}
+
+impl Fault {
+    fn why(&self) -> &str {
+        match self {
+            Fault::Damaged(why) | Fault::NoteIncomplete(why) => why,
+        }
+    }
+}
+
+/// What is wrong with the newest archive, as far as the note about it tells: by its size, and with `read_it` by its
+/// content too. A folder without a note, or with one about another file, tells nothing.
+fn fault(folder: &Path, newest: &str, read_it: bool) -> std::io::Result<Option<Fault>> {
+    let path = folder.join(newest);
+    let note = match Note::read(folder) {
+        Noted::Whole(note) if note.archive == newest => note,
+        Noted::Incomplete => {
+            let why = format!("{NOTE} is not complete, so nothing says what {} should be", path.display());
+            return Ok(Some(Fault::NoteIncomplete(why)));
+        }
+        _ => return Ok(None),
+    };
+    let bytes = path.metadata()?.len();
+    if bytes != note.bytes {
+        return Ok(Some(Fault::Damaged(format!("{} has {bytes} bytes, {} were written", path.display(), note.bytes))));
+    }
+    if read_it && size_and_sum(&path)?.1 != note.sha256 {
+        return Ok(Some(Fault::Damaged(format!("{} does not hold what was written", path.display()))));
+    }
+    Ok(None)
+}
+
+fn size_and_sum(path: &Path) -> std::io::Result<(u64, String)> {
+    let mut file = std::fs::File::open(path)?;
+    let (mut sum, mut bytes, mut chunk) = (Sha256::new(), 0, vec![0; 64 * 1024]);
+    loop {
+        match std::io::Read::read(&mut file, &mut chunk)? {
+            0 => break,
+            read => {
+                sum.update(&chunk[..read]);
+                bytes += read as u64;
+            }
+        }
+    }
+    Ok((bytes, sum.finalize().iter().map(|byte| format!("{byte:02x}")).collect()))
+}
+
+enum Noted {
+    No,
+    Incomplete,
+    Whole(Note),
 }
 
 struct Note {
@@ -109,18 +181,34 @@ struct Note {
     fingerprint: String,
     /// 0 until a pass has found the archive current.
     passed: i64,
+    bytes: u64,
+    sha256: String,
 }
 
 impl Note {
-    fn read(folder: &Path) -> Option<Note> {
-        let text = std::fs::read_to_string(folder.join(NOTE)).ok()?;
+    fn read(folder: &Path) -> Noted {
+        match std::fs::read_to_string(folder.join(NOTE)) {
+            Ok(text) => Note::parse(&text).map_or(Noted::Incomplete, Noted::Whole),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Noted::No,
+            Err(_) => Noted::Incomplete,
+        }
+    }
+
+    fn parse(text: &str) -> Option<Note> {
         let mut lines = text.lines();
-        Some(Note { archive: lines.next()?.into(), fingerprint: lines.next()?.into(), passed: lines.next()?.parse().ok()? })
+        Some(Note {
+            archive: lines.next()?.into(),
+            fingerprint: lines.next()?.into(),
+            passed: lines.next()?.parse().ok()?,
+            bytes: lines.next()?.parse().ok()?,
+            sha256: lines.next().filter(|sum| sum.len() == 64)?.into(),
+        })
     }
 
     fn write(&self, folder: &Path) -> std::io::Result<()> {
         let coming = folder.join(format!("coming-{}.note", std::process::id()));
-        std::fs::write(&coming, format!("{}\n{}\n{}\n", self.archive, self.fingerprint, self.passed))?;
+        let Note { archive, fingerprint, passed, bytes, sha256 } = self;
+        std::fs::write(&coming, format!("{archive}\n{fingerprint}\n{passed}\n{bytes}\n{sha256}\n"))?;
         std::fs::rename(coming, folder.join(NOTE))
     }
 }
@@ -142,7 +230,10 @@ pub fn span(text: &str) -> Result<Duration, String> {
 
 /// For whoever watches: an error if the newest archive is older than that and no pass has since found it current.
 pub fn check(folder: &Path, max_age_hours: u32) -> Result<Kept, CliErr> {
-    let kept = state(folder)?;
+    let kept = state(folder, false)?;
+    if let Some(fault) = &kept.fault {
+        return Err(CliErr::generic(format!("{fault}: {}", kept.text())));
+    }
     let since = kept.confirmed_secs.map_or(kept.age_secs, |secs| secs.min(kept.age_secs));
     match since <= i64::from(max_age_hours) * 3600 {
         true => Ok(kept),
@@ -150,12 +241,15 @@ pub fn check(folder: &Path, max_age_hours: u32) -> Result<Kept, CliErr> {
     }
 }
 
-fn state(folder: &Path) -> Result<Kept, CliErr> {
+fn state(folder: &Path, read_it: bool) -> Result<Kept, CliErr> {
     let failed = |e: std::io::Error| CliErr::generic(format!("{}: {e}", folder.display()));
     let all = moments(folder).map_err(failed)?;
     let newest = all.last().ok_or_else(|| CliErr::generic(format!("{} has no archive", folder.display())))?;
     let path = folder.join(name_of(*newest));
-    let of_newest = Note::read(folder).filter(|note| note.archive == name_of(*newest) && note.passed > 0);
+    let of_newest = match Note::read(folder) {
+        Noted::Whole(note) if note.archive == name_of(*newest) && note.passed > 0 => Some(note),
+        _ => None,
+    };
     Ok(Kept {
         bytes: path.metadata().map_err(failed)?.len(),
         newest: path,
@@ -163,6 +257,7 @@ fn state(folder: &Path) -> Result<Kept, CliErr> {
         kept: all.len(),
         confirmed_secs: of_newest.map(|note| now() - note.passed),
         unchanged: None,
+        fault: fault(folder, &name_of(*newest), read_it).map_err(failed)?.map(|fault| fault.why().to_string()),
     })
 }
 
