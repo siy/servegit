@@ -349,6 +349,6 @@ half-received pushes that git left behind, and completes or drops the landing th
   another runner.
 
 **Power cut.** An answered push, approval or landing has been forced to the disk before the answer: the database with each
-transaction, git's objects and refs with each write. For the last step, the rename of a ref or a pack into its place,
-servegit relies on a file system with one journal, as ext4 and XFS have. This is by reading and by tracing system calls;
-nobody has pulled the plug.
+transaction, git's objects and refs with each write. On a Mac that means through the cache of the drive too, where a plain
+sync ends before it. For the last step, the rename of a ref or a pack into its place, servegit relies on a file system with
+one journal, as ext4 and XFS have. This is by reading and by tracing system calls; nobody has pulled the plug.
