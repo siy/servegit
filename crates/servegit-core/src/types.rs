@@ -456,13 +456,14 @@ fn glob_part(pat: &str, text: &str) -> bool {
     let (mut pi, mut ti) = (0, 0);
     let (mut star_p, mut star_t) = (None, 0);
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+        // The star first: a name may hold a `*` itself, and that one must not use up the star of the pattern.
+        if pi < p.len() && p[pi] == '*' {
             star_p = Some(pi);
             pi += 1;
             star_t = ti;
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
         } else if let Some(sp) = star_p {
             pi = sp + 1;
             star_t += 1;
@@ -1405,6 +1406,23 @@ mod tests {
                 truncated: false,
                 files: vec![],
             },
+        }
+    }
+
+    #[test]
+    fn a_star_in_a_name_does_not_use_up_the_star_of_the_pattern() {
+        for (glob, path) in [
+            ("src/*", "src/*evil.rs"),
+            ("src/*", "src/**"),
+            ("src/*.rs", "src/*.rs.rs"),
+            ("src/a*b", "src/a*xb"),
+            ("src/?x", "src/*x"),
+            ("**/DESIGN*", "a/DESIGN*.md"),
+        ] {
+            assert!(glob_match(glob, path), "{glob} does not match {path}");
+        }
+        for (glob, path) in [("src/*", "src/*/a"), ("src/*.rs", "src/*.md"), ("src/a", "src/*")] {
+            assert!(!glob_match(glob, path), "{glob} matches {path}");
         }
     }
 
