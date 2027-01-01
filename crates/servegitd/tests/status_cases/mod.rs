@@ -34,7 +34,7 @@ impl TestHarness {
     }
 }
 
-fn waits<'a>(needs: &'a [Need], who: &str) -> Vec<i64> {
+fn waits(needs: &[Need], who: &str) -> Vec<i64> {
     needs.iter().flat_map(|n| match n {
         Need::Waits { by, prs } if by == who => prs.iter().map(|p| p.number).collect(),
         _ => vec![],
