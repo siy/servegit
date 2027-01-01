@@ -6,6 +6,8 @@
   Before, approving it could fail with "cannot compute clean stack base".
 - `sg pr edit <n> --depends-on <m>|none` (API: `depends_on_pr`, a number or `null`) changes what a pull request stands on.
   Approvals stay if its own change stays the same; before, it had to be closed and opened anew.
+- What the server keeps in memory of each pull request's files and commits is bounded by 100 MB. Before, 10,000 heads were
+  kept, whatever their size.
 
 ## 0.2.0
 
