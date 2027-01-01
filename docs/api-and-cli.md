@@ -35,7 +35,8 @@ All HTTP errors return:
 Two codes say nothing about the build: `7`, a command that waits has not reached the server for 30 minutes, or has met
 a fault of it that has no other code; `8`, `sg job wait` or `sg pr wait` has waited for 30 minutes in which no builder for
 it was there, or the queue was paused. With these two commands `1` is the end that is not the good one: red, closed, or
-somebody has to act.
+somebody has to act. `sg status --check` ends with `1` when something needs somebody, and also when it could not find
+out (see [status](#status-what-is-stuck-and-who-has-to-act)).
 
 ---
 
@@ -77,6 +78,7 @@ No call and no push moves a protected branch: only the merge queue does. The fir
 - `POST /api/v1/repos/{org}/{repo}/pulls/{number}/dequeue` *(author or admin)*
 - `GET  /api/v1/repos/{org}/{repo}/pulls/{number}/queue-entry` *(read)* — the last entry of this PR in the queue, also when it was evicted or dequeued; 404 if it never was in it. `"no_builder": true` while it waits for a build and no builder for the queue is there, as for a job; `"held": "paused"` or `"disabled"` while the queue is
 - `GET  /api/v1/repos/{org}/{repo}/queue?branch=main` *(read)* — `paused`, `enabled`, the entries and the groups
+- `GET  /api/v1/repos/{org}/{repo}/status` *(read)* — what [`sg status`](#status-what-is-stuck-and-who-has-to-act) shows: `needs`, then `head`, `landed_secs_ago`, `groups`, `behind`, `running`, `waiting` and, for an admin only, `builders`. Times are seconds of age by the server's clock
 - `POST /api/v1/repos/{org}/{repo}/queue/pause` *(admin)* — changes `queue.paused` and no other setting
 - `POST /api/v1/repos/{org}/{repo}/queue/resume` *(admin)*
 - `POST /api/v1/repos/{org}/{repo}/flaky-tests` *(role `land`, scope `repo:write`)* — `{ "test_name": "...", "associated_paths": ["net/**"], "expires_in_secs": 86400 }`
@@ -121,6 +123,8 @@ Global flags: `--url`, `--token`, `-R/--repo <org/repo>` (auto-detected from `gi
 ```bash
 sg auth login --url <url> --token <tok>
 sg auth status
+
+sg status [--check]
 
 sg principal create <name> --kind <user|agent|service> [--admin] [--key <pub>] [--role <role> -R <org/repo>]
 sg principal add-key <name> --title <t> --file <pub>
@@ -183,3 +187,41 @@ sg backup --output <file>
 sg backup --keep-in <folder> [--last 24] [--days 14] [--verify]
 sg backup --check <folder> [--max-age-hours 26]
 ```
+
+## Status: what is stuck, and who has to act
+
+`sg status` says it in at most about 25 lines:
+
+```text
+! no builder for trial builds has asked for work for 10 minutes; waiting: 2, the longest 14 min
+! builder build2 is silent for 22 min
+! waiting for a reviewer: #51 (1 d 2 h), #57 (3 h 5 min)
+main 9aad5036: last PR landed 12 min ago, 5 in the last 24 h
+queue: groups under test: 1; 3 in no group, the longest in the queue for 20 min
+  #48 #49  stage merge  6 min  on build1-1
+other builds: 1 running; 2 waiting, the longest for 14 min
+  #312 PR check topic/parser  2 min  on build1-2
+builders: build1 busy, build2 free (heard 22 min ago)
+```
+
+The lines with `!` are what needs somebody; without one, the first line is `Nothing needs anybody.` They tell of: a
+queue which is paused, or switched off with PRs in it; builds which wait while no builder for them has asked for work
+for 10 minutes; a builder not heard for a minute longer than a lease (`lease_timeout_secs`; the use of a key is written
+down once a minute); a group whose build ended without a verdict and is tried again; and the PRs of the queue which wait
+for a reviewer, their author or an admin, the longest first, counted from the last change of what the queue says about
+them. PRs which the queue has thrown out are not listed: they are no longer in it.
+
+A build which has no verdict after its last attempt is red like any other and is not told of here. "Landed" counts PRs;
+a commit pushed to the branch past the queue is not one.
+
+Whoever may read the repository may ask. The builders, and with them the silent ones, are for an admin only; for others
+the answer says that they are left out. `--json` gives the same facts, in full where the text is cut.
+
+`--check` prints only the first part and ends with `1` if there is something in it, so that cron or a timer can act:
+
+```bash
+sg status --check -R default/demo || notify "$(sg status --check -R default/demo)"
+```
+
+It also ends with another code than `0`, and says why on standard error, when it cannot ask. An admin's token is needed
+to have silent builders noticed. With `--json` it prints `needs` and `builders_left_out`.

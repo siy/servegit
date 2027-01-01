@@ -26,6 +26,9 @@ had to do anything for 1 and 3.
 
 **My PR does not move. What do I look at?**
 
+`sg status` answers for the whole repository at once: what needs somebody, and what is going on
+([status](api-and-cli.md#status-what-is-stuck-and-who-has-to-act)). For one PR:
+
 1. `sg pr wait <n>` ends at once if it is merged, has left the queue or needs somebody, and says why. If it goes on
    waiting, stop it and look further.
 2. `sg --json queue status`: is the PR in `entries`? If not, it was never put in: `sg pr enqueue <n>`. If it is, its

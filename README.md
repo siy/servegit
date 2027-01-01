@@ -15,6 +15,7 @@ process (`servegitd`), one SQLite database, plain bare Git repositories, and a c
 - **Trial builds** of any commit without a pull request, also with several variants and with tests that must fail.
 - **A runner** that needs `sg` and git, nothing else, and [one line to make a machine a builder](docs/runner.md#add-a-builder).
   The [machine of the server](docs/runner.md#on-the-machine-of-the-server) can be one too.
+- **One look at all of it:** [`sg status`](docs/api-and-cli.md#status-what-is-stuck-and-who-has-to-act) says what is stuck and who has to act.
 - **Issues** with labels, claims that expire (they say who works on what, and [lock nothing](docs/issues.md#a-claim)), and `blocked_by`; a merged `Closes #12` closes them.
 - **Events** in one numbered stream, to read again from any number on: `sg events --since 0 --follow`.
 - **Merge drivers** for `pom.xml` and for files of unique lines, installed on the server, not taken from the repository.
