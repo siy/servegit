@@ -72,6 +72,15 @@ pub fn acquire_instance_lock(lock_path: &Path) -> AppResult<InstanceLock> {
     Ok(InstanceLock { _file: file })
 }
 
+/// What makes git force to the disk what it writes, before it answers. Each git of the server gets it in its environment,
+/// which its children inherit and which wins over the file of the repository; the file has it for a git run by hand.
+const FORCED_TO_DISK: [(&str, &str); 2] = [
+    // Loose objects, packs and refs. Git's default leaves out the first and the last.
+    ("core.fsync", "committed,reference"),
+    // On a Mac git's default only hands the data to the drive, which may still hold it in its cache when the power goes.
+    ("core.fsyncMethod", "fsync"),
+];
+
 /// Build a hardened `git` command with cleared environment and `kill_on_drop(true)`.
 pub fn git_command() -> Command {
     let mut cmd = Command::new("git");
@@ -79,6 +88,10 @@ pub fn git_command() -> Command {
     let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/local/bin".into());
     cmd.env("PATH", path);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GIT_CONFIG_COUNT", FORCED_TO_DISK.len().to_string());
+    for (i, (key, val)) in FORCED_TO_DISK.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{i}"), key).env(format!("GIT_CONFIG_VALUE_{i}"), val);
+    }
     cmd.kill_on_drop(true);
     cmd
 }
@@ -210,10 +223,6 @@ pub async fn configure_bare_repo(
 ) -> AppResult<()> {
     let max_bytes_str = max_push_bytes.to_string();
     let settings = [
-        // Forced to the disk before git answers: loose objects, packs and refs. Git's default leaves out the first and the last.
-        ("core.fsync", "committed,reference"),
-        // On a Mac git's default only hands the data to the drive, which may still hold it in its cache when the power goes.
-        ("core.fsyncMethod", "fsync"),
         ("gc.auto", "0"),
         ("receive.autogc", "false"),
         ("maintenance.auto", "false"),
@@ -223,7 +232,7 @@ pub async fn configure_bare_repo(
     ];
     let list = run_git_output(Some(repo_path), &["config", "--local", "--list", "-z"], None, timeout_secs).await?;
     let list = String::from_utf8_lossy(&list.stdout);
-    for (key, val) in settings {
+    for (key, val) in FORCED_TO_DISK.into_iter().chain(settings) {
         let there = format!("{}\n{val}", key.to_lowercase());
         if list.split('\0').any(|setting| setting == there) {
             continue;

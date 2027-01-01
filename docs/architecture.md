@@ -7,7 +7,7 @@
 ## 1. Storage & Crash-Consistency
 
 - **SQLite (`rusqlite`, bundled, WAL mode, `synchronous = FULL`, `fullfsync = ON`, `foreign_keys = ON`)**: All timestamps are integer Unix epoch milliseconds. All write transactions use `BEGIN IMMEDIATE`.
-- **Bare Git repositories**: Configured at their creation and again at every start, which writes only what differs and stops, naming the repository, where it cannot:
+- **Bare Git repositories**: Each git process of the server gets `core.fsync` and `core.fsyncMethod` in its environment, so what it writes is forced to the disk whatever the file of the repository says. The file, written at the creation of the repository and at every start where it differs, is for git run by hand and for `max_push_bytes`; where a start cannot write it, it warns, naming the repository, and goes on:
   - `core.fsync = committed,reference` (loose objects, packs and refs are forced to the disk before git answers)
   - `core.fsyncMethod = fsync` (on a Mac git's default leaves them in the cache of the drive)
   - `gc.auto = 0`

@@ -2172,13 +2172,98 @@ async fn a_start_gives_an_older_repository_the_settings_of_a_new_one() {
     let now = ok(Command::new("git").arg("--git-dir").arg(site.repo()).args(["config", "--local", "--list"]).output().unwrap());
     assert_eq!(sorted(now), new);
 
-    // Where they cannot be written the server does not start, and says which repository it is.
-    site.signal(libc::SIGTERM);
-    assert!(site.wait_for_end().await.success());
-    std::fs::write(site.repo().join("config"), "[core\n").unwrap();
-    let refused = site.servegitd(&["serve"]);
-    let said = String::from_utf8_lossy(&[refused.stdout, refused.stderr].concat()).to_string();
-    assert!(!refused.status.success() && said.contains("the git settings of the repository 'default/app' cannot be written"), "{said}");
+    // Where they cannot be written the server says which repository it is, and the others are there for their users.
+    site.call(Method::POST, "/repos", json!({"name": "broken"})).await;
+    std::fs::write(site.path("data/repos/default/broken.git/config"), "[core\n").unwrap();
+    site.restart_with("").await;
+    let log = site.log();
+    assert!(log.contains("the git settings of the repository 'default/broken' cannot be written"), "{log}");
+    assert!(!log.contains("the git settings of the repository 'default/app'"), "{log}");
+    ok(site.push("HEAD:refs/heads/topic"));
+}
+
+impl Site {
+    /// From now on each git of the server, and each that it starts, writes down what it did.
+    fn trace_git(&self) {
+        let git = ok(Command::new("sh").args(["-c", "command -v git"]).output().unwrap());
+        let (file, trace) = (self.path("bin/git"), self.path("trace"));
+        std::fs::write(&file, format!("#!/bin/sh\nexport GIT_TRACE2_EVENT={}\nexec {git} \"$@\"\n", trace.display())).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// How often each git command forced a file to the disk since the last call.
+    fn forced_to_disk(&self) -> std::collections::BTreeMap<String, u64> {
+        let trace = std::fs::read_to_string(self.path("trace")).unwrap();
+        std::fs::remove_file(self.path("trace")).unwrap();
+        let (mut names, mut forced) = (std::collections::HashMap::new(), std::collections::BTreeMap::new());
+        for event in trace.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()) {
+            let process = event["sid"].as_str().unwrap().to_string();
+            if event["event"] == "cmd_name" {
+                let name = event["name"].as_str().unwrap().to_string();
+                forced.entry(name.clone()).or_insert(0);
+                names.insert(process, name);
+            } else if event["category"] == "fsync" && event["name"] == "hardware-flush" {
+                *forced.get_mut(&names[&process]).unwrap() += event["count"].as_u64().unwrap();
+            }
+        }
+        forced
+    }
+
+    /// The file of the repository says nothing of the disk, or to leave all in the cache.
+    fn force_by_file(&self, forced: Option<&str>) {
+        let git = |args: &[&str]| Command::new("git").arg("--git-dir").arg(self.repo()).arg("config").args(args).output().unwrap();
+        git(&["--unset", "core.fsync"]);
+        git(&["--unset", "core.fsyncMethod"]);
+        if let Some(forced) = forced {
+            ok(git(&["core.fsync", forced]));
+            ok(git(&["core.fsyncMethod", "writeout-only"]));
+        }
+    }
+}
+
+/// Git's own default forces a pack on Linux, so only the file that says `none` shows that the server asks for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_is_forced_to_the_disk_whatever_the_file_of_the_repository_says() {
+    let site = Site::start("").await;
+    site.trace_git();
+    let plain = site.path("plain.git");
+    ok(Command::new("git").args(["init", "-q", "--bare"]).arg(&plain).output().unwrap());
+    ok(Command::new("git").arg("--git-dir").arg(&plain).args(["config", "core.fsync", "none"]).output().unwrap());
+    for fsync in [None, Some("none")] {
+        site.force_by_file(fsync);
+        for (limit, writer) in [("100", "unpack-objects"), ("1", "index-pack")] {
+            ok(Command::new("git").arg("--git-dir").arg(site.repo()).args(["config", "receive.unpackLimit", limit]).output().unwrap());
+            let name = format!("{writer}-{}", fsync.unwrap_or("unset"));
+            site.commit(&name);
+            let refspec = format!("HEAD:refs/heads/{name}");
+            ok(site.push(&refspec));
+            let forced = site.forced_to_disk();
+            // Some versions of git force a file of their own in each push, so the ref is what comes on top of that.
+            ok(Command::new(site.path("bin/git")).arg("-C").arg(site.path("work")).args(["push", "-q"]).arg(&plain).arg(&refspec).output().unwrap());
+            let unforced = site.forced_to_disk();
+            // A commit, its tree and its file, or a pack and its index.
+            let files = if writer == "unpack-objects" { 3 } else { 2 };
+            assert!(forced.get(writer) >= Some(&files), "{name}: {forced:?}");
+            assert!(forced["receive-pack"] > unforced["receive-pack"], "the ref of {name}: {forced:?}, {unforced:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(not(target_os = "linux"), ignore = "the runner needs Linux")]
+async fn a_landing_is_forced_to_the_disk_whatever_the_file_of_the_repository_says() {
+    let site = Site::start(QUICK).await;
+    let reviewer = site.open_the_row().await;
+    let _runner = site.runner("r1");
+    for fsync in [None, Some("none")] {
+        site.force_by_file(fsync);
+        let name = fsync.unwrap_or("unset");
+        site.trace_git();
+        let number = site.send_into_row(&reviewer, name).await;
+        site.wait_until_merged(number).await;
+        let forced = site.forced_to_disk();
+        assert!(forced["commit-tree"] >= 1 && forced["update-ref"] >= 1, "{name}: {forced:?}");
+    }
 }
 
 /// Whoever restarts a killed server does not wait until the kernel is done with it.

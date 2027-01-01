@@ -2275,10 +2275,9 @@ impl AppState {
                 Err(e) => tracing::warn!(repo = repo.name, "leftovers of killed git processes stay: {e}"),
             }
             let path = self.repo_path(&repo.org, &repo.name);
-            // Without them a push that was answered could be lost at a power cut, so this does keep the server from starting.
-            git::configure_bare_repo(&path, self.config.max_push_bytes, self.config.git_timeout_secs).await.map_err(|e| {
-                AppError::git(format!("the git settings of the repository '{}/{}' cannot be written: {e}", repo.org, repo.name))
-            })?;
+            if let Err(e) = git::configure_bare_repo(&path, self.config.max_push_bytes, self.config.git_timeout_secs).await {
+                tracing::warn!("the git settings of the repository '{}/{}' cannot be written: {e}", repo.org, repo.name);
+            }
         }
 
         // CRITICAL: Reconcile pending `ref_ops` BEFORE closing leftover `in_progress` idempotency keys
