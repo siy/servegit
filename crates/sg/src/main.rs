@@ -6,6 +6,7 @@ macro_rules! println {
 mod copies;
 mod runner;
 mod server;
+mod status;
 mod watch;
 mod way;
 
@@ -57,6 +58,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// What needs somebody, and then main, the queue, the builds and the builders
+    Status {
+        /// Only what needs somebody, and exit 1 if anything does (for a cron line)
+        #[arg(long)]
+        check: bool,
+    },
     Auth {
         #[command(subcommand)]
         cmd: AuthCmd,
@@ -1272,6 +1279,10 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
             print_output(cli.json, &made, || made.text());
         }
         Commands::Runner { .. } => unreachable!("main runs these"),
+
+        Commands::Status { check } => {
+            status::run(&client, resolve_repo(cli.repo.as_deref())?, cli.json, check).await?;
+        }
 
         Commands::Server { cmd } => {
             let repo = resolve_repo(cli.repo.as_deref());

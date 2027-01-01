@@ -46,7 +46,7 @@ If your terminal closes while `add` copies the access, a valid login remains, an
 `$TMPDIR` or `/tmp` here and in `~/servegit.*` there. `sg server retire ops@build1.example.org` makes the login void. Then
 these folders are worth nothing: delete them, and type the first line again if you want the builder.
 
-Why does a builder take no work? `sg server list` says what it may take and when it was last heard, `sg job list` whether
+Why does a builder take no work? `sg status` says first whether anything [needs somebody](api-and-cli.md#status-what-is-stuck-and-who-has-to-act). `sg server list` says what it may take and when it was last heard, `sg job list` whether
 there is work of that kind, and `journalctl -fu 'servegit-runner@*'` on the builder what its runners do. And however many
 places there are, the server lets 4 trials of a repository run at once, until
 [`max_concurrent_trials`](operation.md#settings) says another number, and builds 2 groups of the queue at once, until

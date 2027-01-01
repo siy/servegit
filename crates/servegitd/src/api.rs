@@ -95,6 +95,7 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/repos/{org}/{repo}/issues/{number}/comments",
             post(add_issue_comment).get(list_issue_comments),
         )
+        .route("/api/v1/repos/{org}/{repo}/status", get(get_repo_status))
         // Trials & Jobs
         .route("/api/v1/repos/{org}/{repo}/trials", post(create_trial))
         .route("/api/v1/repos/{org}/{repo}/jobs", get(list_jobs))
@@ -905,6 +906,18 @@ async fn get_queue_entry(
     let repo = state.get_repo(&org, &repo_name)?;
     state.require_repo_access(&auth, repo.id, TokenScope::RepoRead, RepoRole::can_read)?;
     Ok(Json(state.get_latest_queue_entry_for_pr(repo.id, number)?))
+}
+
+/// For whoever may read the repository; the builders only for an admin, who may see the keys they are known by.
+async fn get_repo_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((org, repo_name)): Path<(String, String)>,
+) -> AppResult<Json<servegit_core::status::RepoStatus>> {
+    let auth = extract_auth(&state, &headers)?;
+    let repo = state.get_repo(&org, &repo_name)?;
+    state.require_repo_access(&auth, repo.id, TokenScope::RepoRead, RepoRole::can_read)?;
+    Ok(Json(state.repo_status(&repo, auth.require_admin().is_ok()).await?))
 }
 
 async fn get_queue_status(

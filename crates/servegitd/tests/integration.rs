@@ -1,4 +1,6 @@
 mod common;
+#[path = "status_cases/mod.rs"]
+mod status_cases;
 
 use reqwest::{Client, StatusCode};
 use serde_json::json;

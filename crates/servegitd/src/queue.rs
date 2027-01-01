@@ -143,6 +143,10 @@ impl Place {
         serde_json::from_value(job.meta.clone()).ok()
     }
 
+    pub(crate) fn stage_name(&self) -> Option<&str> {
+        self.stages.get(self.stage).map(|s| s.name.as_str())
+    }
+
     /// The last of the stages that are asked for now. Not so when they were changed since the group was put together.
     pub(crate) fn is_last(&self, now: &QueueConfig) -> bool {
         self.stages == now.stages && self.stage + 1 == self.stages.len()
