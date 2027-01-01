@@ -273,12 +273,33 @@ stay. An archive counts only when it is there as a whole; with `--verify` it has
 needs the program `servegitd` and the space. If anything fails, no old one goes. If this machine reaches the SSH port only,
 the address is `ssh://git@git.example.org:2222`, and the login needs a key: `--key KEY.pub` at `principal create`.
 
+**Only when something has landed.** With `--at-least-every` an archive is made only when the tip of a default branch of
+some repository differs from what the newest archive in the folder has, or when that archive is older than the time given
+(`90s`, `30m`, `1h`, `2d`):
+
+```
+*/5 * * * *  /usr/local/bin/sg backup --keep-in /backup/servegit --verify --at-least-every 1h
+```
+
+The longest time matters: approvals, reviews, issues, tokens and other branches change without a default branch moving.
+Until the next archive, they are not in any. The server says which state an archive holds by a fingerprint of those tips,
+taken from the archive itself, so a landing while it is asked or made is not lost: the next call sees it. The folder keeps
+the fingerprint of the newest whole archive in `.servegit-newest`. Remove the newest archive, or give the folder to a
+server without this, and the next call makes an archive. Without the option, each call makes one.
+
+For a file of your own, name the fingerprint: `sg backup --output FILE --unless FINGERPRINT` makes no file and ends with
+9 if nothing has landed since. The command says the fingerprint with each archive it writes.
+
 **Somebody has to notice when none comes any more.** This ends with 1 if the newest one is older than three hours or there
 is none, and asks no server; give it to what watches your machines:
 
 ```sh
 sg backup --check /backup/servegit --max-age-hours 3
 ```
+
+A call that found nothing new counts as a good one: it is the time of the last such call that may not be too old. So it
+sees that the calls have stopped or fail. It does not see that approvals or issues have changed since the newest archive,
+nor does it open the file: that it still restores, only `servegitd backup verify` says.
 
 ### Restore
 

@@ -31,6 +31,7 @@ All HTTP errors return:
 | `conflict` / `idempotency_key_conflict` / `idempotency_in_progress` | 409 | `5` |
 | `quota_exceeded` | 429 | `6` |
 | `git_error` / `internal` | 500 | `1` |
+| none: `sg backup --unless`, nothing has landed, no file made | 304 | `9` |
 
 Two codes say nothing about the build: `7`, a command that waits has not reached the server for 30 minutes, or has met
 a fault of it that has no other code; `8`, `sg job wait` or `sg pr wait` has waited for 30 minutes in which no builder for
@@ -60,7 +61,7 @@ out (see [status](#status-what-is-stuck-and-who-has-to-act)).
 - `PUT  /api/v1/repos/{org}/{repo}/members/{principal}` *(admin)*
 - `DELETE /api/v1/repos/{org}/{repo}/members/{principal}` *(admin)* — it has no role there from the next request and git command on, and its approvals do not count. Tokens and keys stay for other repositories.
 - `PUT  /api/v1/repos/{org}/{repo}/branch-owner` *(admin)* — `{ "branch": "...", "principal": "..." }`. A branch belongs to whoever pushed it first; only the owner and admins may push to it or delete it. This call gives it to somebody else. Tags, and branches that nobody pushed, are for admins only.
-- `POST /api/v1/backup` *(admin, or scope `backup`)* — the running server, all repositories and its host key as one tar archive, in the body of the answer (`sg backup`).
+- `POST /api/v1/backup` *(admin, or scope `backup`)* — the running server, all repositories and its host key as one tar archive, in the body of the answer (`sg backup`). The header `ETag` is a fingerprint of the tips of the default branches of all repositories as the archive has them, `servegit-tips` names them (`org/name=commit`, `-` for none). With `If-None-Match: <fingerprint>` the answer is `304` and no archive is made, if the tips are still these.
 
 ### Pull Requests, Stacks & Approvals
 - `POST /api/v1/repos/{org}/{repo}/pulls` *(write)* — accepts `title`, `body`, `head_branch`, `base_branch`, `merge_strategy` (`squash|merge|rebase`), optional `depends_on_pr`, `meta`.
@@ -183,8 +184,8 @@ sg issue view <n> | close <n> | claim <n> --ttl-secs 1800 | release <n> | commen
 sg watch --mine [--since <seq>]
 sg events [--since 0] [--limit 100] [--follow] [--all]
 
-sg backup --output <file>
-sg backup --keep-in <folder> [--last 24] [--days 14] [--verify]
+sg backup --output <file> [--unless <fingerprint>]
+sg backup --keep-in <folder> [--last 24] [--days 14] [--verify] [--at-least-every <time>]
 sg backup --check <folder> [--max-age-hours 26]
 ```
 

@@ -1,5 +1,11 @@
 # Changes
 
+## Next
+
+- **A backup only when something landed.** `sg backup --keep-in <folder> --at-least-every 1h` asks the server, which makes
+  an archive only when a default branch has moved or the newest one is older than that; `sg backup --output <file> --unless
+  <fingerprint>` makes no file then and ends with 9. The call has an `ETag` and takes `If-None-Match`.
+
 ## 0.3.1
 
 Nothing to do for an update from 0.3.0 but to put the new programs in place; the first start adds one column to the database.

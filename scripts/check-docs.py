@@ -27,7 +27,8 @@ def commands(source, program, prefix="", enum="Commands"):
         if nested:
             found.update(commands(source, program, path + " ", nested[1]))
             continue
-        flags = re.findall(r"#\[arg\(([^]]*\blong\b[^]]*)\)\]\s*(\w+):", fields)
+        inside = r"(?:[^\[\]]|\[[^\[\]]*\])*"  # an attribute may hold a list
+        flags = re.findall(rf"#\[arg\(({inside}\blong\b{inside})\)\]\s*(\w+):", fields)
         found[path] = {"--" + (re.search(r'long = "([^"]+)"', a) or [0, f.replace("_", "-")])[1] for a, f in flags}
     return found
 
