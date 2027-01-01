@@ -72,13 +72,21 @@ When the PR updates (clean merge of `main`, empty commit, or server restack):
 2. **Always compared against the ORIGINAL approval** (never chained carry-over to carry-over):
    `expected_tree = merge_tree_3way(orig_base_tree_oid, trusted_new_base_tree, orig_head_oid, main_merge_drivers)`.
 3. If `expected_tree == tree(effective_head)`: approval carries over (`carried_over`).
-4. Otherwise: approval is immediately cancelled (`approval.cancelled`), and `servegitd` stores **only the resolution delta** (`expected_tree..actual_tree`, or conflicted merge tree vs hand-resolved tree) accessible via `GET /pulls/{n}/resolution-diff`.
+4. Otherwise `servegitd` stores **only the resolution delta** (`expected_tree..actual_tree`, or conflicted merge tree vs hand-resolved tree), accessible via `GET /pulls/{n}/resolution-diff`, and cancels the approval (`approval.cancelled`) unless a rule keeps it:
+   - The edited paths are those which differ between the two trees, without rename detection, plus every file in conflict. The approval counts for a rule only if each of them matches a glob of the rule's `hand_edits_allowed` (empty by default, so nothing is kept).
+   - No list is made, and the approval ends, for a symlink, a submodule, a changed mode, a new executable file, a name that is not UTF-8, more than `changed_files_limit` paths, and for a PR moved to another base.
+   - A kept approval is stored with the paths (`hand_edits_json`) and with `verified_head_oid = "hand:<head>"`. Which rules it counts for is decided from the rules of the present at every status request.
 5. **Fail-closed enforcement**:
-   - `get_pr_approval_status` only counts approvals where `verified_head_oid == effective_head`.
+   - `get_pr_approval_status` only counts approvals where `verified_head_oid` is the effective head, plain or with the `hand:` mark.
    - Closing, pushing, and reopening a PR always re-evaluates approvals.
    - If `changed_files` is truncated at `changed_files_limit`, all configured `approval_rules` apply, and one of them must be `**`.
    - At least one approval is needed. A file that no rule covers cannot be approved; with no rules at all, which is the default, that is every PR.
    - Approval rules and custom merge drivers are loaded strictly from repo configuration (never from PR branches).
+
+**An older server on the same data** (7f26b80 and before) does not know `hand_edits_allowed` or the mark. An approval kept
+despite edits is to it an approval of another head: it does not count it, and cancels it at its next start. It ignores the
+field in the stored rules and drops it when the configuration is PATCHed through it. So going back ends the kept approvals,
+which then have to be given again, and never lets a PR land that it would not have let land.
 
 ---
 

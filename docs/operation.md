@@ -206,7 +206,7 @@ them and what it leaves out goes back to the default ([example](queue.md#approva
 | `[mirrors]` | none | [mirrors](#mirror), one line for each repository |
 | **repository** | | |
 | `protected_branches` | `["main"]` | only the queue moves these, and always the default branch |
-| `approval_rules` | none: nobody can approve | [who has to approve what](queue.md#approval) |
+| `approval_rules` | none: nobody can approve | [who has to approve what](queue.md#approval), and [which files may be edited by hand](queue.md#files-which-may-be-edited-by-hand) |
 | `merge_drivers` | none | `[{"path_glob": "**/pom.xml", "driver": "pom_xml"}]`; the other driver is `unique_lines` |
 | `changed_files_limit` | 500 | up to 10000; a PR with more files needs an approval rule for `**` |
 | `lease_timeout_secs` | 120 | a runner silent for so long has lost its job; 5 to 86400 |

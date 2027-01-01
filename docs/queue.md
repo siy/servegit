@@ -81,10 +81,37 @@ curl -sf -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: applicatio
 - An approval counts only while its giver is enabled and may write to the repository. This is asked again just before
   the PR lands.
 - An approval holds for the content. It survives a clean merge of `main` into the PR and the move of a stacked PR onto
-  `main`. A changed byte ends it; `sg pr resolution-diff <n>` shows what the reviewer has not seen.
+  `main`. A changed byte ends it, unless the rule says otherwise (below); `sg pr resolution-diff <n>` shows what the
+  reviewer has not seen.
 - A PR with more changed files than `changed_files_limit` needs a rule for `**`.
 
-What this cannot stop: one person with two logins; an admin, who can give out logins and change the rules; a runner that
+### Files which may be edited by hand
+
+A rule may name files whose edit by hand does not end an approval *for that rule*: `"hand_edits_allowed": ["**/DESIGN.md"]`,
+globs written like `path_glob`, at most 32. The default is none.
+
+```json
+{"approval_rules": [
+  {"path_glob": "**", "required_count": 1, "required_approvers": ["reader"]},
+  {"path_glob": "runtime/agreement/**", "required_count": 1, "required_approvers": ["cto"],
+   "hand_edits_allowed": ["**/DESIGN.md"]}
+]}
+```
+
+Here a hand-made change of a design page ends the approval of `reader`, and the approval of `cto` still counts for
+`runtime/agreement/**`. It then no longer counts for `**`; `sg pr approvals <n>` says so.
+
+- The edited files are those which differ from what the approval, as first given, makes on the present base. A file in
+  a merge conflict is an edited one, also when one side was taken as it stood. A moved file counts under both names.
+- Every edited file must match a glob of the rule. A new or deleted file counts like any other.
+- A symlink, a submodule, a changed file mode, a new file that can be run, a name that is not UTF-8, or more edited
+  files than `changed_files_limit` ends the approval, whatever the globs say.
+- A rule that names people does not count the kept approval of somebody else, unless its number is higher than the
+  names it has.
+- An approval which was kept despite edits ends when the PR is then moved to another base.
+- The rules of the present are asked each time. An approval which ended stays ended.
+
+What this cannot stop: one person with two logins; one person with two logins; an admin, who can give out logins and change the rules; a runner that
 reports green without building.
 
 ## Stages
