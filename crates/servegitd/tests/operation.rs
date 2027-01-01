@@ -3609,23 +3609,26 @@ async fn a_kept_folder_gets_a_new_archive_after_a_landing_or_after_the_longest_t
     assert!(!check().status.success());
 }
 
+/// `sg backup --keep-in` with no longest time worth the name, so only a landing or a fault makes an archive.
+fn keep_long(site: &Site, dir: &str, more: &[&str]) -> String {
+    std::thread::sleep(Duration::from_millis(1100)); // a name is a second
+    let programs = std::path::Path::new(env!("CARGO_BIN_EXE_servegitd")).parent().unwrap().display().to_string();
+    let out = Command::new(common::sg_program())
+        .env("PATH", format!("{programs}:{}", std::env::var("PATH").unwrap()))
+        .args(["--url", site.http.trim_end_matches("/api/v1"), "--token", &site.token])
+        .args(["backup", "--at-least-every", "100000d", "--keep-in", dir])
+        .args(more)
+        .output()
+        .unwrap();
+    ok(out)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kept_archive_which_is_not_what_was_written_counts_as_not_there() {
     let site = Site::start("").await;
     let folder = site.path("kept");
     let dir = folder.to_str().unwrap().to_string();
-    let keep = |more: &[&str]| {
-        std::thread::sleep(Duration::from_millis(1100)); // a name is a second
-        let programs = std::path::Path::new(env!("CARGO_BIN_EXE_servegitd")).parent().unwrap().display().to_string();
-        let out = Command::new(common::sg_program())
-            .env("PATH", format!("{programs}:{}", std::env::var("PATH").unwrap()))
-            .args(["--url", site.http.trim_end_matches("/api/v1"), "--token", &site.token])
-            .args(["backup", "--at-least-every", "100000d", "--keep-in", &dir])
-            .args(more)
-            .output()
-            .unwrap();
-        ok(out)
-    };
+    let keep = |more: &[&str]| keep_long(&site, &dir, more);
     let check = || {
         let out = site.sg("none", &["backup", "--check", &dir, "--max-age-hours", "1"]);
         (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
@@ -3663,6 +3666,39 @@ async fn a_kept_archive_which_is_not_what_was_written_counts_as_not_there() {
     let kept = archives(&folder).len();
     assert!(!keep(&[]).contains("nothing has landed"));
     assert_eq!((archives(&folder).len(), check().0), (kept + 1, Some(0)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_archive_dated_ahead_of_the_clock_is_not_young_and_the_check_names_the_clock() {
+    let site = Site::start("").await;
+    let folder = site.path("kept");
+    let dir = folder.to_str().unwrap().to_string();
+    let check = || {
+        let out = site.sg("none", &["backup", "--check", &dir, "--max-age-hours", "1"]);
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    keep_long(&site, &dir, &[]);
+    let note = folder.join(".servegit-newest");
+    let lines: Vec<String> = std::fs::read_to_string(&note).unwrap().lines().map(String::from).collect();
+
+    // The last pass which found it current is ahead of the clock.
+    let passed = format!("{}\n{}\n9999999999\n{}\n{}\n", lines[0], lines[1], lines[3], lines[4]);
+    std::fs::write(&note, passed).unwrap();
+    let (code, said) = check();
+    assert!(code == Some(1) && said.contains("clock"), "{code:?} {said}");
+
+    // The archive itself is. It is not young, and the one made now stays although it sorts below.
+    let ahead = folder.join("servegit-20990101T000000Z.tar");
+    std::fs::rename(folder.join(&lines[0]), &ahead).unwrap();
+    std::fs::write(&note, format!("servegit-20990101T000000Z.tar\n{}\n0\n{}\n{}\n", lines[1], lines[3], lines[4])).unwrap();
+    let (code, said) = check();
+    assert!(code == Some(1) && said.contains("clock") && said.contains("servegit-2099"), "{code:?} {said}");
+    let said = keep_long(&site, &dir, &["--last", "1", "--days", "0"]);
+    assert!(!said.contains("nothing has landed"), "{said}");
+    assert_eq!(archives(&folder).len(), 2, "{:?}", archives(&folder));
+
+    std::fs::remove_file(&ahead).unwrap();
+    assert_eq!(check().0, Some(0));
 }
 
 /// A server that answers each request with the next of `answers` and then closes. Returns the requests.

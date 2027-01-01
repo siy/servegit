@@ -74,7 +74,8 @@ pub async fn keep(client: &Client, how: Keep) -> Result<Kept, CliErr> {
         _ => None,
     };
     let known = how.at_least_every.and_then(|every| {
-        let young = |at: &i64| now - at < every.as_secs() as i64;
+        // Dated ahead of the clock is no age at all.
+        let young = |at: &i64| (0..every.as_secs() as i64).contains(&(now - at));
         note.filter(|note| note.fingerprint != NONE && newest.filter(young).is_some_and(|at| note.archive == name_of(at)))
     });
     let fingerprint = match client.save("/api/v1/backup", &coming, known.as_ref().map(|n| n.fingerprint.as_str())).await? {
@@ -109,7 +110,8 @@ pub async fn keep(client: &Client, how: Keep) -> Result<Kept, CliErr> {
         std::fs::rename(&was, how.folder.join(format!("{}.damaged", name_of(at)))).map_err(failed)?;
         eprintln!("{why}. A new archive is made, that one is now {}.damaged", was.display());
     }
-    for moment in too_many(moments(&how.folder).map_err(failed)?, how.last, how.days, now) {
+    // The one just made stays, even below others which are dated ahead of the clock.
+    for moment in too_many(moments(&how.folder).map_err(failed)?, how.last, how.days, now).into_iter().filter(|at| *at != now) {
         std::fs::remove_file(how.folder.join(name_of(moment))).map_err(failed)?;
     }
     state(&how.folder, false)
@@ -233,6 +235,14 @@ pub fn check(folder: &Path, max_age_hours: u32) -> Result<Kept, CliErr> {
     let kept = state(folder, false)?;
     if let Some(fault) = &kept.fault {
         return Err(CliErr::generic(format!("{fault}: {}", kept.text())));
+    }
+    if kept.age_secs < 0 || kept.confirmed_secs.is_some_and(|secs| secs < 0) {
+        let what = if kept.age_secs < 0 { "the newest archive" } else { "the last call which found the newest archive current" };
+        return Err(CliErr::generic(format!(
+            "{what} is dated ahead of the clock of this machine, so how old it is cannot be told. Set the clock right; \
+             if it is right now, it was ahead then: remove what is dated ahead: {}",
+            kept.text()
+        )));
     }
     let since = kept.confirmed_secs.map_or(kept.age_secs, |secs| secs.min(kept.age_secs));
     match since <= i64::from(max_age_hours) * 3600 {

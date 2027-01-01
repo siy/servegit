@@ -301,6 +301,9 @@ is none, and asks no server; give it to what watches your machines:
 sg backup --check /backup/servegit --max-age-hours 3
 ```
 
+It fails too, and names the clock, if the newest archive or the last such call is dated ahead of the clock; such an
+archive is never young, so each call makes a new one until it is removed.
+
 A call that found nothing new counts as a good one: it is the time of the last such call that may not be too old. So it
 sees that the calls have stopped or fail. It also fails if the newest archive has not the size which was written, or the
 note about it is not complete, and says which. It does not see that approvals or issues have changed since the newest
