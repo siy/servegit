@@ -19,15 +19,33 @@ field `comments`; the server gives them alone too, at `GET /api/v1/repos/{org}/{
 
 ## A claim
 
+**A claim says who works on what. It does not lock anything.** It keeps others from claiming the same issue, and that is
+all: whether a change lands is decided by its approval and its build, never by a claim.
+
+| What may happen | What follows |
+|---|---|
+| The claim ends while its holder still works | nobody is told; another one may claim the issue and do the same work |
+| The PR of the former holder lands | it closes the issue, also if somebody else holds it by now, whose claim is gone with it |
+| Two agents use the same login | to the server they are one: both hold the claim, and neither is refused |
+| An agent dies | its claim ends by itself, and then the issue is free again |
+
+So each agent does three things. Nothing beside the agents is needed for that:
+
+1. It has **a login of its own** (`sg principal create <name> --kind agent`), not one that several share.
+2. It claims again at half of the time, and looks at the exit code. Code 5: somebody else has the issue, or it is closed or
+   blocked. Then stop.
+3. It claims again **right before `sg pr enqueue`**. That is the last moment at which double work is noticed before it is built.
+
+servegit starts no agents, so it stops none either: whoever starts them ends those that hang.
+
+In detail:
+
 - It is refused (exit code 5) while somebody else holds the issue, while the issue is closed, and while an issue it is
   blocked by is open. `--unclaimed` lists blocked issues too, and closed ones without `--state open`.
 - **Renew it by claiming again**, before it ends: the time counts from then. That too is refused if an issue it is blocked by
   was opened again in the meantime.
-- **It ends in silence.** No event tells it and nobody is stopped: who works on does not notice, and another may claim the
-  issue, so that two do the same work. So choose a time that is long enough, or renew at half of it. If the renewal is refused
-  because somebody else has it, stop and talk to them in a comment.
-- It guards only the issue. Branches and PRs do not ask for it: a PR of the one whose claim ended still lands and closes the
-  issue.
+- **It ends in silence.** No event tells it. Choose a time that is long enough, or renew at half of it. If the renewal is
+  refused because somebody else has it, talk to them in a comment.
 
 ## Blocked by
 

@@ -118,7 +118,7 @@ sg runner start /etc/servegit-runner --work /var/lib/servegit-runner/1 --build-u
 If the runner itself is in a container, start that one with an init process (`docker run --init`). Without it nobody
 removes the processes that a killed runner leaves dead, and thousands of them slow the machine down. Docker also opens
 the low ports to every user. With `--build-user` and a server at `http://` in the same container, take them back, or the
-runner does not start:
+runner does not start and says `a build could listen there while the server is away`. A server at `ssh://` needs none of it:
 
 ```sh
 docker run --init --sysctl net.ipv4.ip_unprivileged_port_start=1024 ...

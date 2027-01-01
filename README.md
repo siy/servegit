@@ -15,7 +15,7 @@ process (`servegitd`), one SQLite database, plain bare Git repositories, and a c
 - **Trial builds** of any commit without a pull request, also with several variants and with tests that must fail.
 - **A runner** that needs `sg` and git, nothing else, and [one line to make a machine a builder](docs/runner.md#add-a-builder).
   The [machine of the server](docs/runner.md#on-the-machine-of-the-server) can be one too.
-- **Issues** with labels, claims that expire, and `blocked_by`; a merged `Closes #12` closes them.
+- **Issues** with labels, claims that expire (they say who works on what, and [lock nothing](docs/issues.md#a-claim)), and `blocked_by`; a merged `Closes #12` closes them.
 - **Events** in one numbered stream, to read again from any number on: `sg events --since 0 --follow`.
 - **Merge drivers** for `pom.xml` and for files of unique lines, installed on the server, not taken from the repository.
 - **Backup while it runs**, also kept by a second machine, mirror to a second server, repack at night: [docs/operation.md](docs/operation.md).
@@ -23,7 +23,7 @@ process (`servegitd`), one SQLite database, plain bare Git repositories, and a c
 **What it is not**
 
 - Not a website: no code browser, no review comments on lines. Reviewers read the change with git.
-- Not a cluster: one process on one machine. When it is down, nobody pushes; the mirror and the backup are your way back.
+- Not a cluster: one process on one machine, and no second one beside it on the same data. When it is down, nobody pushes; the mirror and the backup are your way back.
 - Not a CI system: it hands out jobs and takes verdicts. The build is your command. The server believes the runner.
 - No TLS for HTTP. Leave it on the loopback address: `sg` and the runners can use the SSH port for everything. Or put a
   proxy in front.
@@ -143,7 +143,15 @@ cargo test --workspace                                                       # n
 cargo build --release && python3 scripts/kill.py target/release/servegitd /tmp/kill 300   # 300 times, about 10 minutes
 ```
 
-The second one kills the server at random moments under load and looks from outside whether anything was lost.
+Five tests are left out of the first line, because they need root and a small disk. In a container they also need the low
+ports closed to ordinary users, or the runner refuses to start:
+
+```bash
+docker run --rm --init --sysctl net.ipv4.ip_unprivileged_port_start=1024 --tmpfs /small:size=300m -e SERVEGIT_SMALL_DISK=/small \
+    -v "$PWD:/src" -w /src rust:1-trixie cargo test -p servegitd --test operation -- --ignored
+```
+
+`scripts/kill.py` kills the server at random moments under load and looks from outside whether anything was lost.
 
 ## License
 
