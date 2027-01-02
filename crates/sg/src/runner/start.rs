@@ -33,7 +33,6 @@ const GIT_LIMIT: Duration = Duration::from_secs(1800);
 /// After a fault; twice as long after each more in a row.
 const PAUSE: Duration = Duration::from_secs(10);
 const LONGEST_PAUSE: Duration = Duration::from_secs(300);
-/// Between two questions while the server does not take the token.
 const REPORT_FOR: Duration = Duration::from_secs(600);
 /// Of the log its end, of the names of failed tests the first. With three bytes for each of these the verdict stays
 /// below the 32 MB that the server takes.
