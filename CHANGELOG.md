@@ -1,7 +1,13 @@
 # Changes
 
-## Next
+## 0.3.2
 
+Nothing to do for an update from 0.3.1 but to put the new programs in place; the first start adds two columns to the
+database. Look at the first point below: it says how to find the file names it is about.
+
+- **A `*` in a file name led past a rule, in every release so far.** A file `src/*evil.rs` was not matched by a rule for
+  `src/*`, so only the other rules which cover it, such as `**`, were asked for. Fixed. Look for such names in your
+  repositories: `git log --all -m --name-only --format= | grep '\*' | sort -u`.
 - **`sg status`.** What is stuck in a repository and who has to act, then what is being built and what has landed, in one
   call. `sg status --check` says only the first and ends with 1 if something needs somebody. The server has one read call
   for it, `GET /api/v1/repos/{org}/{repo}/status`.
@@ -9,9 +15,6 @@
   default: if every file edited since the approval is one of them, the approval still counts for that rule, and for no
   other. The first start adds one column to the database. A server of before does not count a kept approval and cancels it at
   its next start, and it drops the setting when the configuration is changed through it.
-- **A `*` in a file name led past a rule, in every release so far.** A file `src/*evil.rs` was not matched by a rule for
-  `src/*`, so only the other rules which cover it, such as `**`, were asked for. Fixed. Look for such names in your
-  repositories: `git log --all -m --name-only --format= | grep '\*' | sort -u`.
 - **A runner that is not let in** asks again after `--ask-again SECONDS`, 60 as before.
 - **Pause a builder.** `sg server pause <host>` gives the machine no new build, its running ones end with their verdict,
   and `sg server resume <host>` takes it back. The server keeps it, so it holds over a restart and for a machine that does
@@ -22,6 +25,10 @@
 - **A backup only when something landed.** `sg backup --keep-in <folder> --at-least-every 1h` asks the server, which makes
   an archive only when a default branch has moved or the newest one is older than that; `sg backup --output <file> --unless
   <fingerprint>` makes no file then and ends with 9. The call has an `ETag` and takes `If-None-Match`.
+- **A damaged archive is noticed.** `sg backup --keep-in` keeps size and SHA-256 of the newest archive. One which is not what
+  was written is renamed to `NAME.damaged` and a new one is made; `--check` fails on a wrong size.
+- **A backup fails when a default branch cannot be read.** Before, the archive was made without a word about it. The server's
+  log names the repository.
 
 ## 0.3.1
 

@@ -281,8 +281,8 @@ some repository differs from what the newest archive in the folder has, or when 
 */5 * * * *  /usr/local/bin/sg backup --keep-in /backup/servegit --verify --at-least-every 1h
 ```
 
-The longest time matters: approvals, reviews, issues, tokens and other branches change without a default branch moving.
-Until the next archive, they are not in any. The server says which state an archive holds by a fingerprint of those tips,
+The longest time matters: open pull requests, approvals, reviews, issues, tokens, settings and other branches change
+without a default branch moving. Until the next archive, they are not in any. The server says which state an archive holds by a fingerprint of those tips,
 taken from the archive itself, so a landing while it is asked or made is not lost: the next call sees it. The folder keeps
 the fingerprint of the newest whole archive in `.servegit-newest`, with its size and SHA-256. Remove the newest archive, or
 give the folder to a server without this, and the next call makes an archive. Without the option, each call makes one.

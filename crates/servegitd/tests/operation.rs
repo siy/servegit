@@ -940,7 +940,7 @@ async fn the_builds_of_a_commit_are_found_however_many_came_after() {
     let (url, served) = scripted(vec![Box::leak(answer.into_boxed_str())]);
     let out = Command::new(common::sg_program()).args(["--url", &url, "--token", "t", "-R", "default/app", "job", "log", "--commit", short]).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.code() == Some(4) && err.contains("older than this sg") && err.contains("no build of commit"), "{out:?}");
+    assert!(out.status.code() == Some(4) && err.contains(&format!("no build of commit {short} among the newest")) && err.contains("older than this sg"), "{out:?}");
     assert!(!served.join().unwrap()[0].contains("limit=1"));
 
     for wrong in [&["list", "--commit", &commit[..7]][..], &["log", "--commit", "not-a-commit"], &["log"], &["log", "1", "--commit", short]] {

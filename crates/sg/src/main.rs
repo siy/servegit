@@ -523,17 +523,18 @@ fn after_sequence(text: &str) -> Option<&str> {
     body[end..].strip_prefix('\u{7}').or_else(|| body[end..].strip_prefix("\u{1b}\\"))
 }
 
-/// The builds of a repository, newest first, of one commit if it is named.
-async fn jobs_of(client: &Client, (org, name): (&str, &str), mut query: Vec<String>, commit: Option<&str>) -> Result<Vec<Job>, CliErr> {
+/// The builds of a repository, newest first, of one commit if it is named. With them, what of the answer is not to be
+/// relied on.
+async fn jobs_of(client: &Client, (org, name): (&str, &str), mut query: Vec<String>, commit: Option<&str>) -> Result<(Vec<Job>, Option<String>), CliErr> {
     query.extend(commit.map(|c| format!("commit={c}")));
     let mut jobs: Vec<Job> =
         client.send(Method::GET, &format!("/api/v1/repos/{org}/{name}/jobs?{}", query.join("&")), None::<&()>).await?;
     // A server which does not know the question gives all: none of another commit is ever shown for this one.
-    if commit.is_some_and(|c| jobs.iter().any(|job| !job.head_oid.starts_with(c))) {
-        eprintln!("the server is older than this sg and does not look for a commit: only its newest {} builds were looked at", jobs.len());
-    }
+    let older = commit.is_some_and(|c| jobs.iter().any(|job| !job.head_oid.starts_with(c))).then(|| {
+        format!("among the newest {} builds: the server is older than this sg and does not look for a commit", jobs.len())
+    });
     jobs.retain(|job| commit.is_none_or(|c| job.head_oid.starts_with(c)));
-    Ok(jobs)
+    Ok((jobs, older))
 }
 
 /// The words of a build, or of anybody, in one line and without control characters.
@@ -2041,7 +2042,10 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                     if let Some(s) = state {
                         qs.push(format!("state={s}"));
                     }
-                    let jobs = jobs_of(&client, (&org, &name), qs, commit.as_deref()).await?;
+                    let (jobs, older) = jobs_of(&client, (&org, &name), qs, commit.as_deref()).await?;
+                    if let Some(older) = older {
+                        eprintln!("looked only {older}");
+                    }
                     print_output(cli.json, &jobs, || {
                         jobs.iter()
                             .map(|j| format!("#{} [{:?}] {:?} profile={} prio={}", j.id, j.state, j.kind, j.profile, j.priority))
@@ -2078,8 +2082,11 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                         (Some(id), _) => id,
                         (None, commit) => {
                             let commit = commit.unwrap_or_default();
-                            let jobs = jobs_of(&client, (&org, &name), Vec::new(), Some(&commit)).await?;
-                            let none = || CliErr { exit_code: 4, ..CliErr::generic(format!("no build of commit {commit}")) };
+                            let (jobs, older) = jobs_of(&client, (&org, &name), Vec::new(), Some(&commit)).await?;
+                            let none = || {
+                                let within = older.map(|older| format!(" {older}")).unwrap_or_default();
+                                CliErr::not_found(format!("no build of commit {commit}{within}"))
+                            };
                             jobs.first().ok_or_else(none)?.id
                         }
                     };
