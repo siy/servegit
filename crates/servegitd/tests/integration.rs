@@ -3213,10 +3213,12 @@ async fn odd_names_are_read_as_they_are_and_a_name_that_is_no_text_ends_the_appr
 
     use std::os::unix::ffi::OsStringExt;
     let r = Reviewed::new(&["**"]).await;
-    let name = std::ffi::OsString::from_vec(b"runtime/agreement/\xff/DESIGN.md".to_vec());
-    std::fs::create_dir_all(r.a.dir.join("runtime/agreement").join(std::ffi::OsString::from_vec(b"\xff".to_vec()))).unwrap();
-    std::fs::write(r.a.dir.join(name), "no text\n").unwrap();
-    r.a.push_all("work");
+    // Into the index alone: the disk of a Mac takes no such name.
+    let mut file = std::ffi::OsString::from(format!("100644,{},", rev(&r.a.dir, &format!("HEAD:{DESIGN}"))));
+    file.push(std::ffi::OsString::from_vec(b"runtime/agreement/\xff/DESIGN.md".to_vec()));
+    let added = Command::new("git").arg("-C").arg(&r.a.dir).args(["update-index", "--add", "--cacheinfo"]).arg(file).status();
+    assert!(added.unwrap().success() && r.a.git(&["commit", "-q", "-m", "edit"]) && r.a.git(&["push", "-q", "origin", "work"]));
+    assert!(git_in(&r.a.dir, &["ls-tree", "-rz", "--name-only", "HEAD"], None).stdout.contains(&0xff));
     r.assert_both_ended().await;
 }
 
