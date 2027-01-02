@@ -3437,7 +3437,7 @@ async fn another_machine_keeps_archives_with_a_token_that_can_do_nothing_else() 
     let folder = site.path("kept");
     let names = || {
         let all = std::fs::read_dir(&folder).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap());
-        let mut all: Vec<_> = all.filter(|name| name != ".servegit-newest").collect();
+        let mut all: Vec<_> = all.filter(|name| !name.starts_with(".servegit-")).collect();
         all.sort();
         all
     };
