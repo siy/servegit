@@ -24,6 +24,10 @@ struct TestHarness {
 
 impl TestHarness {
     async fn start() -> Self {
+        Self::start_with(ServerConfig::default()).await
+    }
+
+    async fn start_with(wanted: ServerConfig) -> Self {
         let tmp = TempDir::new().unwrap();
         let cfg = ServerConfig {
             data_dir: tmp.path().join("data"),
@@ -32,7 +36,7 @@ impl TestHarness {
             default_org: "default".into(),
             reconcile_interval_secs: 60,
             hook_binary: Some(PathBuf::from(env!("CARGO_BIN_EXE_servegitd"))),
-            ..ServerConfig::default()
+            ..wanted
         };
         let server = start_server(cfg).await.expect("start_server failed");
         let admin = server
@@ -298,6 +302,143 @@ fn init_local_repo_with_commit(dir: &Path) -> String {
     assert!(git_in(dir, &["commit", "-m", "initial"], None).status.success());
     let out = git_in(dir, &["rev-parse", "HEAD"], None);
     String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A commit whose file no compression makes smaller, on a branch of its own, and the key and address to push it with.
+async fn repo_with_a_large_commit(h: &TestHarness, work: &Path, bytes: usize) -> (PathBuf, PathBuf) {
+    h.create_principal_with_token("agent-1", PrincipalKind::Agent, vec![TokenScope::RepoWrite]).await;
+    h.create_repo("demo", None).await;
+    h.add_member("demo", "agent-1", RepoRole::Write).await;
+    let (key, public) = generate_ssh_keypair(work);
+    h.add_ssh_key("agent-1", &public).await;
+    let local = work.join("repo");
+    std::fs::create_dir_all(&local).unwrap();
+    init_local_repo_with_commit(&local);
+    h.import("demo", &local).await;
+    let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+    let noise: Vec<u8> = std::iter::repeat_with(|| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x.to_le_bytes()
+    })
+    .take(bytes / 8)
+    .flatten()
+    .collect();
+    std::fs::write(local.join("large.bin"), noise).unwrap();
+    for args in [&["checkout", "-q", "-b", "large"][..], &["add", "."], &["commit", "-q", "-m", "large"]] {
+        assert!(git_in(&local, args, None).status.success());
+    }
+    (local, key)
+}
+
+/// A sender faster than git has to wait. 0.3.3 closed the channel on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_push_over_ssh_arrives_whole() {
+    let h = TestHarness::start().await;
+    let work = TempDir::new().unwrap();
+    let (local, key) = repo_with_a_large_commit(&h, work.path(), 80 << 20).await;
+    let url = h.ssh_url("default", "demo");
+    let push = git_in(&local, &["push", &url, "large"], Some(&key));
+    assert!(push.status.success(), "{}", String::from_utf8_lossy(&push.stderr));
+    let there = git_in(&local, &["ls-remote", &url, "refs/heads/large"], Some(&key));
+    assert!(String::from_utf8_lossy(&there.stdout).starts_with(&rev(&local, "HEAD")));
+}
+
+/// The same without a race: git is stopped, so only the server decides what becomes of a sender that goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sender_waits_while_git_does_not_read() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let h = TestHarness::start().await;
+    let work = TempDir::new().unwrap();
+    let (_, key) = repo_with_a_large_commit(&h, work.path(), 8).await;
+    let mut ssh = Command::new("ssh")
+        .args(["-F", "none", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-i"])
+        .arg(&key)
+        .args(["-p", &h.server.ssh_addr.port().to_string(), "git@127.0.0.1", "git-receive-pack 'default/demo'"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // Its first words say that git runs.
+    ssh.stdout.as_mut().unwrap().read_exact(&mut [0; 4]).unwrap();
+    let git = |signal: &str| Command::new("pkill").args([signal, "-f"]).arg(h._tmp.path()).status().unwrap().success();
+    assert!(git("-STOP"));
+    let sent = std::sync::Arc::new(AtomicUsize::new(0));
+    let count = sent.clone();
+    let mut to = ssh.stdin.take().unwrap();
+    let sender = std::thread::spawn(move || {
+        while count.load(Ordering::Relaxed) < 80 << 20 && to.write_all(&[0; 1 << 16]).is_ok() {
+            count.fetch_add(1 << 16, Ordering::Relaxed);
+        }
+    });
+    // Until nothing moves for a second.
+    let mut before = usize::MAX;
+    while before != sent.load(Ordering::Relaxed) {
+        before = sent.load(Ordering::Relaxed);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    let ended = ssh.try_wait().unwrap();
+    git("-KILL");
+    let _ = ssh.kill();
+    let _ = ssh.wait();
+    sender.join().unwrap();
+    assert_eq!(ended, None, "the connection was closed after {before} bytes");
+    assert!(before < 16 << 20, "{before} bytes were taken from a sender nobody reads");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_above_the_limit_is_told_why() {
+    let h = TestHarness::start_with(ServerConfig { max_push_bytes: 8 << 20, ..ServerConfig::default() }).await;
+    let work = TempDir::new().unwrap();
+    let (local, key) = repo_with_a_large_commit(&h, work.path(), 80 << 20).await;
+    let push = git_in(&local, &["push", &h.ssh_url("default", "demo"), "large"], Some(&key));
+    let said = String::from_utf8_lossy(&push.stderr);
+    assert!(!push.status.success() && said.contains("pack exceeds maximum allowed size"), "{said}");
+}
+
+/// The limit of channels is one of open channels, not of all that a long connection ever had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_ssh_connection_serves_more_commands_than_it_may_have_channels() {
+    let h = TestHarness::start().await;
+    let work = TempDir::new().unwrap();
+    let (_, key) = repo_with_a_large_commit(&h, work.path(), 8).await;
+    let port = h.server.ssh_addr.port().to_string();
+    let socket = work.path().join("m");
+    let ssh = |args: &[&str]| {
+        let mut cmd = Command::new("ssh");
+        cmd.args(["-F", "none", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes"])
+            .arg("-i")
+            .arg(&key)
+            .arg("-S")
+            .arg(&socket)
+            .args(["-p", &port])
+            .args(args)
+            .stdin(std::process::Stdio::null());
+        cmd
+    };
+    let mut master = ssh(&["-M", "-N", "git@127.0.0.1"]).stderr(std::process::Stdio::null()).spawn().unwrap();
+    for _ in 0..100 {
+        if socket.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(socket.exists(), "no connection to share");
+    let mut refused = None;
+    for n in 1..=70 {
+        // Without the shared connection this fails: it must not open one of its own.
+        let out = ssh(&["-o", "ControlMaster=no", "-o", "ProxyCommand=false", "git@127.0.0.1", "git-upload-pack 'default/demo'"]).output().unwrap();
+        if !String::from_utf8_lossy(&out.stdout).contains("refs/heads/main") {
+            refused = Some((n, String::from_utf8_lossy(&out.stderr).to_string()));
+            break;
+        }
+    }
+    let _ = master.kill();
+    let _ = master.wait();
+    assert_eq!(refused, None);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
