@@ -932,6 +932,15 @@ async fn the_builds_of_a_commit_are_found_however_many_came_after() {
     let (code, out, err) = job_sg(&site, &["list", "--commit", "0000000000"]);
     assert_eq!((code, out.trim()), (0, ""), "{err}");
 
+    // A server of before knows neither `commit` nor much else here: it gives the newest builds. That is said.
+    let newest = site.call(Method::GET, "/repos/default/app/jobs?limit=1", json!({})).await.to_string();
+    let answer = format!("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{newest}", newest.len());
+    let (url, served) = scripted(vec![Box::leak(answer.into_boxed_str())]);
+    let out = Command::new(common::sg_program()).args(["--url", &url, "--token", "t", "-R", "default/app", "job", "log", "--commit", short]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.code() == Some(4) && err.contains("older than this sg") && err.contains("no build of commit"), "{out:?}");
+    assert!(!served.join().unwrap()[0].contains("limit=1"));
+
     for wrong in [&["list", "--commit", &commit[..7]][..], &["log", "--commit", "not-a-commit"], &["log"], &["log", "1", "--commit", short]] {
         let (code, out, err) = job_sg(&site, wrong);
         assert_eq!((code, out.as_str()), (2, ""), "{wrong:?} {err}");

@@ -496,6 +496,9 @@ async fn jobs_of(client: &Client, (org, name): (&str, &str), mut query: Vec<Stri
     let mut jobs: Vec<Job> =
         client.send(Method::GET, &format!("/api/v1/repos/{org}/{name}/jobs?{}", query.join("&")), None::<&()>).await?;
     // A server which does not know the question gives all: none of another commit is ever shown for this one.
+    if commit.is_some_and(|c| jobs.iter().any(|job| !job.head_oid.starts_with(c))) {
+        eprintln!("the server is older than this sg and does not look for a commit: only its newest {} builds were looked at", jobs.len());
+    }
     jobs.retain(|job| commit.is_none_or(|c| job.head_oid.starts_with(c)));
     Ok(jobs)
 }
@@ -2042,7 +2045,7 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                         (Some(id), _) => id,
                         (None, commit) => {
                             let commit = commit.unwrap_or_default();
-                            let jobs = jobs_of(&client, (&org, &name), vec!["limit=1".into()], Some(&commit)).await?;
+                            let jobs = jobs_of(&client, (&org, &name), Vec::new(), Some(&commit)).await?;
                             let none = || CliErr { exit_code: 4, ..CliErr::generic(format!("no build of commit {commit}")) };
                             jobs.first().ok_or_else(none)?.id
                         }
