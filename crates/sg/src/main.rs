@@ -490,6 +490,39 @@ fn commit_start(text: &str) -> Result<String, String> {
     right.then(|| text.to_ascii_lowercase()).ok_or_else(|| "a commit is named by at least 8 of its characters".into())
 }
 
+/// A log as a terminal may be given it: the sequences which colour or name are taken out, and the `\r` of a `\r\n`
+/// line end; any other control character is shown as one which cannot be.
+fn printable(log: &str) -> String {
+    let mut out = String::with_capacity(log.len());
+    let mut rest = log;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        if c == '\u{1b}' {
+            if let Some(next) = after_sequence(after) {
+                rest = next;
+                continue;
+            }
+        }
+        if !(c == '\r' && after.starts_with('\n')) {
+            out.push(if c.is_control() && c != '\n' && c != '\t' { '\u{fffd}' } else { c });
+        }
+        rest = after;
+    }
+    out
+}
+
+/// What follows the sequence which an escape character began, if the text after it makes a whole one.
+fn after_sequence(text: &str) -> Option<&str> {
+    if let Some(body) = text.strip_prefix('[') {
+        let end = body.trim_start_matches(|c| matches!(c, '0'..='?')).trim_start_matches(|c| matches!(c, ' '..='/'));
+        return end.strip_prefix(|c| matches!(c, '@'..='~'));
+    }
+    // A title or a link ends on its own line, or it is not one: nothing after an unended one is hidden.
+    let body = text.strip_prefix(']')?;
+    let end = body.find(['\u{7}', '\u{1b}', '\n'])?;
+    body[end..].strip_prefix('\u{7}').or_else(|| body[end..].strip_prefix("\u{1b}\\"))
+}
+
 /// The builds of a repository, newest first, of one commit if it is named.
 async fn jobs_of(client: &Client, (org, name): (&str, &str), mut query: Vec<String>, commit: Option<&str>) -> Result<Vec<Job>, CliErr> {
     query.extend(commit.map(|c| format!("commit={c}")));
@@ -2059,7 +2092,7 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                         Err(e) => return Err(e),
                     };
                     print_output(cli.json, &serde_json::json!({"job": id, "log": log}), || match &log {
-                        Some(log) => log.strip_suffix('\n').unwrap_or(log).replace(|c: char| c.is_control() && !"\n\t".contains(c), "\u{fffd}"),
+                        Some(log) => printable(log.strip_suffix('\n').unwrap_or(log)),
                         None => format!("job #{id} has no log yet"),
                     });
                 }

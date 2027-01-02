@@ -888,12 +888,14 @@ async fn job_log_gives_what_the_runner_sent_and_says_when_there_is_none() {
     let (code, out, err) = job_sg(&site, &["log", id]);
     assert_eq!((code, out.as_str()), (0, format!("job #{id} has no log yet\n").as_str()), "{err}");
 
-    build(&site, "first\n\tsecond \u{1b}]0;title\u{7}\nlast").await;
+    // Colours, titles and the line ends of Windows are no part of what is said; what only looks like them is marked.
+    let sent = "first\r\n\tsecond \u{1b}]0;title\u{7}\u{1b}[1;31mred\u{1b}[0m \u{1b}]8;;x\u{1b}\\link\n\u{1b}]0;open\nbell\u{7} a\rb\nlast";
+    build(&site, sent).await;
     let (code, out, err) = job_sg(&site, &["log", id]);
     // The whole text, with nothing in it that a terminal would obey.
-    assert_eq!((code, out.as_str()), (0, "first\n\tsecond \u{fffd}]0;title\u{fffd}\nlast\n"), "{err}");
+    assert_eq!((code, out.as_str()), (0, "first\n\tsecond red link\n\u{fffd}]0;open\nbell\u{fffd} a\u{fffd}b\nlast\n"), "{err}");
     let json: Value = serde_json::from_str(&ok(site.sg(&site.token, &["--json", "-R", "default/app", "job", "log", id]))).unwrap();
-    assert_eq!(json["log"], "first\n\tsecond \u{1b}]0;title\u{7}\nlast", "{json}");
+    assert_eq!(json["log"], sent, "{json}");
 
     let (code, out, err) = job_sg(&site, &["log", "999"]);
     assert_eq!((code, out.as_str()), (4, ""), "{err}");
