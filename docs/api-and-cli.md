@@ -59,14 +59,14 @@ out (see [status](#status-what-is-stuck-and-who-has-to-act)).
 - `POST /api/v1/tokens/revoke` *(admin)* — `{ "id": 7 }` or `{ "name": "..." }`. The token is refused from the next request on. A job it had claimed gets no more heartbeats and no verdict from it, so the job goes back when its lease ends. SSH keys of the principal stay: `disable` ends both. A server restored from an older backup knows the token as valid again: withdraw it once more.
 - `POST /api/v1/repos` *(admin)*
 - `GET  /api/v1/repos/{org}/{repo}` *(read)*
-- `PATCH /api/v1/repos/{org}/{repo}/config` *(admin)* — replaces the whole configuration: what is left out goes back to its default. [All settings](operation.md#settings).
+- `PATCH /api/v1/repos/{org}/{repo}/config` *(admin)* — merges the sent fields into the existing configuration (RFC 7396): omitted fields stay as they are, `null` resets a field to its default. [All settings](operation.md#settings).
 - `PUT  /api/v1/repos/{org}/{repo}/members/{principal}` *(admin)*
 - `DELETE /api/v1/repos/{org}/{repo}/members/{principal}` *(admin)* — it has no role there from the next request and git command on, and its approvals do not count. Tokens and keys stay for other repositories.
 - `PUT  /api/v1/repos/{org}/{repo}/branch-owner` *(admin)* — `{ "branch": "...", "principal": "..." }`. A branch belongs to whoever pushed it first; only the owner and admins may push to it or delete it. This call gives it to somebody else. Tags, and branches that nobody pushed, are for admins only.
 - `POST /api/v1/backup` *(admin, or scope `backup`)* — the running server, all repositories and its host key as one tar archive, in the body of the answer (`sg backup`). The header `ETag` is a fingerprint of the tips of the default branches of all repositories as the archive has them, `servegit-tips` names them (`org/name=commit`, `-` for none). With `If-None-Match: <fingerprint>` the answer is `304` and no archive is made, if the tips are still these.
 
 ### Pull Requests, Stacks & Approvals
-- `POST /api/v1/repos/{org}/{repo}/pulls` *(write)* — accepts `title`, `body`, `head_branch`, `base_branch`, `merge_strategy` (`squash|merge|rebase`), optional `depends_on_pr`, `meta`.
+- `POST /api/v1/repos/{org}/{repo}/pulls` *(write)* — accepts `title`, `body`, `head_branch`, `base_branch`, `merge_strategy` (`squash|merge`), optional `depends_on_pr`, `meta`.
 - `GET  /api/v1/repos/{org}/{repo}/pulls?state=&head_branch=&base_branch=` *(read)*
 - `GET  /api/v1/repos/{org}/{repo}/pulls/{number}` *(read)* — includes on-demand `changed_files` (scoped to `V_tree..head` for stacked PRs).
 - `PATCH /api/v1/repos/{org}/{repo}/pulls/{number}` *(author or admin)* — `title`, `body`, `state`, `merge_strategy`, `meta`, `depends_on_pr` (a number, or `null` for none).

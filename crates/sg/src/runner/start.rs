@@ -15,10 +15,8 @@ use nix::unistd::{AccessFlags, Gid, User, access, geteuid, gethostname};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, chown};
-use std::os::unix::net::{SocketAddr, UnixListener};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, chown};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -71,6 +69,7 @@ struct Server {
     http: reqwest::blocking::Client,
     url: String,
     token: String,
+    _way: Option<std::sync::Arc<way::WaySocket>>,
 }
 
 impl Server {
@@ -154,16 +153,17 @@ pub fn start(cmd: RunnerCmd, repo: Option<String>) -> Result<(), CliErr> {
     listen_to_signals()?;
 
     let ssh = ssh_with_key(&folder, &ssh_key)?;
-    let (http, near) = match way::is_ssh(&server) {
+    let (http, near, way_sock) = match way::is_ssh(&server) {
         true => {
             let keys = way::Keys::Of { key: ssh_key, known: folder.join(KNOWN_HOSTS) };
-            (reqwest::blocking::Client::builder().no_proxy(), way::open(&server, keys, false)?)
+            let sock = way::open(&server, keys, false)?;
+            (reqwest::blocking::Client::builder().unix_socket(sock.path().to_path_buf()).no_proxy(), way::BASE_URL.to_string(), Some(sock))
         }
-        false => (reqwest::blocking::Client::builder(), server.trim_end_matches('/').to_string()),
+        false => (reqwest::blocking::Client::builder(), server.trim_end_matches('/').to_string(), None),
     };
     let http = http.build().map_err(|e| CliErr::generic(e.to_string()))?;
     let runner = Runner {
-        server: Server { http, url: near, token },
+        server: Server { http, url: near, token, _way: way_sock },
         keepers: Keepers { log: work.join("log"), user, folder: lock, build_user: held },
         git: git.trim_end_matches('/').into(),
         ssh,
@@ -441,13 +441,19 @@ impl Runner {
             Err(Stop::NoVerdict(_)) => fetch()?, // git answers again
             end => end?,
         }
-        // A change is compared with the base, which may be newer than what the commit stands on. Not there: the build sees that.
+        // A change is compared with the base, which may be newer than what the commit stands on.
+        // Try fetching the exact base commit first (handles non-default protected branches too), then fall back to HEAD.
         let base = format!("{}^{{commit}}", job.base_oid);
         let has = |base: &str| Command::new("git").arg("-C").arg(&bare).args(["cat-file", "-e", base]).envs(alone.clone()).stderr(std::process::Stdio::null()).status();
         if !has(&base)?.success() {
-            let argv = words(&[&"git", &"-C", &bare, &"fetch", &"-q", &"--no-tags", &"--", &url, &"+HEAD:refs/base"]);
-            let program = Program { argv, cwd: &self.work, env: self.with_key(alone.clone()), limit: GIT_LIMIT, as_build_user: false };
-            self.keepers.run(program, &mut alive)?;
+            for refspec in [job.base_oid.as_str(), "+HEAD:refs/base"] {
+                let argv = words(&[&"git", &"-C", &bare, &"fetch", &"-q", &"--no-tags", &"--", &url, &refspec]);
+                let program = Program { argv, cwd: &self.work, env: self.with_key(alone.clone()), limit: GIT_LIMIT, as_build_user: false };
+                self.keepers.run(program, &mut alive)?;
+                if has(&base)?.success() {
+                    break;
+                }
+            }
             if !has(&base)?.success() {
                 self.write(format!("the base {} is not on the default branch, the build goes on without it", job.base_oid))?;
             }
@@ -698,7 +704,7 @@ fn kept_folder(path: PathBuf, user: Option<&User>) -> Result<PathBuf, CliErr> {
 }
 
 /// The account of the build user and the lock on it, or the end of this program if it could reach one of the secrets.
-fn check_build_user(name: &str, secrets: &[&Path], work: &Path) -> Result<(User, UnixListener), CliErr> {
+fn check_build_user(name: &str, secrets: &[&Path], work: &Path) -> Result<(User, File), CliErr> {
     let no = |why: String| Err(CliErr::generic(why));
     let failed = |e: std::io::Error| CliErr::generic(format!("checking {name}: {e}"));
     if !geteuid().is_root() {
@@ -767,10 +773,18 @@ fn check_build_user(name: &str, secrets: &[&Path], work: &Path) -> Result<(User,
     if !may(AccessFlags::X_OK, work, &[])? {
         return no(format!("{name} cannot enter {}, choose another --work", work.display()));
     }
-    let lock = SocketAddr::from_abstract_name(format!("servegit-runner-build-user-{}", user.uid));
-    let Ok(lock) = lock.and_then(|at| UnixListener::bind_addr(&at)) else {
+    let lock_dir = Path::new("/run/servegit-runner");
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(lock_dir).map_err(failed)?;
+    std::fs::set_permissions(lock_dir, std::fs::Permissions::from_mode(0o700)).map_err(failed)?;
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock_dir.join(format!("build-user-{}.lock", user.uid)))
+        .map_err(failed)?;
+    if lock.try_lock().is_err() {
         return no(format!("{name} is the build user of another runner on this machine"));
-    };
+    }
     if !left_behind(Some(user.uid)).is_empty() {
         return no(format!("{name} has running processes; a build user is for builds only, each of its processes gets killed"));
     }

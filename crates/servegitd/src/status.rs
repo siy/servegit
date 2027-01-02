@@ -178,8 +178,8 @@ fn stage_of(meta: Value) -> String {
     job_meta.as_ref().and_then(Place::stage_name).unwrap_or("?").to_string()
 }
 
-/// The builders which serve this repository, as `sg server list` knows them: whoever has a valid key that does nothing but
-/// build. Adds to `needs` those which have not asked for anything for longer than a lease.
+/// The builders which serve this repository, as `sg server list` and `tokens::builders_for` know them:
+/// whoever has a valid key carrying `ci:worker`. Adds to `needs` those which have not asked for anything for longer than a lease.
 fn builders(conn: &Connection, repo: &Repo, now: i64, needs: &mut Vec<Need>) -> AppResult<Vec<BuilderStatus>> {
     let mut stmt = conn.prepare(
         "SELECT p.name, MAX(t.last_used_at), MIN(t.created_at), p.paused_at IS NOT NULL
@@ -187,7 +187,8 @@ fn builders(conn: &Connection, repo: &Repo, now: i64, needs: &mut Vec<Need>) -> 
          JOIN principals p ON p.id = t.principal_id
          LEFT JOIN repo_memberships m ON m.principal_id = p.id AND m.repo_id = ?1
          WHERE t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?2) AND p.disabled_at IS NULL
-           AND t.scopes_json = '[\"ci:worker\"]' AND (p.is_admin = 1 OR m.role IN ('ci_worker', 'admin'))
+           AND EXISTS (SELECT 1 FROM json_each(t.scopes_json) WHERE value = 'ci:worker')
+           AND (p.is_admin = 1 OR m.role IN ('ci_worker', 'admin'))
          GROUP BY p.id ORDER BY p.name",
     )?;
     let found: Vec<(String, Option<i64>, i64, bool)> =

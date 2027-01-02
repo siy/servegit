@@ -525,16 +525,36 @@ fn after_sequence(text: &str) -> Option<&str> {
 
 /// The builds of a repository, newest first, of one commit if it is named. With them, what of the answer is not to be
 /// relied on.
-async fn jobs_of(client: &Client, (org, name): (&str, &str), mut query: Vec<String>, commit: Option<&str>) -> Result<(Vec<Job>, Option<String>), CliErr> {
-    query.extend(commit.map(|c| format!("commit={c}")));
-    let mut jobs: Vec<Job> =
-        client.send(Method::GET, &format!("/api/v1/repos/{org}/{name}/jobs?{}", query.join("&")), None::<&()>).await?;
+async fn jobs_of(client: &Client, (org, name): (&str, &str), mut query: Vec<(&str, String)>, commit: Option<&str>) -> Result<(Vec<Job>, Option<String>), CliErr> {
+    if let Some(c) = commit {
+        query.push(("commit", c.to_string()));
+    }
+    let pairs: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let path = with_query(&format!("/api/v1/repos/{org}/{name}/jobs"), &pairs);
+    let mut jobs: Vec<Job> = client.send(Method::GET, &path, None::<&()>).await?;
     // A server which does not know the question gives all: none of another commit is ever shown for this one.
     let older = commit.is_some_and(|c| jobs.iter().any(|job| !job.head_oid.starts_with(c))).then(|| {
         format!("among the newest {} builds: the server is older than this sg and does not look for a commit", jobs.len())
     });
     jobs.retain(|job| commit.is_none_or(|c| job.head_oid.starts_with(c)));
     Ok((jobs, older))
+}
+
+fn with_query(path: &str, pairs: &[(&str, &str)]) -> String {
+    if pairs.is_empty() {
+        return path.to_string();
+    }
+    let mut url = reqwest::Url::parse(&format!("http://x{path}")).expect("valid API path");
+    {
+        let mut q = url.query_pairs_mut();
+        for (k, v) in pairs {
+            q.append_pair(k, v);
+        }
+    }
+    match url.query() {
+        Some(q) => format!("{path}?{q}"),
+        None => path.to_string(),
+    }
 }
 
 /// The words of a build, or of anybody, in one line and without control characters.
@@ -844,8 +864,10 @@ struct Client {
     http: reqwest::Client,
     /// The server as the user has named it: what others are told.
     address: String,
-    /// Where the requests go: the same, or the near end of the way through its SSH port.
+    /// Where the requests go: the same, or `way::BASE_URL` when talking over `way`.
     base_url: String,
+    /// Kept alive while talking to the server over its SSH port.
+    way: Option<std::sync::Arc<way::WaySocket>>,
     token: String,
     idem_key: Option<String>,
 }
@@ -910,6 +932,7 @@ impl Client {
             http: self.http.clone(),
             address: self.address.clone(),
             base_url: self.base_url.clone(),
+            way: self.way.clone(),
             token: self.token.clone(),
             idem_key: self.idem_key.as_ref().map(|k| format!("{k}:{what}")),
         }
@@ -1242,13 +1265,20 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
         .or(cfg.token)
         .ok_or_else(|| CliErr::usage("missing token (pass --token, SERVEGIT_TOKEN, or `sg auth login`)"))?;
 
-    let base_url = if way::is_ssh(&address) { way::open(&address, way::Keys::Own, true)? } else { address.clone() };
-    let http = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10));
-    let http = if way::is_ssh(&address) { http.no_proxy() } else { http };
+    let (base_url, way_sock) = if way::is_ssh(&address) {
+        (way::BASE_URL.to_string(), Some(way::open(&address, way::Keys::Own, true)?))
+    } else {
+        (address.clone(), None)
+    };
+    let mut http = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10));
+    if let Some(ref w) = way_sock {
+        http = http.unix_socket(w.path().to_path_buf()).no_proxy();
+    }
     let client = Client {
         http: http.build().map_err(|e| CliErr::generic(e.to_string()))?,
         address,
         base_url,
+        way: way_sock,
         token,
         idem_key: cli.idempotency_key,
     };
@@ -1498,7 +1528,8 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                         .or_else(detect_git_branch)
                         .ok_or_else(|| CliErr::usage("pass --head <branch>"))?;
                     let merge_strategy = MergeStrategy::parse(&strategy)
-                        .ok_or_else(|| CliErr::usage("strategy must be squash|merge|rebase"))?;
+                        .filter(|s| *s != MergeStrategy::Rebase)
+                        .ok_or_else(|| CliErr::usage("strategy must be squash|merge"))?;
                     let pr: PullRequest = client
                         .send(
                             Method::POST,
@@ -1519,10 +1550,11 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                     });
                 }
                 PrCmd::List { state } => {
-                    let mut path = format!("/api/v1/repos/{org}/{name}/pulls");
-                    if let Some(s) = state {
-                        path.push_str(&format!("?state={s}"));
+                    let mut pairs = Vec::new();
+                    if let Some(ref s) = state {
+                        pairs.push(("state", s.as_str()));
                     }
+                    let path = with_query(&format!("/api/v1/repos/{org}/{name}/pulls"), &pairs);
                     let prs: Vec<PullRequest> = client.send(Method::GET, &path, None::<&()>).await?;
                     print_output(cli.json, &prs, || {
                         prs.iter()
@@ -1673,13 +1705,14 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                             "PR #{number} has no server-restacked commit available"
                         )));
                     }
-                    if let Some(cur_branch) = detect_git_branch() {
-                        if cur_branch != pr.head_branch {
-                            return Err(CliErr::usage(format!(
-                                "current branch '{cur_branch}' does not match PR #{number} branch '{}'",
-                                pr.head_branch
-                            )));
-                        }
+                    let cur_branch = detect_git_branch().ok_or_else(|| {
+                        CliErr::usage("HEAD is detached; switch to the PR branch before `sg pr sync`")
+                    })?;
+                    if cur_branch != pr.head_branch {
+                        return Err(CliErr::usage(format!(
+                            "current branch '{cur_branch}' does not match PR #{number} branch '{}'",
+                            pr.head_branch
+                        )));
                     }
                     let status_out = Command::new("git")
                         .args(["status", "--porcelain"])
@@ -1689,6 +1722,21 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                         return Err(CliErr::usage(
                             "working tree has uncommitted changes; commit or stash before `sg pr sync`",
                         ));
+                    }
+                    let head_out = Command::new("git")
+                        .args(["rev-parse", "HEAD"])
+                        .output()
+                        .map_err(|e| CliErr::generic(format!("git rev-parse HEAD failed: {e}")))?;
+                    if !head_out.status.success() {
+                        return Err(CliErr::generic("git rev-parse HEAD failed"));
+                    }
+                    let local_head = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+                    if local_head != pr.head_oid && pr.restacked_oid.as_deref() != Some(local_head.as_str()) {
+                        return Err(CliErr::usage(format!(
+                            "local HEAD ({}) does not match PR #{number} head ({}); push or reset before `sg pr sync`",
+                            short_oid(&local_head),
+                            short_oid(&pr.head_oid)
+                        )));
                     }
 
                     let refspec = format!("refs/pull/{number}/restacked");
@@ -1764,10 +1812,11 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
             cmd: QueueCmd::Status { branch },
         } => {
             let (org, name) = resolve_repo(cli.repo.as_deref())?;
-            let mut path = format!("/api/v1/repos/{org}/{name}/queue");
-            if let Some(b) = branch {
-                path.push_str(&format!("?branch={b}"));
+            let mut pairs = Vec::new();
+            if let Some(ref b) = branch {
+                pairs.push(("branch", b.as_str()));
             }
+            let path = with_query(&format!("/api/v1/repos/{org}/{name}/queue"), &pairs);
             let st: QueueStatusResponse = client.send(Method::GET, &path, None::<&()>).await?;
             let mut text = format!(
                 "Queue {} paused={} active_batches={} entries={}",
@@ -1868,21 +1917,17 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
                     label,
                     unclaimed,
                 } => {
-                    let mut qs = Vec::new();
-                    if let Some(s) = state {
-                        qs.push(format!("state={s}"));
+                    let mut pairs: Vec<(&str, &str)> = Vec::new();
+                    if let Some(ref s) = state {
+                        pairs.push(("state", s.as_str()));
                     }
-                    if let Some(l) = label {
-                        qs.push(format!("label={l}"));
+                    if let Some(ref l) = label {
+                        pairs.push(("label", l.as_str()));
                     }
                     if unclaimed {
-                        qs.push("unclaimed=true".into());
+                        pairs.push(("unclaimed", "true"));
                     }
-                    let path = if qs.is_empty() {
-                        format!("/api/v1/repos/{org}/{name}/issues")
-                    } else {
-                        format!("/api/v1/repos/{org}/{name}/issues?{}", qs.join("&"))
-                    };
+                    let path = with_query(&format!("/api/v1/repos/{org}/{name}/issues"), &pairs);
                     let items: Vec<Issue> = client.send(Method::GET, &path, None::<&()>).await?;
                     print_output(cli.json, &items, || {
                         items
@@ -2035,12 +2080,12 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
             let (org, name) = resolve_repo(cli.repo.as_deref())?;
             match cmd {
                 JobCmd::List { kind, state, limit, commit } => {
-                    let mut qs = vec![format!("limit={limit}")];
+                    let mut qs = vec![("limit", limit.to_string())];
                     if let Some(k) = kind {
-                        qs.push(format!("kind={k}"));
+                        qs.push(("kind", k));
                     }
                     if let Some(s) = state {
-                        qs.push(format!("state={s}"));
+                        qs.push(("state", s));
                     }
                     let (jobs, older) = jobs_of(&client, (&org, &name), qs, commit.as_deref()).await?;
                     if let Some(older) = older {
@@ -2237,11 +2282,13 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
             if follow {
                 return watch::follow(&client, repo_param.unwrap_or_default(), since).await;
             }
-            let mut qs = format!("since={since}&limit={limit}");
-            if let Some(rp) = repo_param {
-                qs.push_str(&format!("&repo={rp}"));
+            let since_s = since.to_string();
+            let limit_s = limit.to_string();
+            let mut pairs = vec![("since", since_s.as_str()), ("limit", limit_s.as_str())];
+            if let Some(ref rp) = repo_param {
+                pairs.push(("repo", rp.as_str()));
             }
-            let path = format!("/api/v1/events?{qs}");
+            let path = with_query("/api/v1/events", &pairs);
             let events: Vec<Event> = client.send(Method::GET, &path, None::<&()>).await?;
             print_output(cli.json, &events, || {
                 events
@@ -2263,7 +2310,7 @@ async fn run(cli: Cli) -> Result<(), CliErr> {
 
 #[cfg(test)]
 mod tests {
-    use super::utc;
+    use super::{utc, with_query};
 
     #[test]
     fn a_time_is_the_right_day_at_the_edges_of_months_and_leap_years() {
@@ -2279,5 +2326,17 @@ mod tests {
         ] {
             assert_eq!(utc(seconds * 1000), text);
         }
+    }
+
+    #[test]
+    fn with_query_percent_encodes_special_characters() {
+        assert_eq!(with_query("/api/v1/events", &[]), "/api/v1/events");
+        assert_eq!(
+            with_query(
+                "/api/v1/repos/o/r/pulls",
+                &[("head_branch", "feat/c++#1&x=y"), ("state", "open")],
+            ),
+            "/api/v1/repos/o/r/pulls?head_branch=feat%2Fc%2B%2B%231%26x%3Dy&state=open"
+        );
     }
 }

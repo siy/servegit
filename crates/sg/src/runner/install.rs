@@ -549,8 +549,9 @@ fn ask_server(settings: &Settings) -> Result<(), CliErr> {
     };
     let token = std::fs::read_to_string(folder.join("token")).map_err(|e| at("token", e))?;
     let keys = way::Keys::Of { key: folder.join("key"), known: folder.join(KNOWN_HOSTS) };
-    let near = if way::is_ssh(server) { way::open(server, keys, false)? } else { server.clone() };
-    match who_am_i(&near)?.bearer_auth(token.trim()).send() {
+    let way_sock = if way::is_ssh(server) { Some(way::open(server, keys, false)?) } else { None };
+    let near = if way_sock.is_some() { way::BASE_URL } else { server.as_str() };
+    match who_am_i(near, way_sock.as_deref().map(way::WaySocket::path))?.bearer_auth(token.trim()).send() {
         Ok(answer) if answer.status().is_success() => {}
         Ok(answer) => return no("the server refuses their token", format!("{server} says {}. sg server retire first, then add", answer.status())),
         Err(e) => return no("the server does not answer", reason(&e)),
@@ -572,7 +573,7 @@ fn ask_server(settings: &Settings) -> Result<(), CliErr> {
 pub fn reach(server: &str, git: &str) -> Result<(), CliErr> {
     let no = |address: &str, why: String| Err(CliErr::generic(format!("{address}: {why}")));
     // Through its SSH port nobody gets to the server without a key: then that port is all there is to ask for.
-    match who_am_i(if way::is_ssh(server) { "http://127.0.0.1" } else { server })?.send() {
+    match who_am_i(if way::is_ssh(server) { "http://127.0.0.1" } else { server }, None)?.send() {
         _ if way::is_ssh(server) => {}
         Ok(answer) if answer.status() == reqwest::StatusCode::UNAUTHORIZED => {}
         Ok(answer) => return no(server, format!("something else answers there, with {}", answer.status())),
@@ -597,8 +598,12 @@ pub fn reach(server: &str, git: &str) -> Result<(), CliErr> {
     no(git, why)
 }
 
-fn who_am_i(server: &str) -> Result<reqwest::blocking::RequestBuilder, CliErr> {
-    let http = reqwest::blocking::Client::builder().timeout(ANSWER).build().map_err(|e| CliErr::generic(e.to_string()))?;
+fn who_am_i(server: &str, unix: Option<&Path>) -> Result<reqwest::blocking::RequestBuilder, CliErr> {
+    let mut http = reqwest::blocking::Client::builder().timeout(ANSWER);
+    if let Some(socket) = unix {
+        http = http.unix_socket(socket.to_path_buf()).no_proxy();
+    }
+    let http = http.build().map_err(|e| CliErr::generic(e.to_string()))?;
     Ok(http.get(format!("{}/api/v1/principals/me", server.trim_end_matches('/'))))
 }
 

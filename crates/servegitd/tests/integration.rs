@@ -3378,3 +3378,93 @@ async fn a_kept_approval_does_not_fill_the_number_of_another_rule() {
     assert_eq!(status.valid_approvers, vec!["cto"]);
     assert_eq!((status.missing_rules[0].path_glob.as_str(), status.missing_rules[0].have), ("**", 0), "{status:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn patch_repo_config_merges_fields_and_rebase_strategy_is_rejected() {
+    let h = TestHarness::start().await;
+    let mut config = two_rules(&[]);
+    config.queue.max_batch_size = 4;
+    config.queue.paused = true;
+    let [a] = h.demo(config, ["a"]).await;
+
+    // Partial PATCH updates only queue.paused while preserving approval_rules and queue.max_batch_size.
+    let (status, body) = h
+        .call(
+            "PATCH",
+            "repos/default/demo/config",
+            &h.admin_token,
+            serde_json::json!({ "queue": { "paused": false } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let updated: Repo = serde_json::from_value(body).unwrap();
+    assert!(!updated.config.queue.paused);
+    assert_eq!(updated.config.queue.max_batch_size, 4);
+    assert_eq!(updated.config.approval_rules.len(), 2);
+
+    // Setting a field to null resets that field to its default while keeping everything else.
+    let (status, body) = h
+        .call(
+            "PATCH",
+            "repos/default/demo/config",
+            &h.admin_token,
+            serde_json::json!({ "queue": { "max_batch_size": null } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let reset: Repo = serde_json::from_value(body).unwrap();
+    assert_eq!(reset.config.queue.max_batch_size, QueueConfig::default().max_batch_size);
+    assert_eq!(reset.config.approval_rules.len(), 2);
+
+    // MergeStrategy::Rebase is rejected on create and update.
+    assert!(a.git(&["checkout", "-q", "-b", "feat"]));
+    a.edit("feat", "a.txt", "hello\n");
+    let (status, _) = h
+        .call(
+            "POST",
+            "repos/default/demo/pulls",
+            &a.token,
+            serde_json::json!({
+                "title": "rebase pr",
+                "head_branch": "feat",
+                "merge_strategy": "rebase"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let pr = h.open_pr(&a, "feat").await;
+    let (status, _) = h
+        .call(
+            "PATCH",
+            &format!("repos/default/demo/pulls/{pr}"),
+            &a.token,
+            serde_json::json!({ "merge_strategy": "rebase" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Status recognizes a ci:worker token even when it also holds additional scopes.
+    let _worker_tok = h
+        .create_principal_with_token(
+            "multi-scope-worker",
+            PrincipalKind::Service,
+            vec![TokenScope::CiWorker, TokenScope::RepoRead],
+        )
+        .await;
+    h.add_member("demo", "multi-scope-worker", RepoRole::CiWorker).await;
+    let resp = h
+        .http
+        .get(format!("{}/api/v1/repos/default/demo/status", h.base_url))
+        .bearer_auth(&h.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let repo_status: servegit_core::status::RepoStatus = resp.json().await.unwrap();
+    let builders = repo_status.builders.expect("admin sees builders");
+    assert!(
+        builders.iter().any(|b| b.name == "multi-scope-worker"),
+        "expected multi-scope-worker in builders: {builders:?}"
+    );
+}

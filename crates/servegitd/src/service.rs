@@ -106,11 +106,11 @@ impl AppState {
     pub fn authenticate_token(&self, raw_token: &str) -> AppResult<AuthContext> {
         let hash = sha256_hex(raw_token.as_bytes());
         let now = now_ms();
-        self.db.with_conn(|conn| {
+        let (auth, note_token_id) = self.db.with_conn(|conn| {
             let row = conn
                 .query_row(
                     "SELECT p.id, p.name, p.kind, p.is_admin, p.created_at,
-                            t.scopes_json, t.expires_at, t.revoked_at, t.id, t.kinds_json, p.disabled_at
+                            t.scopes_json, t.expires_at, t.revoked_at, t.id, t.kinds_json, p.disabled_at, t.last_used_at
                      FROM api_tokens t
                      JOIN principals p ON p.id = t.principal_id
                      WHERE t.token_hash = ?1",
@@ -128,6 +128,7 @@ impl AppState {
                             r.get::<_, i64>(8)?,
                             r.get::<_, Option<String>>(9)?,
                             r.get::<_, Option<i64>>(10)?,
+                            r.get::<_, Option<i64>>(11)?,
                         ))
                     },
                 )
@@ -145,6 +146,7 @@ impl AppState {
                 token_id,
                 kinds_json,
                 disabled_at,
+                last_used_at,
             )) = row
             else {
                 return Err(AppError::unauthenticated("invalid bearer token"));
@@ -165,19 +167,26 @@ impl AppState {
             let kind = PrincipalKind::parse(&kind_s)
                 .ok_or_else(|| AppError::internal("corrupt principal kind"))?;
             let scopes: Vec<TokenScope> = serde_json::from_str(&scopes_json)?;
-            crate::tokens::note_use(conn, token_id, now)?;
-            Ok(AuthContext {
-                principal: Principal {
-                    id,
-                    name,
-                    kind,
-                    is_admin,
-                    created_at,
+            let needs_note = last_used_at.is_none_or(|t| t <= now - crate::tokens::USE_STEP_MS);
+            Ok((
+                AuthContext {
+                    principal: Principal {
+                        id,
+                        name,
+                        kind,
+                        is_admin,
+                        created_at,
+                    },
+                    scopes,
+                    kinds: crate::tokens::kinds_of(kinds_json)?,
                 },
-                scopes,
-                kinds: crate::tokens::kinds_of(kinds_json)?,
-            })
-        })
+                needs_note.then_some(token_id),
+            ))
+        })?;
+        if let Some(token_id) = note_token_id {
+            self.db.with_immediate_tx(|tx| crate::tokens::note_use(tx, token_id, now))?;
+        }
+        Ok(auth)
     }
 
     pub fn authenticate_ssh_key(&self, key_type: &str, key_blob: &str) -> AppResult<Option<Principal>> {
@@ -459,16 +468,41 @@ impl AppState {
         validate_repo_config(&config)?;
 
         let repo_path = self.repo_path(&org, &req.name);
-        if repo_path.exists() {
+        if repo_path.exists() || self.get_repo(&org, &req.name).is_ok() {
             return Err(AppError::conflict(format!(
-                "repository '{org}/{}' already exists on disk",
+                "repository '{org}/{}' already exists",
                 req.name
             )));
         }
 
+        // Initialize the bare repo into a sibling temp path first and move into place before
+        // inserting into SQLite so no concurrent reader/reconciler ever sees a half-initialized repo.
+        let parent_dir = repo_path
+            .parent()
+            .ok_or_else(|| AppError::internal("invalid repository path"))?;
+        std::fs::create_dir_all(parent_dir)?;
+        let tmp_path = parent_dir.join(format!(".{}.git.init.{}", req.name, random_hex(8)));
+        git::init_bare_repo(
+            &tmp_path,
+            &default_branch,
+            self.config.max_push_bytes,
+            self.config.git_timeout_secs,
+        )
+        .await?;
+        if let Err(e) = std::fs::rename(&tmp_path, &repo_path) {
+            let _ = std::fs::remove_dir_all(&tmp_path);
+            if repo_path.exists() {
+                return Err(AppError::conflict(format!(
+                    "repository '{org}/{}' already exists on disk",
+                    req.name
+                )));
+            }
+            return Err(e.into());
+        }
+
         let now = now_ms();
         let config_json = serde_json::to_string(&config)?;
-        let repo = self.db.with_immediate_tx(|tx| {
+        let db_res = self.db.with_immediate_tx(|tx| {
             tx.execute(
                 "INSERT OR IGNORE INTO orgs (slug, created_at) VALUES (?1, ?2)",
                 params![org, now],
@@ -509,25 +543,15 @@ impl AppState {
                 config: config.clone(),
                 created_at: now,
             })
-        })?;
+        });
 
-        if let Err(e) = git::init_bare_repo(
-            &repo_path,
-            &default_branch,
-            self.config.max_push_bytes,
-            self.config.git_timeout_secs,
-        )
-        .await
-        {
-            let _ = std::fs::remove_dir_all(&repo_path);
-            let _ = self.db.with_immediate_tx(|tx| {
-                tx.execute("DELETE FROM repos WHERE id = ?1", params![repo.id])?;
-                Ok(())
-            });
-            return Err(e);
+        match db_res {
+            Ok(repo) => Ok(repo),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&repo_path);
+                Err(e)
+            }
         }
-
-        Ok(repo)
     }
 
     pub fn get_repo(&self, org: &str, name: &str) -> AppResult<Repo> {
@@ -628,6 +652,47 @@ impl AppState {
         self.get_repo_by_id(repo.id)
     }
 
+    /// Merge a partial JSON object into the repository's current configuration (RFC 7396 merge patch),
+    /// preserving any omitted fields while still accepting a full `RepoConfig`.
+    pub fn patch_repo_config(
+        &self,
+        actor_id: i64,
+        repo: &Repo,
+        patch: Value,
+    ) -> AppResult<Repo> {
+        if !patch.is_object() {
+            return Err(AppError::invalid("config patch must be a JSON object"));
+        }
+        self.db.with_immediate_tx(|tx| {
+            let current_json: String = tx.query_row(
+                "SELECT config_json FROM repos WHERE id = ?1",
+                params![repo.id],
+                |r| r.get(0),
+            )?;
+            let current: RepoConfig = serde_json::from_str(&current_json)?;
+            let mut merged = serde_json::to_value(&current)?;
+            merge_json_patch(&mut merged, patch);
+            let config: RepoConfig = serde_json::from_value(merged)
+                .map_err(|e| AppError::invalid(format!("invalid repo config: {e}")))?;
+            validate_repo_config(&config)?;
+            let config_json = serde_json::to_string(&config)?;
+            tx.execute(
+                "UPDATE repos SET config_json = ?1 WHERE id = ?2",
+                params![config_json, repo.id],
+            )?;
+            insert_audit_tx(
+                tx,
+                Some(actor_id),
+                "repo.config_update",
+                "repo",
+                &format!("{}/{}", repo.org, repo.name),
+                &serde_json::to_value(&config)?,
+            )?;
+            Ok(())
+        })?;
+        self.get_repo_by_id(repo.id)
+    }
+
     pub fn set_repo_member(
         &self,
         actor_id: i64,
@@ -688,6 +753,11 @@ impl AppState {
         validate_branch_name(&base_branch).map_err(AppError::invalid)?;
         if req.head_branch == base_branch {
             return Err(AppError::invalid("head_branch and base_branch must differ"));
+        }
+        if req.merge_strategy == MergeStrategy::Rebase {
+            return Err(AppError::invalid(
+                "merge_strategy 'rebase' is not supported; use 'squash' or 'merge'",
+            ));
         }
 
         let _guard = self.coordinator.lock_repo(repo.id).await;
@@ -896,6 +966,12 @@ impl AppState {
         if existing.author != actor.name && !role.is_admin() {
             return Err(AppError::forbidden(
                 "only the PR author or a repo admin may update this PR",
+            ));
+        }
+
+        if req.merge_strategy == Some(MergeStrategy::Rebase) {
+            return Err(AppError::invalid(
+                "merge_strategy 'rebase' is not supported; use 'squash' or 'merge'",
             ));
         }
 
@@ -2417,36 +2493,7 @@ impl AppState {
     }
 
     fn list_all_repos(&self) -> AppResult<Vec<Repo>> {
-        self.db.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT r.id, o.slug, r.name, r.default_branch, r.config_json, r.created_at
-                 FROM repos r JOIN orgs o ON o.id = r.org_id",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)?,
-                ))
-            })?;
-            let mut out = Vec::new();
-            for row in rows {
-                let (id, org, name, default_branch, config_json, created_at) = row?;
-                let config: RepoConfig = serde_json::from_str(&config_json)?;
-                out.push(Repo {
-                    id,
-                    org,
-                    name,
-                    default_branch,
-                    config,
-                    created_at,
-                });
-            }
-            Ok(out)
-        })
+        self.list_all_repos_public()
     }
 
     pub fn expire_job_leases(&self) -> AppResult<usize> {
@@ -2638,19 +2685,10 @@ impl AppState {
     ) {
         let _ = self.db.with_immediate_tx(|tx| {
             if status_code >= 500 {
-                // Keep in_progress row if a pending ref_ops still references this key so reconciler can finalize it.
-                let needle = format!("\"key\":\"{key}\"");
-                let has_pending_op: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM ref_ops WHERE state = 'pending' AND instr(domain_payload_json, ?1) > 0",
-                    params![needle],
-                    |r| r.get(0),
+                tx.execute(
+                    "DELETE FROM idempotency_keys WHERE principal_id = ?1 AND key = ?2 AND state = 'in_progress'",
+                    params![principal_id, key],
                 )?;
-                if has_pending_op == 0 {
-                    tx.execute(
-                        "DELETE FROM idempotency_keys WHERE principal_id = ?1 AND key = ?2 AND state = 'in_progress'",
-                        params![principal_id, key],
-                    )?;
-                }
             } else {
                 tx.execute(
                     "UPDATE idempotency_keys
@@ -2755,6 +2793,21 @@ impl AppState {
 pub enum IdempotencyCheck {
     Proceed,
     Replay { status_code: u16, response_body: String },
+}
+
+fn merge_json_patch(target: &mut Value, patch: Value) {
+    match (target, patch) {
+        (Value::Object(dst), Value::Object(src)) => {
+            for (k, v) in src {
+                if v.is_null() {
+                    dst.remove(&k);
+                } else {
+                    merge_json_patch(dst.entry(k).or_insert(Value::Null), v);
+                }
+            }
+        }
+        (slot, val) => *slot = val,
+    }
 }
 
 /// A title becomes the first line of a commit.

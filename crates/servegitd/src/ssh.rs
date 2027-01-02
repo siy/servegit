@@ -18,12 +18,17 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 
 const SSH_GIT_TIMEOUT_SECS: u64 = 600;
+const SSH_API_IDLE_TIMEOUT_SECS: u64 = 600;
+const MAX_CHANNELS_PER_SESSION: usize = 64;
+const MAX_CHANNEL_QUEUE_CHUNKS: usize = 2048;
+const MAX_CHANNEL_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 /// In the place of a command of git: this channel is a connection to the API. Who asks there, its token says as always.
 const API_COMMAND: &[u8] = b"servegit-api";
 
@@ -87,7 +92,8 @@ impl Server for SshServer {
 }
 
 struct ActiveChannel {
-    stdin_tx: mpsc::UnboundedSender<Vec<u8>>,
+    stdin_tx: Option<mpsc::Sender<Vec<u8>>>,
+    queued_bytes: Arc<AtomicUsize>,
     cancel_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -218,7 +224,7 @@ impl Handler for SshSessionHandler {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         // An unanswered request is refused when `reply` is dropped.
-        if self.key.is_some() {
+        if self.key.is_some() && self.channels.len() < MAX_CHANNELS_PER_SESSION {
             reply.accept().await;
         }
         Ok(())
@@ -247,11 +253,31 @@ impl Handler for SshSessionHandler {
         &mut self,
         channel: ChannelId,
         data: &[u8],
-        _session: &mut Session,
+        session: &mut Session,
     ) -> Result<(), Self::Error> {
-        // Non-blocking send prevents full-duplex deadlock on the russh session loop.
-        if let Some(ch) = self.channels.get(&channel) {
-            let _ = ch.stdin_tx.send(data.to_vec());
+        // Non-blocking bounded send prevents full-duplex deadlock on the russh session loop while capping RAM.
+        let overflowed = if let Some(ch) = self.channels.get(&channel) {
+            if let Some(tx) = &ch.stdin_tx {
+                let prev = ch.queued_bytes.fetch_add(data.len(), Ordering::Relaxed);
+                if prev.saturating_add(data.len()) > MAX_CHANNEL_QUEUE_BYTES || tx.try_send(data.to_vec()).is_err() {
+                    ch.queued_bytes.fetch_sub(data.len(), Ordering::Relaxed);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if overflowed {
+            if let Some(mut ch) = self.channels.remove(&channel) {
+                if let Some(cancel) = ch.cancel_tx.take() {
+                    let _ = cancel.send(());
+                }
+            }
+            let _ = session.close(channel);
         }
         Ok(())
     }
@@ -262,10 +288,8 @@ impl Handler for SshSessionHandler {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         // Drop stdin sender so child git process sees EOF, while keeping cancel_tx alive until close.
-        if let Some(mut ch) = self.channels.remove(&channel) {
-            let (dead_tx, _) = mpsc::unbounded_channel();
-            drop(std::mem::replace(&mut ch.stdin_tx, dead_tx));
-            self.channels.insert(channel, ch);
+        if let Some(ch) = self.channels.get_mut(&channel) {
+            ch.stdin_tx = None;
         }
         Ok(())
     }
@@ -290,7 +314,7 @@ impl Handler for SshSessionHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if self.key.is_none() || self.channels.contains_key(&channel) {
+        if self.key.is_none() || self.channels.contains_key(&channel) || self.channels.len() >= MAX_CHANNELS_PER_SESSION {
             let _ = session.channel_failure(channel);
             return Ok(());
         }
@@ -398,6 +422,8 @@ impl Handler for SshSessionHandler {
                     "uploadpack.allowRefInWant=true",
                     "-c",
                     "uploadpack.allowTipSHA1InWant=true",
+                    "-c",
+                    "uploadpack.allowReachableSHA1InWant=true",
                 ]);
             } else {
                 cmd.args([
@@ -428,12 +454,14 @@ impl Handler for SshSessionHandler {
 
         let _ = session.channel_success(channel);
 
-        let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(MAX_CHANNEL_QUEUE_CHUNKS);
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
         self.channels.insert(
             channel,
             ActiveChannel {
-                stdin_tx,
+                stdin_tx: Some(stdin_tx),
+                queued_bytes: queued_bytes.clone(),
                 cancel_tx: Some(cancel_tx),
             },
         );
@@ -448,6 +476,7 @@ impl Handler for SshSessionHandler {
             let stdin_task = tokio::spawn(async move {
                 if let Some(mut sin) = child_stdin.take() {
                     while let Some(chunk) = stdin_rx.recv().await {
+                        queued_bytes.fetch_sub(chunk.len(), Ordering::Relaxed);
                         if sin.write_all(&chunk).await.is_err() {
                             break;
                         }
@@ -559,13 +588,22 @@ impl SshSessionHandler {
             }
         };
         let _ = session.channel_success(channel);
-        let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(MAX_CHANNEL_QUEUE_CHUNKS);
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
-        self.channels.insert(channel, ActiveChannel { stdin_tx, cancel_tx: Some(cancel_tx) });
+        self.channels.insert(
+            channel,
+            ActiveChannel {
+                stdin_tx: Some(stdin_tx),
+                queued_bytes: queued_bytes.clone(),
+                cancel_tx: Some(cancel_tx),
+            },
+        );
         let handle = session.handle();
         tokio::spawn(async move {
             let asks = tokio::spawn(async move {
                 while let Some(chunk) = stdin_rx.recv().await {
+                    queued_bytes.fetch_sub(chunk.len(), Ordering::Relaxed);
                     if to.write_all(&chunk).await.is_err() {
                         break;
                     }
@@ -577,6 +615,7 @@ impl SshSessionHandler {
                 let read = tokio::select! {
                     read = from.read(&mut buf) => read,
                     _ = &mut cancel_rx => break,
+                    _ = tokio::time::sleep(Duration::from_secs(SSH_API_IDLE_TIMEOUT_SECS)) => break,
                 };
                 match read {
                     Ok(n) if n > 0 && handle.data(channel, buf[..n].to_vec()).await.is_ok() => {}

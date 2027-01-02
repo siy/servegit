@@ -55,14 +55,23 @@ enum Next {
 
 impl Tail {
     fn new(client: &Client, repo: String) -> Result<Tail, CliErr> {
-        let http = reqwest::Client::builder()
+        let mut http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(SILENCE);
-        let http = if crate::way::is_ssh(&client.address) { http.no_proxy() } else { http };
+        if let Some(ref w) = client.way {
+            http = http.unix_socket(w.path().to_path_buf()).no_proxy();
+        }
         let http = http
             .build()
             .map_err(|e| CliErr::generic(e.to_string()))?;
-        let client = Client { http, address: client.address.clone(), base_url: client.base_url.clone(), token: client.token.clone(), idem_key: None };
+        let client = Client {
+            http,
+            address: client.address.clone(),
+            base_url: client.base_url.clone(),
+            way: client.way.clone(),
+            token: client.token.clone(),
+            idem_key: None,
+        };
         Ok(Tail { client, repo, seq: 0, time: None, stream: None, buf: Vec::new(), heard: Instant::now(), told: false })
     }
 
@@ -484,7 +493,7 @@ mod tests {
                 open.push(stream);
             }
         });
-        Client { http: reqwest::Client::new(), address: base_url.clone(), base_url, token: "t".into(), idem_key: None }
+        Client { http: reqwest::Client::new(), address: base_url.clone(), base_url, way: None, token: "t".into(), idem_key: None }
     }
 
     async fn wait_ends_with(answers: &[(&str, &str)]) -> String {
@@ -506,7 +515,7 @@ mod tests {
     #[tokio::test]
     async fn a_fault_has_another_exit_code_than_the_end_of_a_pull_request() {
         let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
-        let nobody = Client { http: reqwest::Client::new(), address: String::new(), base_url: format!("http://{gone}"), token: "t".into(), idem_key: None };
+        let nobody = Client { http: reqwest::Client::new(), address: String::new(), base_url: format!("http://{gone}"), way: None, token: "t".into(), idem_key: None };
         let strange = server(&[("200 OK", "<p>log in</p>")]).await;
         let repo = || ("o".to_string(), "r".to_string());
         for client in [&nobody, &strange] {

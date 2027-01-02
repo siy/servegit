@@ -169,26 +169,43 @@ async fn backup(State(state): State<AppState>, headers: HeaderMap) -> AppResult<
     }
     let snapshot = crate::backup::snapshot(&state).await?;
     let told = of_tips(&snapshot.tips);
-    let mut tar = snapshot.tar().stdout(std::process::Stdio::piped()).spawn()?;
+    let mut tar = snapshot
+        .tar()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
     let mut archive = tar.stdout.take().expect("piped");
+    let mut tar_err = tar.stderr.take().expect("piped");
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = tar_err.read_to_end(&mut buf).await;
+        String::from_utf8_lossy(&buf).into_owned()
+    });
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
     tokio::spawn(async move {
         let _snapshot = snapshot;
         loop {
             let mut chunk = Vec::with_capacity(64 * 1024);
-            let read = archive.read_buf(&mut chunk).await;
-            let end = match read {
-                Ok(0) => match tar.wait().await {
-                    Ok(status) if crate::backup::tar_succeeded(status) => return,
-                    Ok(status) => Err(std::io::Error::other(format!("tar failed: {status}"))),
-                    Err(e) => Err(e),
-                },
-                Ok(_) => Ok(Bytes::from(chunk)),
-                Err(e) => Err(e),
-            };
-            let failed = end.is_err();
-            if tx.send(end).await.is_err() || failed {
-                return;
+            match archive.read_buf(&mut chunk).await {
+                Ok(0) => {
+                    let stderr = err_task.await.unwrap_or_default();
+                    let err = match tar.wait().await {
+                        Ok(status) if crate::backup::tar_succeeded(status, &stderr) => return,
+                        Ok(status) => std::io::Error::other(format!("tar failed ({status}): {}", stderr.trim())),
+                        Err(e) => e,
+                    };
+                    let _ = tx.send(Err(err)).await;
+                    return;
+                }
+                Ok(_) => {
+                    if tx.send(Ok(Bytes::from(chunk))).await.is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
             }
         }
     });
@@ -543,12 +560,12 @@ async fn update_repo_config(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((org, repo_name)): Path<(String, String)>,
-    Json(cfg): Json<RepoConfig>,
+    Json(patch): Json<serde_json::Value>,
 ) -> AppResult<Json<Repo>> {
     let auth = extract_auth(&state, &headers)?;
     let repo = state.get_repo(&org, &repo_name)?;
     state.require_repo_access(&auth, repo.id, TokenScope::Admin, RepoRole::is_admin)?;
-    let updated = state.update_repo_config(auth.principal.id, &repo, cfg)?;
+    let updated = state.patch_repo_config(auth.principal.id, &repo, patch)?;
     state.wake_queue();
     Ok(Json(updated))
 }

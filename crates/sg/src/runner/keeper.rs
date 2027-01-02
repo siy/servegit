@@ -16,7 +16,7 @@ use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::Stdio;
@@ -206,7 +206,7 @@ pub struct Keepers {
     /// Held as long as the runner or a keeper of it lives: nobody else works in its folder,
     pub folder: File,
     /// and nobody else has its build user.
-    pub build_user: Option<UnixListener>,
+    pub build_user: Option<File>,
 }
 
 /// Asked twice a second while a program runs; an error ends the program.
@@ -235,7 +235,7 @@ impl Keepers {
         // Its output is nothing but the two locks: so they are held until it has cleared up, and no build gets them.
         keeper.stdin(OwnedFd::from(theirs)).stderr(self.folder.try_clone()?);
         keeper.stdout(match &self.build_user {
-            Some(lock) => Stdio::from(OwnedFd::from(lock.try_clone()?)),
+            Some(lock) => Stdio::from(lock.try_clone()?),
             None => Stdio::null(),
         });
         let deaf = signals();

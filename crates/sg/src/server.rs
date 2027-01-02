@@ -251,10 +251,14 @@ pub async fn list(client: &Client, repo: Result<(String, String), CliErr>) -> Re
     Ok(servers)
 }
 
-/// The valid tokens that are good for building and nothing else.
+/// The valid tokens that carry `ci:worker` (matches `tokens::builders_for` and `status::builders`).
 async fn builder_tokens(client: &Client) -> Result<Vec<ApiToken>, CliErr> {
     let mut tokens: Vec<ApiToken> = client.send(Method::GET, "/api/v1/tokens", None::<&()>).await?;
-    tokens.retain(|t| t.scopes == [TokenScope::CiWorker] && t.revoked_at.is_none() && t.principal_disabled_at.is_none());
+    tokens.retain(|t| {
+        t.scopes.contains(&TokenScope::CiWorker)
+            && t.revoked_at.is_none()
+            && t.principal_disabled_at.is_none()
+    });
     Ok(tokens)
 }
 

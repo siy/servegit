@@ -186,8 +186,8 @@ All of it holds at once, also for connections that are open. Nobody is deleted: 
 
 The server reads them at its start, from the file given with `--config` (TOML). The first four can also be set in the
 environment, which wins: `SERVEGIT_DATA_DIR`, `SERVEGIT_HTTP_ADDR`, `SERVEGIT_SSH_ADDR`, `SERVEGIT_DEFAULT_ORG`. The
-settings of a repository are in the database: `sg --json repo view` shows them, `PATCH .../config` replaces **all** of
-them and what it leaves out goes back to the default ([example](queue.md#approval)). They hold at once.
+settings of a repository are in the database: `sg --json repo view` shows them, and `PATCH .../config` merges only the
+fields you send into them (omitted fields stay, `null` resets to the default; [example](queue.md#approval)). They hold at once.
 
 | setting | default | what it does |
 |---|---|---|

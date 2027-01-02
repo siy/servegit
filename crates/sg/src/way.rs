@@ -8,15 +8,41 @@ use russh::client::{self, Handle};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
 use russh::keys::{PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate, load_secret_key};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
 
 /// What servegit takes for a request to reach its API, in the place of a command of git.
 const COMMAND: &str = "servegit-api";
 const PATIENCE: Duration = Duration::from_secs(15);
+/// Placeholder HTTP origin used with `reqwest::ClientBuilder::unix_socket`.
+pub const BASE_URL: &str = "http://servegit";
+
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+/// Local `0700` directory + `0600` Unix socket forwarding HTTP requests over one SSH connection.
+/// Removed when the last handle is dropped.
+pub struct WaySocket {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl WaySocket {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for WaySocket {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
 
 pub fn is_ssh(address: &str) -> bool {
     address.starts_with("ssh://")
@@ -40,8 +66,40 @@ struct Way {
     open: Arc<Mutex<Option<Handle<Server>>>>,
 }
 
-/// Opens the way and says the address to use instead. `now`: an error if the server cannot be reached at this moment.
-pub fn open(address: &str, keys: Keys, now: bool) -> Result<String, CliErr> {
+/// Create a private `0700` folder short enough for `sun_path` (104 bytes on macOS) and bind a `0600` socket inside it.
+fn bind_private_socket() -> std::io::Result<(WaySocket, StdUnixListener)> {
+    let tmp = std::env::temp_dir();
+    let base = if tmp.as_os_str().len() <= 64 { tmp } else { PathBuf::from("/tmp") };
+    let pid = std::process::id();
+    loop {
+        let seq = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("sg-way-{pid}-{seq}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                let path = dir.join("s");
+                let listener = match StdUnixListener::bind(&path) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return Err(e);
+                    }
+                };
+                if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                    .and_then(|()| listener.set_nonblocking(true))
+                {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(e);
+                }
+                return Ok((WaySocket { dir, path }, listener));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Opens the way over a private Unix socket. `now`: an error if the server cannot be reached at this moment.
+pub fn open(address: &str, keys: Keys, now: bool) -> Result<Arc<WaySocket>, CliErr> {
     let wrong = || CliErr::usage(format!("{address} is not an address like ssh://git@HOST:2222"));
     let url = reqwest::Url::parse(address).map_err(|_| wrong())?;
     let host = url.host_str().filter(|host| !host.is_empty()).ok_or_else(wrong)?.trim_matches(['[', ']']).to_string();
@@ -51,9 +109,8 @@ pub fn open(address: &str, keys: Keys, now: bool) -> Result<String, CliErr> {
     let user = if url.username().is_empty() { "git" } else { url.username() };
     let way = Way { user: user.into(), host, port: url.port().unwrap_or(22), keys: Arc::new(keys), open: Arc::default() };
     let failed = |e: std::io::Error| CliErr::generic(format!("the way to {address}: {e}"));
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(failed)?;
-    listener.set_nonblocking(true).map_err(failed)?;
-    let here = format!("http://{}", listener.local_addr().map_err(failed)?);
+    let (socket, listener) = bind_private_socket().map_err(failed)?;
+    let socket = Arc::new(socket);
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(failed)?;
     let (tell, told) = std::sync::mpsc::channel();
     let name = address.to_string();
@@ -65,7 +122,7 @@ pub fn open(address: &str, keys: Keys, now: bool) -> Result<String, CliErr> {
             } else {
                 let _ = tell.send(Ok(()));
             }
-            let Ok(listener) = TcpListener::from_std(listener) else { return };
+            let Ok(listener) = UnixListener::from_std(listener) else { return };
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     tokio::time::sleep(Duration::from_millis(200)).await; // no file left, say
@@ -81,14 +138,14 @@ pub fn open(address: &str, keys: Keys, now: bool) -> Result<String, CliErr> {
         });
     });
     match told.recv() {
-        Ok(Ok(())) => Ok(here),
+        Ok(Ok(())) => Ok(socket),
         Ok(Err(why)) => Err(CliErr::no_answer(format!("{address}: {why}"))),
         Err(_) => Err(CliErr::generic(format!("{address}: the way has ended"))),
     }
 }
 
 impl Way {
-    async fn carry(&self, mut stream: TcpStream) -> Result<(), String> {
+    async fn carry(&self, mut stream: UnixStream) -> Result<(), String> {
         let mut there = self.channel().await?.into_stream();
         let _ = tokio::io::copy_bidirectional(&mut stream, &mut there).await; // who asked sees it
         Ok(())
@@ -206,5 +263,23 @@ fn is_in(known: &Path, key: &PublicKey) -> Result<(), Fault> {
     match text.lines().any(right) {
         true => Ok(()),
         false => Err(Fault(format!("Host key verification failed: the server has another key than in {}", known.display()))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn private_socket_has_0700_dir_0600_sock_and_cleans_up_on_drop() {
+        let (sock, _listener) = bind_private_socket().unwrap();
+        let dir = sock.dir.clone();
+        let path = sock.path().to_path_buf();
+        assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        drop(_listener);
+        drop(sock);
+        assert!(!dir.exists());
     }
 }

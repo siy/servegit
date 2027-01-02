@@ -77,8 +77,8 @@ curl -sf -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: applicatio
     -d '{"approval_rules": [{"path_glob": "**", "required_count": 1}]}'
 ```
 
-- **PATCH replaces the whole configuration.** What is left out goes back to its default. Read it first
-  (`sg --json repo view`), change it, send it whole.
+- **PATCH merges into the existing configuration.** Omitted fields stay as they are; send `null` to reset a field to its
+  default, or send the full object from `sg --json repo view`.
 - A rule may name people: `"required_approvers": ["alice"]`. Every changed file needs a rule that covers it.
 - The author of a PR and everybody who pushed one of its commits cannot approve it.
 - An approval counts only while its giver is enabled and may write to the repository. This is asked again just before

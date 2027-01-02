@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use servegit_core::{ApiToken, JobKind, RevokeTokenRequest};
 
 /// The last use is written at most this often: every write is forced to the disk.
-const USE_STEP_MS: i64 = 60_000;
+pub(crate) const USE_STEP_MS: i64 = 60_000;
 
 /// A builder that has not used its key for so long is not there. One that runs asks every few seconds, and pauses for five
 /// minutes at most after faults of its own.

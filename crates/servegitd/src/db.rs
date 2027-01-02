@@ -1,9 +1,9 @@
 use crate::error::{AppError, AppResult};
 use rand::RngCore;
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -328,9 +328,52 @@ fn forget_kept_tokens(conn: &Connection) -> AppResult<()> {
     Ok(())
 }
 
+const MAX_READERS: usize = 8;
+
+struct ReaderPool {
+    path: PathBuf,
+    idle: Mutex<Vec<Connection>>,
+}
+
+impl ReaderPool {
+    fn open_reader(&self) -> AppResult<Connection> {
+        let conn = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.pragma_update(None, "query_only", "ON")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.pragma_update(None, "fullfsync", "ON")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "busy_timeout", 5000i64)?;
+        Ok(conn)
+    }
+
+    fn checkout(&self) -> AppResult<Connection> {
+        if let Some(conn) = self
+            .idle
+            .lock()
+            .map_err(|_| AppError::internal("db reader pool mutex poisoned"))?
+            .pop()
+        {
+            return Ok(conn);
+        }
+        self.open_reader()
+    }
+
+    fn checkin(&self, conn: Connection) {
+        if let Ok(mut idle) = self.idle.lock() {
+            if idle.len() < MAX_READERS {
+                idle.push(conn);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Db {
-    conn: Arc<Mutex<Connection>>,
+    writer: Arc<Mutex<Connection>>,
+    readers: Arc<ReaderPool>,
 }
 
 impl Db {
@@ -365,16 +408,32 @@ impl Db {
         )?;
 
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            writer: Arc::new(Mutex::new(conn)),
+            readers: Arc::new(ReaderPool {
+                path: path.to_path_buf(),
+                idle: Mutex::new(Vec::new()),
+            }),
         })
     }
 
+    /// Run a read-only query on a WAL reader connection so concurrent readers do not block on writer fsyncs.
     pub fn with_conn<F, R>(&self, f: F) -> AppResult<R>
     where
         F: FnOnce(&Connection) -> AppResult<R>,
     {
+        let conn = self.readers.checkout()?;
+        let res = f(&conn);
+        self.readers.checkin(conn);
+        res
+    }
+
+    /// Run an operation that needs the exclusive writer connection outside an explicit transaction (e.g. `VACUUM INTO`).
+    pub fn with_writer<F, R>(&self, f: F) -> AppResult<R>
+    where
+        F: FnOnce(&Connection) -> AppResult<R>,
+    {
         let guard = self
-            .conn
+            .writer
             .lock()
             .map_err(|_| AppError::internal("db mutex poisoned"))?;
         f(&guard)
@@ -385,7 +444,7 @@ impl Db {
         F: FnOnce(&Transaction<'_>) -> AppResult<R>,
     {
         let mut guard = self
-            .conn
+            .writer
             .lock()
             .map_err(|_| AppError::internal("db mutex poisoned"))?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -449,4 +508,52 @@ pub fn insert_audit_tx(
         params![actor_id, action, target_type, target_id, details_json, now],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn reader_pool_enforces_query_only_and_reads_concurrently_with_writer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::open(&dir.path().join("test.db"), "default").unwrap();
+
+        // Pooled reader connections are strictly read-only.
+        let write_attempt = db.with_conn(|conn| {
+            conn.execute("INSERT INTO orgs (slug, created_at) VALUES ('bad', 1)", [])?;
+            Ok(())
+        });
+        assert!(write_attempt.is_err());
+
+        // Readers do not block while the writer holds an open BEGIN IMMEDIATE transaction.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let writer_db = db.clone();
+        let handle = std::thread::spawn(move || {
+            writer_db
+                .with_immediate_tx(|tx| {
+                    tx.execute("INSERT INTO orgs (slug, created_at) VALUES ('extra', 1)", [])?;
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        entered_rx.recv().unwrap();
+
+        let count: i64 = db
+            .with_conn(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM orgs", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(count, 1);
+
+        release_tx.send(()).unwrap();
+        handle.join().unwrap();
+
+        let count_after: i64 = db
+            .with_conn(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM orgs", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(count_after, 2);
+    }
 }
