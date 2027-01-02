@@ -183,6 +183,13 @@ impl TestHarness {
         self.server.state.import_repo("default", repo, source, None, None).await.unwrap();
     }
 
+    /// What a start does to what a crash left. A start runs it before the server's own tasks do; here they run already,
+    /// and it refuses to clean beside their git, so they are held off.
+    async fn start_again(&self) {
+        let _quiet = self.server.state.gate.write().await;
+        self.server.state.startup_recovery().await.unwrap();
+    }
+
     async fn call(&self, method: &str, path: &str, token: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
         let r = self
             .http
@@ -933,7 +940,7 @@ async fn crash_recovery_heals_pending_ref_ops_stale_locks_and_drifted_prs() {
         .unwrap();
 
     // Run startup recovery!
-    h.server.state.startup_recovery().await.unwrap();
+    h.start_again().await;
 
     // Verify all 4 simulated crash artifacts healed cleanly!
     assert!(!stale_lock.exists(), "stale packed-refs.lock must be reaped");
@@ -2243,11 +2250,11 @@ async fn approvals_a_crash_left_at_the_old_head_are_carried_over_at_the_start() 
     assert_eq!(h.sql(&format!("UPDATE pr_approvals SET state = 'active', verified_head_oid = orig_head_oid WHERE {of_child}")), 1);
     assert!(!h.approved(&a, child).await);
 
-    h.server.state.startup_recovery().await.unwrap();
+    h.start_again().await;
     assert!(h.approved(&a, child).await);
     // What nobody approved is not carried: the content of the old head was another one.
     assert_eq!(h.sql(&format!("UPDATE pr_approvals SET state = 'active', verified_head_oid = orig_base_oid, orig_head_oid = orig_base_oid WHERE {of_child}")), 1);
-    h.server.state.startup_recovery().await.unwrap();
+    h.start_again().await;
     assert!(!h.approved(&a, child).await);
 }
 
@@ -3045,7 +3052,7 @@ async fn an_edit_of_a_design_page_ends_the_readers_approval_and_keeps_the_ctos()
     // An older server looks for an approval of this very head and finds none.
     assert_eq!(r.h.sql("UPDATE pr_approvals SET state = state WHERE verified_head_oid = (SELECT head_oid FROM pull_requests)"), 0);
     // A start does not take the kept approval for one that was left behind, and a PR closed and opened again keeps its diff.
-    r.h.server.state.startup_recovery().await.unwrap();
+    r.h.start_again().await;
     for state in ["closed", "open"] {
         r.h.ok("PATCH", &format!("repos/default/demo/pulls/{}", r.pr), &r.a.token, json!({ "state": state })).await;
     }
@@ -3246,10 +3253,7 @@ async fn an_edited_pr_put_on_another_base_loses_the_approval() {
     r.a.edit("work", DESIGN, "# Agreement, said better\n");
     // As `update_pr` leaves it when the PR is taken off another one.
     assert_eq!(r.h.sql("UPDATE pr_approvals SET verified_head_oid = '' WHERE state = 'carried_over'"), 1);
-    // A start runs this before the server's own tasks do; here they run already, and it refuses to clean beside their git.
-    let quiet = r.h.server.state.gate.write().await;
-    r.h.server.state.startup_recovery().await.unwrap();
-    drop(quiet);
+    r.h.start_again().await;
     r.assert_both_ended().await;
 }
 
