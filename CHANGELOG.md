@@ -1,5 +1,36 @@
 # Changes
 
+## 0.3.3
+
+Nothing to do for an update from 0.3.2 but to put the new programs in place; no database migration is needed.
+
+- **SSH API tunnel uses a private Unix socket.** When `sg` or a runner talks to the API over `ssh://`, the local listener is
+  now a `0600` Unix socket inside a `0700` directory instead of a loopback TCP port, so a `--build-user` on the same machine
+  cannot reach it.
+- **Bounded SSH channels and idle timeout.** Inbound SSH channel buffers are capped in messages and bytes (32 MiB), each SSH
+  session allows at most 64 concurrent channels, and idle `servegit-api` channels close after 10 minutes.
+- **Safer backups and restores.** `servegitd backup create` and `POST /api/v1/backup` only accept GNU `tar` exit code 1 when
+  every warning is `: file changed as we read it`. `restore` validates tar headers before unpacking (blocking `..`, absolute
+  paths, symlinks, hardlinks, and special files) and unpacks with `--no-same-owner`.
+- **SQLite WAL reader pool.** Read requests run on pooled read-only connections (`query_only = ON`) instead of sharing the
+  single writer mutex, and token last-use timestamps only touch the writer once per minute.
+- **Partial `PATCH /api/v1/repos/{org}/{repo}/config`.** Sends a JSON Merge Patch (RFC 7396) into the existing configuration
+  so updating one field no longer resets the rest to defaults; full configuration payloads still work and `null` resets a
+  field to its default.
+- **`merge_strategy: "rebase"` is rejected.** The merge queue requires one commit per PR (`squash` or `merge`), so `rebase`
+  is now refused at PR create/update instead of silently behaving like `squash`.
+- **Runner and CLI fixes:**
+  - `sg runner start` fetches `$SERVEGIT_BASE` directly by commit OID (with `uploadpack.allowReachableSHA1InWant` enabled for
+    workers and admins) before falling back to `HEAD`, so non-default protected branches have their base commit too.
+  - `sg runner start --build-user` locks the build user with a root-owned `flock` file under `/run/servegit-runner/` instead
+    of an abstract Unix socket that an unprivileged user could squat on.
+  - `sg` CLI query parameters are percent-encoded (`branch`, `label`, `commit`, `repo`, etc.), so branch names with `#` or
+    `+` work in filters.
+  - `sg pr sync` refuses a detached `HEAD` and verifies local `HEAD` matches the PR head before resetting to the restacked
+    ref.
+  - Repository creation initializes the bare repository atomically before inserting the DB row, and `sg status` / `sg server`
+    consistently match any token whose scopes include `ci:worker`.
+
 ## 0.3.2
 
 Nothing to do for an update from 0.3.1 but to put the new programs in place; the first start adds two columns to the
