@@ -1,5 +1,17 @@
 # Changes
 
+## 0.3.4
+
+Nothing to do for an update from 0.3.3 or 0.3.2 but to put the new programs in place; no database migration is needed. Whoever
+runs 0.3.3 should update: both points below are faults of that release alone. Nothing stored was harmed by them.
+
+- **Larger pushes over SSH broke off.** When more than 32 MiB waited for git, 0.3.3 closed the channel, and the client only
+  said "the remote end hung up unexpectedly". Now the sender waits: a channel has at most 2 MiB on the way, and a push above
+  `max_push_bytes` is told again that it is too large.
+- **A long SSH connection was refused everything after 64 commands.** 0.3.3 counted every channel a connection ever had and not
+  those that are open, which hits a shared connection (`ControlMaster`) and the connection of `sg` to the API. The limit is now
+  64 open channels.
+
 ## 0.3.3
 
 Nothing to do for an update from 0.3.2 but to put the new programs in place; no database migration is needed.
