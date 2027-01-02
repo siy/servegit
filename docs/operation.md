@@ -291,6 +291,8 @@ A newest archive which is not what was written counts as not there: every call c
 content too, and so does a `.servegit-newest` which is not complete. A new archive is made, and a damaged one is renamed to
 `NAME.damaged`, which no rule removes: look at the disk, then delete it.
 
+One call at a time writes into a folder: a second one fails at once and says so, whatever timer started it.
+
 A default branch which the server cannot read is not one which is not there: the call fails, with an archive or without,
 until the repository is repaired. The server's log names it.
 

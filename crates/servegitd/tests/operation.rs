@@ -3648,6 +3648,24 @@ fn keep_long(site: &Site, dir: &str, more: &[&str]) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn one_backup_at_a_time_writes_into_a_folder() {
+    let site = Site::start("").await;
+    let folder = site.path("kept");
+    let dir = folder.to_str().unwrap().to_string();
+    keep_long(&site, &dir, &[]);
+    // As a call which is still at work holds it.
+    let held = std::fs::File::options().create(true).truncate(false).write(true).open(folder.join(".servegit-lock")).unwrap();
+    held.lock().unwrap();
+    let out = site.sg(&site.token, &["backup", "--keep-in", &dir]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.code() == Some(1) && said.contains("another backup writes into") && archives(&folder).len() == 1, "{out:?}");
+    // To look is not to write.
+    ok(site.sg("none", &["backup", "--check", &dir, "--max-age-hours", "1"]));
+    drop(held);
+    keep_long(&site, &dir, &[]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn what_is_noted_about_one_archive_says_nothing_of_another() {
     let site = Site::start("").await;
     let folder = site.path("kept");

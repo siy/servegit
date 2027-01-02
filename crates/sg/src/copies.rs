@@ -5,12 +5,15 @@ use crate::{tips_line, CliErr, Client, Saved};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::fs::TryLockError;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DAY: i64 = 86_400;
+/// Held by the call which writes into the folder; the system frees it when that program ends.
+const LOCK: &str = ".servegit-lock";
 /// Beside the archives: the newest one's name, the server's fingerprint of it, when a pass last found it current, and the
 /// size and SHA-256 of what was written.
 const NOTE: &str = ".servegit-newest";
@@ -57,6 +60,12 @@ impl Kept {
 pub async fn keep(client: &Client, how: Keep) -> Result<Kept, CliErr> {
     let failed = |e: std::io::Error| CliErr::generic(format!("{}: {e}", how.folder.display()));
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&how.folder).map_err(failed)?;
+    // Two calls in one second would name their archives alike, and the note of one could end beside the other's.
+    let lock = std::fs::File::options().create(true).truncate(false).write(true).open(how.folder.join(LOCK)).map_err(failed)?;
+    lock.try_lock().map_err(|e| match e {
+        TryLockError::WouldBlock => CliErr::generic(format!("{}: another backup writes into this folder", how.folder.display())),
+        TryLockError::Error(e) => failed(e),
+    })?;
     let now = now();
     for file in files(&how.folder).map_err(failed)? {
         let left = file.file_name().is_some_and(|name| name.to_string_lossy().starts_with("coming-"));
