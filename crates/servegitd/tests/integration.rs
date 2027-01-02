@@ -3246,7 +3246,10 @@ async fn an_edited_pr_put_on_another_base_loses_the_approval() {
     r.a.edit("work", DESIGN, "# Agreement, said better\n");
     // As `update_pr` leaves it when the PR is taken off another one.
     assert_eq!(r.h.sql("UPDATE pr_approvals SET verified_head_oid = '' WHERE state = 'carried_over'"), 1);
+    // A start runs this before the server's own tasks do; here they run already, and it refuses to clean beside their git.
+    let quiet = r.h.server.state.gate.write().await;
     r.h.server.state.startup_recovery().await.unwrap();
+    drop(quiet);
     r.assert_both_ended().await;
 }
 
