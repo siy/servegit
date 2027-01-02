@@ -3648,6 +3648,27 @@ fn keep_long(site: &Site, dir: &str, more: &[&str]) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn what_is_noted_about_one_archive_says_nothing_of_another() {
+    let site = Site::start("").await;
+    let folder = site.path("kept");
+    let dir = folder.to_str().unwrap().to_string();
+    keep_long(&site, &dir, &[]);
+    // The noted one is gone and an older one is there; the note was confirmed just now.
+    std::fs::rename(folder.join(archives(&folder).pop().unwrap()), folder.join("servegit-20200101T000000Z.tar")).unwrap();
+    let note = folder.join(".servegit-newest");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs().to_string();
+    let mut lines: Vec<String> = std::fs::read_to_string(&note).unwrap().lines().map(String::from).collect();
+    lines[2] = now;
+    std::fs::write(&note, lines.join("\n")).unwrap();
+    let out = site.sg("none", &["backup", "--check", &dir, "--max-age-hours", "1"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.code() == Some(1) && said.contains("older than"), "{out:?}");
+    // The server is asked for one again.
+    let said = keep_long(&site, &dir, &[]);
+    assert!(!said.contains("nothing has landed") && archives(&folder).len() == 2, "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_kept_archive_which_is_not_what_was_written_counts_as_not_there() {
     let site = Site::start("").await;
     let folder = site.path("kept");

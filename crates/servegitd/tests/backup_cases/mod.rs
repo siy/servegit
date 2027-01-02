@@ -110,3 +110,12 @@ async fn a_default_branch_which_cannot_be_read_is_not_one_which_is_not_there() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_log_of_a_job_is_only_for_who_may_read_the_repository() {
+    let h = TestHarness::start().await;
+    h.create_repo("demo", None).await;
+    let keeper = h.create_principal_with_token("keeper", PrincipalKind::Service, vec![TokenScope::Backup]).await;
+    let (status, said) = h.call("GET", "repos/default/demo/jobs/1/log", &keeper, json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{said}");
+}
